@@ -1,9 +1,10 @@
 use crate::model::{Model, ModelError};
 use crate::policy::{Policy, PolicyDecision};
 use crate::tool::Tool;
-use crate::types::{Message, StopReason, ToolCall, ToolDefinition};
+use crate::types::{AgentEvent, Message, StopReason, ToolCall, ToolDefinition};
 use serde_json::json;
 use std::time::Instant;
+use tokio::sync::mpsc::Sender;
 use tokio_util::sync::CancellationToken;
 
 /// Execution errors that occur during the agent loop.
@@ -17,6 +18,9 @@ pub enum AgentError {
 
     #[error("Baseline test suite is empty")]
     BaselineEmpty,
+
+    #[error("Agent loop cancelled by token")]
+    Cancelled,
 }
 
 /// Configuration for automated verification checks executed after mutating tool actions.
@@ -55,6 +59,12 @@ pub struct AgentOutput {
     pub turns_executed: usize,
 }
 
+async fn emit_event(tx: &Option<Sender<AgentEvent>>, event: AgentEvent) {
+    if let Some(sender) = tx {
+        let _ = sender.send(event).await;
+    }
+}
+
 /// Executes the agent loop with default settings.
 pub async fn run(
     model: &dyn Model,
@@ -64,7 +74,40 @@ pub async fn run(
     max_turns: usize,
     cancel_token: CancellationToken,
 ) -> Result<AgentOutput, AgentError> {
-    run_with_verification(model, tools, task, policy, None, max_turns, cancel_token).await
+    run_with_verification_and_events(
+        model,
+        tools,
+        task,
+        policy,
+        None,
+        max_turns,
+        cancel_token,
+        None,
+    )
+    .await
+}
+
+/// Executes the agent loop with an optional event channel for streaming lifecycle events.
+pub async fn run_with_events(
+    model: &dyn Model,
+    tools: &[Box<dyn Tool>],
+    task: &str,
+    policy: &dyn Policy,
+    max_turns: usize,
+    cancel_token: CancellationToken,
+    event_tx: Option<Sender<AgentEvent>>,
+) -> Result<AgentOutput, AgentError> {
+    run_with_verification_and_events(
+        model,
+        tools,
+        task,
+        policy,
+        None,
+        max_turns,
+        cancel_token,
+        event_tx,
+    )
+    .await
 }
 
 /// Executes the agent loop with policy-gated tool execution, length-truncation guards,
@@ -78,6 +121,31 @@ pub async fn run_with_verification(
     max_turns: usize,
     cancel_token: CancellationToken,
 ) -> Result<AgentOutput, AgentError> {
+    run_with_verification_and_events(
+        model,
+        tools,
+        task,
+        policy,
+        verification,
+        max_turns,
+        cancel_token,
+        None,
+    )
+    .await
+}
+
+/// Executes the agent loop with full verification and lifecycle event streaming.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_with_verification_and_events(
+    model: &dyn Model,
+    tools: &[Box<dyn Tool>],
+    task: &str,
+    policy: &dyn Policy,
+    verification: Option<VerificationConfig>,
+    max_turns: usize,
+    cancel_token: CancellationToken,
+    event_tx: Option<Sender<AgentEvent>>,
+) -> Result<AgentOutput, AgentError> {
     let mut history = vec![
         Message::system(
             "You are an autonomous engineering assistant operating within a sandboxed runtime. \
@@ -88,6 +156,14 @@ pub async fn run_with_verification(
     ];
 
     let tool_definitions: Vec<ToolDefinition> = tools.iter().map(|t| t.definition()).collect();
+
+    emit_event(
+        &event_tx,
+        AgentEvent::AgentStarted {
+            task: task.to_string(),
+        },
+    )
+    .await;
 
     println!(
         "[Agent Trace] Initializing agent loop for task: \"{}\"",
@@ -119,7 +195,18 @@ pub async fn run_with_verification(
         if let PolicyDecision::AllowCommand(_) =
             policy.evaluate(&baseline_list_call, run_tool.as_ref())
         {
-            match run_tool.run(baseline_list_call.arguments).await {
+            if cancel_token.is_cancelled() {
+                return Err(AgentError::Cancelled);
+            }
+            let base_list_res = tokio::select! {
+                res = run_tool.run_with_cancel(baseline_list_call.arguments, &cancel_token) => Some(res),
+                _ = cancel_token.cancelled() => None,
+            };
+            let base_list_res = match base_list_res {
+                Some(r) => r,
+                None => return Err(AgentError::Cancelled),
+            };
+            match base_list_res {
                 Ok(base_list_out) => {
                     if (base_list_out.contains("Exit Code:")
                         && !base_list_out.contains("Exit Code: 0"))
@@ -150,6 +237,13 @@ pub async fn run_with_verification(
     for turn in 1..=max_turns {
         if cancel_token.is_cancelled() {
             println!("[Agent Trace] Run cancelled by token.");
+            emit_event(
+                &event_tx,
+                AgentEvent::AgentCancelled {
+                    turns_executed: turn.saturating_sub(1),
+                },
+            )
+            .await;
             return Ok(AgentOutput {
                 history,
                 stop_reason: StopReason::Cancelled,
@@ -158,11 +252,20 @@ pub async fn run_with_verification(
         }
 
         println!("\n[Agent Trace] === Turn {} / {} ===", turn, max_turns);
+        emit_event(&event_tx, AgentEvent::TurnStarted { turn, max_turns }).await;
+        emit_event(&event_tx, AgentEvent::ModelRequestStarted { turn }).await;
 
         let model_res = tokio::select! {
             res = model.respond(&history, &tool_definitions) => res,
             _ = cancel_token.cancelled() => {
                 println!("[Agent Trace] Turn {}: Cancelled mid-model call.", turn);
+                emit_event(
+                    &event_tx,
+                    AgentEvent::AgentCancelled {
+                        turns_executed: turn,
+                    },
+                )
+                .await;
                 return Ok(AgentOutput {
                     history,
                     stop_reason: StopReason::Cancelled,
@@ -175,6 +278,14 @@ pub async fn run_with_verification(
             Ok(msg) => msg,
             Err(ModelError::Transport(ref e)) if e.is_timeout() => {
                 println!("[Agent Trace] Turn {}: Model provider timed out.", turn);
+                emit_event(
+                    &event_tx,
+                    AgentEvent::AgentCompleted {
+                        turns_executed: turn,
+                        stop_reason: StopReason::ProviderTimeout,
+                    },
+                )
+                .await;
                 return Ok(AgentOutput {
                     history,
                     stop_reason: StopReason::ProviderTimeout,
@@ -183,13 +294,30 @@ pub async fn run_with_verification(
             }
             Err(ModelError::Timeout(_)) => {
                 println!("[Agent Trace] Turn {}: Model provider timed out.", turn);
+                emit_event(
+                    &event_tx,
+                    AgentEvent::AgentCompleted {
+                        turns_executed: turn,
+                        stop_reason: StopReason::ProviderTimeout,
+                    },
+                )
+                .await;
                 return Ok(AgentOutput {
                     history,
                     stop_reason: StopReason::ProviderTimeout,
                     turns_executed: turn,
                 });
             }
-            Err(err) => return Err(AgentError::Model(err)),
+            Err(err) => {
+                emit_event(
+                    &event_tx,
+                    AgentEvent::AgentFailed {
+                        error: err.to_string(),
+                    },
+                )
+                .await;
+                return Err(AgentError::Model(err));
+            }
         };
 
         // Enforce consistent per-turn unique tool call IDs: call_{turn}_{index}
@@ -210,6 +338,16 @@ pub async fn run_with_verification(
                 prompt_eval_count,
                 eval_count,
             } => {
+                emit_event(
+                    &event_tx,
+                    AgentEvent::ModelResponseReceived {
+                        turn,
+                        content: content.clone(),
+                        tool_calls: tool_calls.clone(),
+                    },
+                )
+                .await;
+
                 let p_str = prompt_eval_count
                     .map(|c| c.to_string())
                     .unwrap_or_else(|| "unknown".to_string());
@@ -250,6 +388,14 @@ pub async fn run_with_verification(
                         turn, effective_tokens
                     );
                     history.push(assistant_msg.clone());
+                    emit_event(
+                        &event_tx,
+                        AgentEvent::AgentCompleted {
+                            turns_executed: turn,
+                            stop_reason: StopReason::ContextNearLimit,
+                        },
+                    )
+                    .await;
                     return Ok(AgentOutput {
                         history,
                         stop_reason: StopReason::ContextNearLimit,
@@ -272,6 +418,14 @@ pub async fn run_with_verification(
                         turn
                     );
                     history.push(assistant_msg.clone());
+                    emit_event(
+                        &event_tx,
+                        AgentEvent::AgentCompleted {
+                            turns_executed: turn,
+                            stop_reason: StopReason::Length,
+                        },
+                    )
+                    .await;
                     return Ok(AgentOutput {
                         history,
                         stop_reason: StopReason::Length,
@@ -301,6 +455,14 @@ pub async fn run_with_verification(
                         "[Agent Trace] Turn {}: No tools requested. Task complete.",
                         turn
                     );
+                    emit_event(
+                        &event_tx,
+                        AgentEvent::AgentCompleted {
+                            turns_executed: turn,
+                            stop_reason: StopReason::Stop,
+                        },
+                    )
+                    .await;
                     return Ok(AgentOutput {
                         history,
                         stop_reason: StopReason::Stop,
@@ -309,10 +471,39 @@ pub async fn run_with_verification(
                 }
 
                 for tool_call in tool_calls {
+                    if cancel_token.is_cancelled() {
+                        println!(
+                            "[Agent Trace] Turn {}: Run cancelled before tool '{}' execution.",
+                            turn, tool_call.name
+                        );
+                        emit_event(
+                            &event_tx,
+                            AgentEvent::AgentCancelled {
+                                turns_executed: turn,
+                            },
+                        )
+                        .await;
+                        return Ok(AgentOutput {
+                            history,
+                            stop_reason: StopReason::Cancelled,
+                            turns_executed: turn,
+                        });
+                    }
+
                     println!(
                         "[Agent Trace] Turn {}: Model proposed tool '{}' (id: {}) with args: {}",
                         turn, tool_call.name, tool_call.id, tool_call.arguments
                     );
+                    emit_event(
+                        &event_tx,
+                        AgentEvent::ToolCallStarted {
+                            turn,
+                            tool_call_id: tool_call.id.clone(),
+                            tool_name: tool_call.name.clone(),
+                            arguments: tool_call.arguments.clone(),
+                        },
+                    )
+                    .await;
 
                     let matching_tool = tools.iter().find(|t| t.name() == tool_call.name);
 
@@ -326,25 +517,49 @@ pub async fn run_with_verification(
                                         "[Agent Trace] Turn {}: POLICY DECISION: DENY -> {}",
                                         turn, reason
                                     );
-                                    // Append error observation and continue loop
+                                    let err_out = format!("Policy violation: {}", reason);
                                     history.push(Message::tool_result_full(
                                         &tool_call.id,
                                         Some(tool_call.name.clone()),
-                                        format!("Policy violation: {}", reason),
+                                        err_out.clone(),
                                         true,
                                     ));
+                                    emit_event(
+                                        &event_tx,
+                                        AgentEvent::ToolCallCompleted {
+                                            turn,
+                                            tool_call_id: tool_call.id.clone(),
+                                            tool_name: tool_call.name.clone(),
+                                            is_error: true,
+                                            output: err_out,
+                                        },
+                                    )
+                                    .await;
                                 }
                                 PolicyDecision::RequireApproval(reason) => {
                                     println!(
                                         "[Agent Trace] Turn {}: POLICY DECISION: REQUIRE APPROVAL -> {}",
                                         turn, reason
                                     );
+                                    let err_out =
+                                        format!("Policy requires human approval: {}", reason);
                                     history.push(Message::tool_result_full(
                                         &tool_call.id,
                                         Some(tool_call.name.clone()),
-                                        format!("Policy requires human approval: {}", reason),
+                                        err_out.clone(),
                                         true,
                                     ));
+                                    emit_event(
+                                        &event_tx,
+                                        AgentEvent::ToolCallCompleted {
+                                            turn,
+                                            tool_call_id: tool_call.id.clone(),
+                                            tool_name: tool_call.name.clone(),
+                                            is_error: true,
+                                            output: err_out,
+                                        },
+                                    )
+                                    .await;
                                 }
                                 PolicyDecision::AllowCommand(ref auth) => {
                                     if tool_call.name != "run_command" {
@@ -359,9 +574,20 @@ pub async fn run_with_verification(
                                         history.push(Message::tool_result_full(
                                             &tool_call.id,
                                             Some(tool_call.name.clone()),
-                                            err_msg,
+                                            err_msg.clone(),
                                             true,
                                         ));
+                                        emit_event(
+                                            &event_tx,
+                                            AgentEvent::ToolCallCompleted {
+                                                turn,
+                                                tool_call_id: tool_call.id.clone(),
+                                                tool_name: tool_call.name.clone(),
+                                                is_error: true,
+                                                output: err_msg,
+                                            },
+                                        )
+                                        .await;
                                         continue;
                                     }
                                     println!(
@@ -370,7 +596,34 @@ pub async fn run_with_verification(
                                         auth.exe()
                                     );
                                     let start = Instant::now();
-                                    match tool.run(tool_call.arguments.clone()).await {
+                                    let tool_res = tokio::select! {
+                                        res = tool.run_with_cancel(tool_call.arguments.clone(), &cancel_token) => Some(res),
+                                        _ = cancel_token.cancelled() => None,
+                                    };
+
+                                    let out_res = match tool_res {
+                                        Some(r) => r,
+                                        None => {
+                                            println!(
+                                                "[Agent Trace] Turn {}: Tool '{}' cancelled mid-execution.",
+                                                turn, tool_call.name
+                                            );
+                                            emit_event(
+                                                &event_tx,
+                                                AgentEvent::AgentCancelled {
+                                                    turns_executed: turn,
+                                                },
+                                            )
+                                            .await;
+                                            return Ok(AgentOutput {
+                                                history,
+                                                stop_reason: StopReason::Cancelled,
+                                                turns_executed: turn,
+                                            });
+                                        }
+                                    };
+
+                                    match out_res {
                                         Ok(out) => {
                                             format_retry_count = 0;
                                             let duration = start.elapsed();
@@ -384,9 +637,20 @@ pub async fn run_with_verification(
                                             history.push(Message::tool_result_full(
                                                 &tool_call.id,
                                                 Some(tool_call.name.clone()),
-                                                out,
+                                                out.clone(),
                                                 false,
                                             ));
+                                            emit_event(
+                                                &event_tx,
+                                                AgentEvent::ToolCallCompleted {
+                                                    turn,
+                                                    tool_call_id: tool_call.id.clone(),
+                                                    tool_name: tool_call.name.clone(),
+                                                    is_error: false,
+                                                    output: out,
+                                                },
+                                            )
+                                            .await;
                                         }
                                         Err(err) => {
                                             println!(
@@ -412,9 +676,20 @@ pub async fn run_with_verification(
                                             history.push(Message::tool_result_full(
                                                 &tool_call.id,
                                                 Some(tool_call.name.clone()),
-                                                feedback,
+                                                feedback.clone(),
                                                 true,
                                             ));
+                                            emit_event(
+                                                &event_tx,
+                                                AgentEvent::ToolCallCompleted {
+                                                    turn,
+                                                    tool_call_id: tool_call.id.clone(),
+                                                    tool_name: tool_call.name.clone(),
+                                                    is_error: true,
+                                                    output: feedback,
+                                                },
+                                            )
+                                            .await;
                                         }
                                     }
                                 }
@@ -428,14 +703,52 @@ pub async fn run_with_verification(
                                         history.push(Message::tool_result_full(
                                             &tool_call.id,
                                             Some(tool_call.name.clone()),
-                                            err_msg,
+                                            err_msg.clone(),
                                             true,
                                         ));
+                                        emit_event(
+                                            &event_tx,
+                                            AgentEvent::ToolCallCompleted {
+                                                turn,
+                                                tool_call_id: tool_call.id.clone(),
+                                                tool_name: tool_call.name.clone(),
+                                                is_error: true,
+                                                output: err_msg,
+                                            },
+                                        )
+                                        .await;
                                         continue;
                                     }
                                     println!("[Agent Trace] Turn {}: POLICY DECISION: ALLOW", turn);
                                     let start = Instant::now();
-                                    match tool.run(tool_call.arguments.clone()).await {
+                                    let tool_res = tokio::select! {
+                                        res = tool.run_with_cancel(tool_call.arguments.clone(), &cancel_token) => Some(res),
+                                        _ = cancel_token.cancelled() => None,
+                                    };
+
+                                    let tool_res = match tool_res {
+                                        Some(r) => r,
+                                        None => {
+                                            println!(
+                                                "[Agent Trace] Turn {}: Tool '{}' cancelled mid-execution.",
+                                                turn, tool_call.name
+                                            );
+                                            emit_event(
+                                                &event_tx,
+                                                AgentEvent::AgentCancelled {
+                                                    turns_executed: turn,
+                                                },
+                                            )
+                                            .await;
+                                            return Ok(AgentOutput {
+                                                history,
+                                                stop_reason: StopReason::Cancelled,
+                                                turns_executed: turn,
+                                            });
+                                        }
+                                    };
+
+                                    match tool_res {
                                         Ok(mut out) => {
                                             let duration = start.elapsed();
                                             println!(
@@ -480,10 +793,35 @@ pub async fn run_with_verification(
                                                     match v_decision {
                                                         PolicyDecision::AllowCommand(_) => {
                                                             let v_start = Instant::now();
-                                                            match run_tool
-                                                                .run(verify_call.arguments)
-                                                                .await
-                                                            {
+                                                            let v_tool_res = tokio::select! {
+                                                                res = run_tool.run_with_cancel(verify_call.arguments, &cancel_token) => Some(res),
+                                                                _ = cancel_token.cancelled() => None,
+                                                            };
+
+                                                            let v_res = match v_tool_res {
+                                                                Some(r) => r,
+                                                                None => {
+                                                                    println!(
+                                                                        "[Agent Trace] Turn {}: Verification command cancelled mid-execution.",
+                                                                        turn
+                                                                    );
+                                                                    emit_event(
+                                                                        &event_tx,
+                                                                        AgentEvent::AgentCancelled {
+                                                                            turns_executed: turn,
+                                                                        },
+                                                                    )
+                                                                    .await;
+                                                                    return Ok(AgentOutput {
+                                                                        history,
+                                                                        stop_reason:
+                                                                            StopReason::Cancelled,
+                                                                        turns_executed: turn,
+                                                                    });
+                                                                }
+                                                            };
+
+                                                            match v_res {
                                                                 Ok(v_out) => {
                                                                     let v_dur = v_start.elapsed();
                                                                     if verify_libtest_summary(
@@ -551,9 +889,20 @@ pub async fn run_with_verification(
                                             history.push(Message::tool_result_full(
                                                 &tool_call.id,
                                                 Some(tool_call.name.clone()),
-                                                out,
+                                                out.clone(),
                                                 verification_failed,
                                             ));
+                                            emit_event(
+                                                &event_tx,
+                                                AgentEvent::ToolCallCompleted {
+                                                    turn,
+                                                    tool_call_id: tool_call.id.clone(),
+                                                    tool_name: tool_call.name.clone(),
+                                                    is_error: verification_failed,
+                                                    output: out,
+                                                },
+                                            )
+                                            .await;
 
                                             if let Some(v_config) =
                                                 verification.as_ref().filter(|v| {
@@ -565,6 +914,14 @@ pub async fn run_with_verification(
                                                     "[Agent Trace] Turn {}: Maximum verification repair attempts ({}) exhausted. Terminating.",
                                                     turn, v_config.max_repairs
                                                 );
+                                                emit_event(
+                                                    &event_tx,
+                                                    AgentEvent::AgentCompleted {
+                                                        turns_executed: turn,
+                                                        stop_reason: StopReason::RepairExhausted,
+                                                    },
+                                                )
+                                                .await;
                                                 return Ok(AgentOutput {
                                                     history,
                                                     stop_reason: StopReason::RepairExhausted,
@@ -596,9 +953,20 @@ pub async fn run_with_verification(
                                             history.push(Message::tool_result_full(
                                                 &tool_call.id,
                                                 Some(tool_call.name.clone()),
-                                                feedback,
+                                                feedback.clone(),
                                                 true,
                                             ));
+                                            emit_event(
+                                                &event_tx,
+                                                AgentEvent::ToolCallCompleted {
+                                                    turn,
+                                                    tool_call_id: tool_call.id.clone(),
+                                                    tool_name: tool_call.name.clone(),
+                                                    is_error: true,
+                                                    output: feedback,
+                                                },
+                                            )
+                                            .await;
                                         }
                                     }
                                 }
@@ -610,14 +978,33 @@ pub async fn run_with_verification(
                             history.push(Message::tool_result_full(
                                 &tool_call.id,
                                 Some(tool_call.name.clone()),
-                                msg,
+                                msg.clone(),
                                 true,
                             ));
+                            emit_event(
+                                &event_tx,
+                                AgentEvent::ToolCallCompleted {
+                                    turn,
+                                    tool_call_id: tool_call.id.clone(),
+                                    tool_name: tool_call.name.clone(),
+                                    is_error: true,
+                                    output: msg,
+                                },
+                            )
+                            .await;
                         }
                     }
                 }
             }
             _ => {
+                emit_event(
+                    &event_tx,
+                    AgentEvent::AgentCompleted {
+                        turns_executed: turn,
+                        stop_reason: StopReason::Error,
+                    },
+                )
+                .await;
                 return Ok(AgentOutput {
                     history,
                     stop_reason: StopReason::Error,
@@ -631,6 +1018,14 @@ pub async fn run_with_verification(
         "[Agent Trace] Reached maximum allowed turns ({}) without final completion.",
         max_turns
     );
+    emit_event(
+        &event_tx,
+        AgentEvent::AgentCompleted {
+            turns_executed: max_turns,
+            stop_reason: StopReason::MaxTurns,
+        },
+    )
+    .await;
     Ok(AgentOutput {
         history,
         stop_reason: StopReason::MaxTurns,

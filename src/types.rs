@@ -165,3 +165,45 @@ pub struct ToolDefinition {
     pub description: String,
     pub parameters: Value,
 }
+
+/// Strongly typed lifecycle events emitted by the generic agent loop.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AgentEvent {
+    /// Agent loop started for a task.
+    AgentStarted { task: String },
+    /// A new turn started.
+    TurnStarted { turn: usize, max_turns: usize },
+    /// Model request was sent to the provider.
+    ModelRequestStarted { turn: usize },
+    /// Model responded with text and/or tool call proposals.
+    ModelResponseReceived {
+        turn: usize,
+        content: Option<String>,
+        tool_calls: Vec<ToolCall>,
+    },
+    /// Execution of a tool started.
+    ToolCallStarted {
+        turn: usize,
+        tool_call_id: String,
+        tool_name: String,
+        arguments: Value,
+    },
+    /// Tool execution finished with an output observation.
+    ToolCallCompleted {
+        turn: usize,
+        tool_call_id: String,
+        tool_name: String,
+        is_error: bool,
+        output: String,
+    },
+    /// Agent execution completed successfully.
+    AgentCompleted {
+        turns_executed: usize,
+        stop_reason: StopReason,
+    },
+    /// Agent execution was cooperatively cancelled.
+    AgentCancelled { turns_executed: usize },
+    /// Agent execution failed with an unrecoverable error.
+    AgentFailed { error: String },
+}

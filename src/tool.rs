@@ -30,6 +30,16 @@ pub trait Tool: Send + Sync {
 
     /// Executes the tool asynchronously with validated JSON arguments.
     fn run<'a>(&'a self, args: Value) -> BoxFuture<'a, Result<String, String>>;
+
+    /// Executes the tool asynchronously with cancellation awareness.
+    /// Default implementation delegates to `run(args)`.
+    fn run_with_cancel<'a>(
+        &'a self,
+        args: Value,
+        _cancel_token: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<String, String>> {
+        self.run(args)
+    }
 }
 
 /// Strongly typed arguments for `read_file`.
@@ -318,6 +328,14 @@ impl Tool for RunCommandTool {
     }
 
     fn run<'a>(&'a self, args: Value) -> BoxFuture<'a, Result<String, String>> {
+        self.run_with_cancel(args, &self.cancel_token)
+    }
+
+    fn run_with_cancel<'a>(
+        &'a self,
+        args: Value,
+        cancel_token: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<String, String>> {
         Box::pin(async move {
             let _parsed: RunCommandArgs = serde_json::from_value(args.clone())
                 .map_err(|e| format!("Invalid arguments for run_command: {}", e))?;
@@ -337,7 +355,13 @@ impl Tool for RunCommandTool {
                 _ => return Err("Execution disallowed by policy".to_string()),
             };
 
-            match self.runner.execute(&auth_call, &self.cancel_token).await {
+            let effective_cancel = if self.cancel_token.is_cancelled() {
+                &self.cancel_token
+            } else {
+                cancel_token
+            };
+
+            match self.runner.execute(&auth_call, effective_cancel).await {
                 Ok(out) => {
                     let mut report = format!(
                         "Exit Code: {}\nDuration: {:?}\nTruncated: {}\n--- STDOUT ---\n{}\n--- STDERR ---\n{}",

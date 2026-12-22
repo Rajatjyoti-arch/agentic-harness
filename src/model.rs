@@ -82,6 +82,7 @@ pub struct OllamaConfig {
     pub connect_timeout: Duration,
     pub request_timeout: Duration,
     pub num_ctx: usize,
+    pub num_predict: Option<usize>,
     pub temperature: f64,
 }
 
@@ -93,6 +94,7 @@ impl OllamaConfig {
             connect_timeout: Duration::from_secs(5),
             request_timeout: Duration::from_secs(300),
             num_ctx: 8192,
+            num_predict: Some(768),
             temperature: 0.2,
         }
     }
@@ -106,6 +108,11 @@ impl OllamaConfig {
     pub fn with_options(mut self, num_ctx: usize, temperature: f64) -> Self {
         self.num_ctx = num_ctx;
         self.temperature = temperature;
+        self
+    }
+
+    pub fn with_num_predict(mut self, num_predict: usize) -> Self {
+        self.num_predict = Some(num_predict);
         self
     }
 }
@@ -238,7 +245,7 @@ impl Model for OllamaModel {
                         map.insert("content".to_string(), json!(content));
                         map.insert("tool_call_id".to_string(), json!(tool_call_id));
                         if let Some(name) = tool_name {
-                            map.insert("name".to_string(), json!(name));
+                            map.insert("tool_name".to_string(), json!(name));
                         }
                         messages_payload.push(Value::Object(map));
                     }
@@ -259,24 +266,38 @@ impl Model for OllamaModel {
                 })
                 .collect();
 
+            let mut options_map = serde_json::Map::new();
+            options_map.insert("num_ctx".to_string(), json!(self.config.num_ctx));
+            options_map.insert("temperature".to_string(), json!(self.config.temperature));
+            if let Some(np) = self.config.num_predict {
+                options_map.insert("num_predict".to_string(), json!(np));
+            }
+
             let req = OllamaChatRequest {
                 model: &self.config.model_name,
                 messages: messages_payload,
                 stream: false,
                 tools: tools_payload,
-                options: json!({
-                    "num_ctx": self.config.num_ctx,
-                    "temperature": self.config.temperature,
-                }),
+                options: Value::Object(options_map),
             };
 
-            let res = self
-                .client
-                .post(&endpoint)
-                .json(&req)
-                .send()
-                .await?
-                .error_for_status()?;
+            let res = match self.client.post(&endpoint).json(&req).send().await {
+                Ok(r) => match r.error_for_status() {
+                    Ok(r2) => r2,
+                    Err(e) => {
+                        if e.is_timeout() {
+                            return Err(ModelError::Timeout(self.config.request_timeout));
+                        }
+                        return Err(ModelError::Transport(e));
+                    }
+                },
+                Err(e) => {
+                    if e.is_timeout() {
+                        return Err(ModelError::Timeout(self.config.request_timeout));
+                    }
+                    return Err(ModelError::Transport(e));
+                }
+            };
 
             let chat_res: OllamaChatResponse = res.json().await?;
 

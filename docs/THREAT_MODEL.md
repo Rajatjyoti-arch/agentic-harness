@@ -7,107 +7,90 @@ The goal of this security architecture is to provide **fail-closed, type-enforce
 
 ---
 
-## 2. Security Architecture & Invariants
+## 2. Controls Currently Implemented and Tested
 
-### A. Type-Enforced Execution Choke Point (`AuthorizedCall`)
-- **Unrepresentable Policy Bypass:**
-  - `AuthorizedCall` has strictly private fields (`exe: String, args: Vec<String>`) with no public constructor.
-  - The ONLY mechanism to construct an `AuthorizedCall` is via successful evaluation by a `Policy` (`validate_command` / `evaluate`).
-  - `ScopedRunner::execute(&self, call: &AuthorizedCall, cancel: &CancellationToken)` accepts ONLY `&AuthorizedCall`. All raw, untrusted execution entry points (`ScopedRunner::run`) have been deleted.
-  - Verification hooks call the identical `Policy::evaluate` method with zero exceptions. If verification is misconfigured with an interpreter (e.g. `sh`), it is denied at the gate, producing zero execution.
+- **Type-Enforced Execution Gate (`AuthorizedCall`):**
+  - `AuthorizedCall` has private fields (`exe: String, args: Vec<String>`) with no public constructor outside `src/policy.rs`.
+  - The only mechanism to construct an `AuthorizedCall` is via successful evaluation by a `Policy` (`evaluate`).
+  - `ScopedRunner::execute` accepts ONLY `&AuthorizedCall`. All raw, untrusted execution entry points have been eliminated.
+  - Automated verification commands traverse the identical policy gate.
 
-### B. Shrunk Allowlist & Tool Boundary
-- **Command Allowlist:** Strictly limited to `["cargo", "rustc"]`.
-- **Elimination of `cat`, `ls`, `git`:**
-  - `cat` and `ls` circumvent path jailing because argument paths are not verified like file-tool paths.
-  - `git` has a broad attack surface: `git diff` can execute arbitrary external diff/pager drivers from repo config, and commands like `git checkout` or `git branch -D` mutate repository state.
-  - All file reads, writes, and directory listings MUST traverse the typed, path-jailed tools (`read_file`, `write_file`, `list_dir`).
-- **Interpreters Prohibited:** All shells and script interpreters (`sh`, `bash`, `zsh`, `python*`, `node`, `perl`, `ruby`, `env`) are blocked by policy.
+- **Fail-Closed Policy Allowlist:**
+  - Allowed binaries are strictly limited to `["cargo", "rustc"]`.
+  - Dangerous utilities (`cat`, `ls`, `git`) and shell interpreters (`sh`, `bash`, `zsh`, `python*`, `node`, `perl`, `ruby`, `env`) are denied at policy evaluation.
+  - File operations must traverse typed, path-jailed tools (`read_file`, `write_file`, `list_dir`).
 
-### C. Verifier Integrity & Reward Hacking Prevention
-- **Confinement of Agent Mutations to `src/`:**
-  - The agent's `write_file` tool is restricted strictly to writing within `<workspace>/src/`.
-  - Attempts to target `tests/`, `Cargo.toml`, or verification scripts outside `src/` are rejected with `PolicyDecision::Deny`.
-  - The test suite and verification logic remain completely immutable to the agent, eliminating the possibility of self-repair cheating (e.g. replacing failing assertions with `assert!(true)` or `exit 0`).
-- **Read-Only Workspace Root in Sandbox:**
-  - In bubblewrap, `<workspace_root>` is mounted `--ro-bind` at the kernel level.
-  - Only `<workspace_root>/src` is mounted `--bind` (read-write).
-  - Crucial project files (`Cargo.toml`, `Cargo.lock`, `tests/`, `.cargo/config.toml`, `build.rs`) cannot be altered by test-time code execution; write syscalls fail with `EROFS` (Read-only file system).
-- **Libtest Integrity & Per-Test-Name Matching:**
-  - The verifier does not rely on process exit codes alone.
-  - It parses `running N tests`, verifies each individual `test <name> ... ok` line appears with unique test names, and requires the summary `test result: ok. N passed; 0 failed` with $N == \text{expected}$.
-  - Any premature process termination (e.g. `std::process::exit(0)`) or forged summary lines without matching test names are rejected as verification failures.
+- **Kernel-Level Bubblewrap Confinement:**
+  - **Read-Only Container Root (`--remount-ro /`):** The container root tmpfs is remounted strictly read-only. Creating files under `/` fails with `EROFS` (tested by `test_11d_sandbox_root_ro_write_fails_with_erofs`).
+  - **Read-Only Device Filesystem (`--remount-ro /dev`):** Devtmpfs contains only standard POSIX virtual device nodes (`null`, `zero`, `full`, `random`, `urandom`, `tty`) and is remounted read-only.
+  - **Read-Only `tests/` (`--ro-bind tests/ tests/`):** The test directory has a dedicated read-only kernel mount. Writes fail with `EROFS` (tested by `test_11d_sandbox_tests_dir_ro_write_fails_with_erofs`).
+  - **Read-Only Workspace Configuration:** Root workspace files (`Cargo.toml`, `Cargo.lock`, `.cargo/`, `build.rs`) are mounted read-only. Overwrites fail with `EROFS` (tested by `test_11d_sandbox_unintended_workspace_cargo_toml_ro_fails`).
+  - **Authorized `src/` Read-Write Zone:** Only `<workspace>/src` is mounted read-write for model mutations (tested by `test_11d_sandbox_authorized_src_dir_write_succeeds`).
+  - **Host Path Isolation:** Host sensitive directories (`/etc/shadow`, `/etc/passwd`, `/root`, host `$HOME`) are completely unmapped or masked with empty tmpfs (tested by `test_11d_sandbox_unauthorized_host_paths_inaccessible`).
+  - **Ephemeral Compilation Cache:** Host `target/` is not bound; `CARGO_TARGET_DIR` points to `/tmp/target` in tmpfs, eliminating build-cache poisoning (tested by `test_g1_target_dir_tmpfs_confinement_prevents_cache_poisoning`).
+  - **Bounded `tmpfs` Limits:**
+    - `/tmp` capped at 1 GiB (`--size 1073741824`).
+    - `$HOME` capped at 64 MiB (`--size 67108864`).
+    - `/dev/shm` capped at 64 MiB (`--size 67108864`).
+    - Writes exceeding capacity fail with `ENOSPC` (tested by `test_i2_sandboxed_mounts_and_home_tmpfs_enospc`).
+  - **Terminal Injection Prevention (`--new-session`):** Isolates the process in a new session, preventing `TIOCSTI` ioctl terminal injection into the host shell.
+  - **Namespace Unsharing (`--unshare-all`):** Unshares mount, IPC, PID, network, UTS, and cgroup namespaces. Network access is disabled.
 
-### D. Minimal Sandbox Mounts & Secret Isolation
-When Bubblewrap (`bwrap`) is active:
-- **Terminal Injection Prevention (`--new-session`):**
-  - Isolates the sandboxed process in a new session, preventing `TIOCSTI` ioctl terminal input injection into the host shell.
-- **Narrowed `/etc` Mounts:**
-  - Rather than binding entire `/etc`, only dynamic linker and timezone files are bound:
-    - `/etc/ld.so.cache`, `/etc/ld.so.conf`, `/etc/ld.so.conf.d`
-    - `/etc/localtime`
-  - Sensitive files (`/etc/passwd`, `/etc/shadow`, `/etc/machine-id`, `/etc/hostname`) are completely unmapped.
-- **No Global Root Bind:** Dropped `--ro-bind / /`. The sandbox mounts ONLY what is strictly required:
-  - `--ro-bind /usr /usr`
-  - Symlinks / ro-binds for `/bin`, `/lib`, `/lib64`
-  - `--dir /etc` with specific linker/timezone file overlays
-  - `--proc /proc --dev /dev --size 1073741824 --tmpfs /tmp`
-- **Masking of `$HOME` with tmpfs:**
-  - The user's home directory is masked by mounting an empty `--tmpfs` over `$HOME`. Host credentials (`~/.ssh`, `~/.aws`, `~/.config`, `.env`) do not exist inside the sandbox.
-  - Secret laundering (reading a host secret inside the sandbox and persisting it into the workspace) is physically impossible because the host filesystem outside `/usr` and `/etc` is not mounted.
-- **Isolated Workspace Mount & Persistence Channel Removal:**
-  - The workspace root is mounted `--ro-bind`, with only `src/` mounted read-write.
-  - `target/` is NOT mounted from the host workspace; `CARGO_TARGET_DIR` is redirected to `/tmp/target` in ephemeral tmpfs. This removed a persistence channel, preventing build-cache poisoning or persistent artifact planting across invocations.
-- **Bounded `/tmp`, `$HOME`, and `/dev/shm` tmpfs:**
-  - Bubblewrap mounts `/tmp` with `--size 1073741824 --tmpfs /tmp` (1 GiB ceiling), preventing disk or memory exhaustion from runaway sandboxed writes.
-  - Bubblewrap mounts `$HOME` with `--size 67108864 --tmpfs $HOME` (64 MiB ceiling).
-  - Bubblewrap mounts `/dev/shm` with `--dir /dev/shm --size 67108864 --tmpfs /dev/shm` (64 MiB ceiling).
-  - Bubblewrap's root `/` and `/dev` base mount are created internally by bwrap without user-specified size options; all user-accessible writable locations (`/tmp`, `$HOME`, `/dev/shm`, and `<workspace>/src`) are strictly size-capped or write-confined.
-- **Single Named Exception: Sandboxed Lockfile Generation (`src/exec.rs:89-173`):**
-  - If a workspace contains `Cargo.toml` without a `Cargo.lock`, `ScopedRunner::execute_internal` pre-creates an empty `Cargo.lock` on the host and runs `cargo generate-lockfile --offline` in a dedicated bubblewrap jail with `--bind Cargo.lock` before executing user code.
-  - This is an internal prerequisite required by `--locked` when `<workspace_root>` is mounted read-only. It only works for dependency-free crates because `--offline` forbids network access.
-- **Namespace Unsharing:**
-  - `--unshare-all` unshares mount, IPC, PID, network, UTS, and cgroup namespaces.
-  - Zero network exfiltration surface (network namespace is disconnected).
-  - `--die-with-parent` guarantees container cleanup if the parent harness process terminates.
+- **Verifier Multi-Summary Integrity & Baseline Derivation:**
+  - Pristine baseline test suite captured before Turn 1 via `cargo test --offline --locked -- --list`.
+  - Parses and aggregates across ALL libtest `test result:` summary lines.
+  - Requires 0 failed, 0 ignored, 0 filtered out, and every baseline test name present exactly once.
+  - Rejects deleted tests, ignored tests, and early exits like `std::process::exit(0)` (tested by `test_11d_adversarial_exit_zero_before_reporting_fails_verification`).
 
-### E. Process Tree Lifecycle & Resource Limits
-- **Process Group Termination:**
-  - In `pre_exec`, `setpgid(0, 0)` isolates the child into a dedicated process group.
-  - On timeout or `CancellationToken` cancellation, `libc::kill(-pgid, SIGKILL)` terminates the entire process group simultaneously, preventing orphan sleep processes.
-  - Reaping via `child.wait().await` prevents zombie processes.
-- **POSIX Resource Limits (`setrlimit`):**
-  - `RLIMIT_AS`: 4 GiB virtual address space ceiling per process (default, configurable per runner). RLIMIT_RSS is not enforced by the Linux kernel; a real RSS cap needs cgroup v2 memory.max; not implemented.
-  - `RLIMIT_CPU`: 60s soft limit, 61s hard limit (`SIGKILL`).
-  - `RLIMIT_FSIZE`: 64 MB maximum generated file size.
-  - `RLIMIT_NPROC`: Inherited from the calling user and never raised (preventing privilege escalation while avoiding Linux `EAGAIN` fork failures).
-- **Stream Caps:**
-  - Standard output and standard error are capped at 512 KB via `tokio::io::AsyncReadExt::take`.
+- **Process Tree Management & Cancellation:**
+  - `setpgid(0, 0)` isolates child into its own process group.
+  - Timeouts and cancellations terminate the entire process group via `SIGTERM` followed by `SIGKILL` (tested by `test_t3_rewritten_timeout_kills_grandchild_process_group` and `test_11d_explicit_cancellation_aborts_loop_promptly`).
+
+- **Native Ollama Tool-Calling Protocol:**
+  - Serializes `role: "tool"`, `tool_name: "<name>"`, and stringified `content`.
+  - Correlates tool requests with results in exact sequence (tested by `test_11d_native_ollama_tool_payload_format` and `test_11d_multiple_tool_calls_and_results_in_one_turn`).
+  - Connect timeout (5s) and request timeout (configurable, default 300s) prevent permanent hangs (tested by `test_11d_provider_timeout_with_slow_server`).
 
 ---
 
-## 3. Empirical Verification Evidence & Confinement Boundaries
+## 3. Controls Implemented but Not Independently Verified
 
-### A. Zero-Dependency Fixture Verification
-- **Verified Environment:** Confinement and self-repair loops were empirically verified using a zero-dependency Cargo fixture crate (`reconciliation_fixture`) under offline compilation (`cargo test --offline`).
-- **`RLIMIT_AS` (2 GiB Ceiling):** Verified sufficient for compiling and running unit tests on zero-dependency fixtures without triggering out-of-memory aborts.
-- **`CARGO_HOME` on tmpfs:** When `$HOME` is masked by an empty tmpfs, Cargo operates with `$HOME/.cargo` in temporary memory, avoiding access to the host user's personal Cargo configuration or registry cache.
-
-### B. Confirmed Confinement Boundaries & Non-Supported Workloads
-1. **No External Registry Dependencies:** Because network namespaces are unshared (`--unshare-all`) and `$HOME/.cargo` is an empty tmpfs, the sandboxed runner cannot fetch or download external crates from `crates.io`. Projects requiring third-party crates must have dependencies pre-vendored or pre-built before entering the sandbox.
-2. **No Path Dependencies Outside Workspace:** Path dependencies resolving outside the declared workspace jail (e.g. `../agentic-harness` from a consumer crate) do not exist inside the container because only `<workspace>` is bind-mounted. All source code and local dependencies must reside within the workspace tree.
-3. **Memory Limits for Large Real-World Crates:** Empirical evidence for `RLIMIT_AS = 2 GiB` is strictly limited to small fixture crates. Complex procedural macros and heavy linking trees (e.g. `tokio`, `serde_derive`, `wasm-bindgen`) may require larger virtual address space limits or pre-warmed target caches.
-
-### C. Stated Residual Risk: In-Process Test Runner Address Space Sharing
-- **Vulnerability Surface:** Standard `cargo test` executes the test harness and the tested library inside the same Linux process address space.
-- **Identified Residual Attack:** While `println!` is captured by libtest and forged summaries without matching test records are rejected by the harness parser, an intentionally adversarial payload could theoretically use direct low-level syscalls (`libc::write(1, ...)`) to forge exact per-test lines (`test <name> ... ok`) and summary lines (`test result: ok. N passed; 0 failed`) before calling `exit(0)`.
-- **Production Defense:** For hostile multi-tenant environments where the agent is explicitly adversarial rather than faulty, test execution must be isolated out-of-process (e.g., using `cargo nextest` or JUnit/JSON structured output streams captured across dedicated IPC pipes rather than parsing stdout).
+- **`RLIMIT_CPU` Enforcement:**
+  Configured in `pre_exec` (soft 60s, hard 61s). While unit tests verify the `setrlimit` call succeeds, independent verification with an infinite CPU busy-loop workload under sandbox execution has not been conducted.
+- **`RLIMIT_FSIZE` Enforcement:**
+  Configured in `pre_exec` (64 MiB). Independent verification of a process attempting unbuffered write syscalls exceeding 64 MiB without hitting the tmpfs bound has not been isolated into a standalone test.
+- **Offline Lockfile Generation Exception:**
+  `ScopedRunner::execute_internal` runs `cargo generate-lockfile --offline` in a dedicated sandbox when `Cargo.lock` is absent. Tested on zero-dependency fixtures, but complex workspace inheritance or multi-member crates have not been exhaustively exercised.
 
 ---
 
-## 4. Failure Modes Without Bubblewrap
+## 4. Known Limitations and Residual Risks
 
-If `bwrap` is not installed on the host system:
-- `DefaultPolicy` enforces `enforce_bwrap = true`. Any invocation of `cargo` or `rustc` fails closed with:
-  `"Execution denied: bubblewrap (bwrap) container isolation is not available on PATH"`.
-- The runner NEVER silently degrades to unconfined host execution.
+- **`RLIMIT_RSS` Not Enforced by Linux Kernel:**
+  POSIX virtual address space (`RLIMIT_AS`) is bounded, but resident set size (RSS) limits are ignored by the Linux kernel. A true resident memory ceiling requires cgroup v2 `memory.max`, which is not implemented in this prototype.
+- **Virtual Memory Ceiling Floor:**
+  `cargo test` compiling zero-dependency fixtures requires at least 2 GiB virtual address space (1.5 GiB with `-C link-arg=-Wl,--threads=1`). At 1 GiB or below, the linker/rustc aborts with out-of-memory errors. Complex dependencies or procedural macros require higher limits.
+- **Server-Side Ollama Inference Continues on Client Cancellation:**
+  Dropping the client HTTP connection terminates the agent loop and frees client-side processes immediately, but Ollama's non-streaming background runner continues generating tokens until completion or context limit.
+- **Offline Compilation Restriction:**
+  Network unsharing forbids network access. Crates with external dependencies not present in a pre-populated vendoring directory or local cache cannot compile.
+- **Workspace-Local Path Dependencies Only:**
+  Path dependencies resolving outside `<workspace>` fail because external host filesystems are unmounted.
+
+---
+
+## 5. Assumptions About Linux, Bubblewrap, and the Host Kernel
+
+- Assumes unprivileged user namespaces (`CLONE_NEWUSER`) or a setuid `bwrap` binary is available and functional on the host kernel.
+- Assumes kernel filesystem permissions and mount flags (`MS_RDONLY`) are correctly enforced by the Linux kernel VFS layer.
+- Assumes `/proc` and `/dev` virtual filesystems provided by Bubblewrap do not leak host kernel exploitable vulnerabilities.
+- Assumes `libc::setpgid` and `libc::kill(-pgid, ...)` correctly signal all child processes that do not create new process groups or detach sessions.
+
+---
+
+## 6. Threats Not Addressed by the Current Prototype
+
+- **Kernel Zero-Day Exploits:** Local privilege escalation via kernel vulnerabilities (e.g. Linux user namespace privilege escalation bugs) is out of scope.
+- **Hardware Side-Channels:** Microarchitectural side-channel attacks (Spectre, Meltdown, cache-timing attacks) between the sandboxed process and the host CPU are not mitigated.
+- **Host Filesystem Resource Starvation:** If the host filesystem runs out of disk space or inodes outside `/tmp`, the harness cannot compensate.
+- **Compromised Host Toolchain:** If system binaries under `/usr` (`rustc`, `cargo`, dynamic linkers) are maliciously tampered with on the host, the sandbox inherits them.

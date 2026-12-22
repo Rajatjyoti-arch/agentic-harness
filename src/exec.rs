@@ -151,6 +151,8 @@ impl ScopedRunner {
                     "/proc".to_string(),
                     "--dev".to_string(),
                     "/dev".to_string(),
+                    "--remount-ro".to_string(),
+                    "/dev".to_string(),
                     "--dir".to_string(),
                     "/dev/shm".to_string(),
                     "--size".to_string(),
@@ -161,6 +163,28 @@ impl ScopedRunner {
                     "1073741824".to_string(),
                     "--tmpfs".to_string(),
                     "/tmp".to_string(),
+                ]);
+
+                if let Ok(home) = std::env::var("HOME") {
+                    let home_path = PathBuf::from(&home);
+                    if let Some(parent) = home_path.parent() {
+                        bwrap_lock_args
+                            .extend(["--dir".to_string(), parent.to_string_lossy().into_owned()]);
+                    }
+                    bwrap_lock_args.extend([
+                        "--dir".to_string(),
+                        home_path.to_string_lossy().into_owned(),
+                        "--size".to_string(),
+                        "67108864".to_string(),
+                        "--tmpfs".to_string(),
+                        home_path.to_string_lossy().into_owned(),
+                    ]);
+                }
+
+                // Enforce read-only container root tmpfs before workspace bindings
+                bwrap_lock_args.extend([
+                    "--remount-ro".to_string(),
+                    "/".to_string(),
                     "--ro-bind".to_string(),
                     self.workspace_root.to_string_lossy().into_owned(),
                     self.workspace_root.to_string_lossy().into_owned(),
@@ -244,11 +268,14 @@ impl ScopedRunner {
                 }
             }
 
-            // Standard runtime mounts: proc, dev, bounded /dev/shm (64 MiB), bounded /tmp (1 GiB)
+            // Standard runtime mounts: proc, dev (restricted/remounted read-only),
+            // bounded /dev/shm (64 MiB), bounded /tmp (1 GiB)
             bwrap_args.extend([
                 "--proc".to_string(),
                 "/proc".to_string(),
                 "--dev".to_string(),
+                "/dev".to_string(),
+                "--remount-ro".to_string(),
                 "/dev".to_string(),
                 "--dir".to_string(),
                 "/dev/shm".to_string(),
@@ -278,6 +305,9 @@ impl ScopedRunner {
                 ]);
             }
 
+            // Remount container root filesystem strictly read-only
+            bwrap_args.extend(["--remount-ro".to_string(), "/".to_string()]);
+
             // Workspace confinement:
             // Mount workspace root strictly read-only. This protects Cargo.toml,
             // Cargo.lock, tests/, .cargo/, build.rs from being tampered with by
@@ -295,6 +325,16 @@ impl ScopedRunner {
                     "--bind".to_string(),
                     src_dir.to_string_lossy().into_owned(),
                     src_dir.to_string_lossy().into_owned(),
+                ]);
+            }
+
+            // Explicitly enforce kernel-level read-only mount on tests/
+            let tests_dir = self.workspace_root.join("tests");
+            if tests_dir.is_dir() {
+                bwrap_args.extend([
+                    "--ro-bind".to_string(),
+                    tests_dir.to_string_lossy().into_owned(),
+                    tests_dir.to_string_lossy().into_owned(),
                 ]);
             }
 
@@ -384,6 +424,7 @@ impl ScopedRunner {
         // Configure piped stdout and stderr for streaming truncation
         cmd.stdout(std::process::Stdio::piped());
         cmd.stderr(std::process::Stdio::piped());
+        cmd.kill_on_drop(true);
 
         let start_time = Instant::now();
         let mut child = cmd.spawn()?;
@@ -416,6 +457,31 @@ impl ScopedRunner {
         // Get process ID for pgid targeting
         let child_pid = child.id().map(|id| id as i32);
 
+        // Guard that ensures the process group is killed even if the async future is dropped mid-execution
+        struct ProcessGroupGuard {
+            pid: Option<i32>,
+            active: bool,
+        }
+
+        impl Drop for ProcessGroupGuard {
+            fn drop(&mut self) {
+                if self.active
+                    && let Some(pid) = self.pid
+                {
+                    #[cfg(unix)]
+                    unsafe {
+                        libc::kill(-pid, libc::SIGKILL);
+                        libc::kill(pid, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+
+        let mut pg_guard = ProcessGroupGuard {
+            pid: child_pid,
+            active: true,
+        };
+
         // Wait with wall-clock timeout and cooperative cancellation token
         let timeout_duration = self.default_timeout;
         let wait_result = tokio::select! {
@@ -426,6 +492,7 @@ impl ScopedRunner {
 
         match wait_result {
             Ok(status) => {
+                pg_guard.active = false;
                 let duration = start_time.elapsed();
                 let mut stdout_raw = stdout_task.await.unwrap_or_default();
                 let mut stderr_raw = stderr_task.await.unwrap_or_default();

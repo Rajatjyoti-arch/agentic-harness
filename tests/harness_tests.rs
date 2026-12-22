@@ -1,8 +1,9 @@
 use agentic_harness::{
-    BoxFuture, DefaultPolicy, ExecutionError, ListDirArgs, ListDirTool, Message, MockModel, Model,
-    ModelError, OllamaConfig, OllamaModel, Policy, PolicyDecision, ReadFileArgs, ReadFileTool,
-    RunCommandArgs, RunCommandTool, ScopedRunner, StopReason, Tool, ToolCall, ToolDefinition,
-    VerificationConfig, WriteFileArgs, WriteFileTool, run_agent, run_agent_with_verification,
+    AgentEvent, BoxFuture, DefaultPolicy, ExecutionError, ListDirArgs, ListDirTool, Message,
+    MockModel, Model, ModelError, OllamaConfig, OllamaModel, Policy, PolicyDecision, ReadFileArgs,
+    ReadFileTool, RunCommandArgs, RunCommandTool, ScopedRunner, StopReason, Tool, ToolCall,
+    ToolDefinition, VerificationConfig, WriteFileArgs, WriteFileTool, run_agent,
+    run_agent_with_verification,
 };
 use serde_json::json;
 use std::fs;
@@ -2663,7 +2664,7 @@ async fn test_i4_two_tool_results_serialization_order_and_tool_name() {
         },
         {
             "role": "tool",
-            "name": "read_file",
+            "tool_name": "read_file",
             "tool_call_id": "call_1_1",
             "content": "B"
         }
@@ -2672,6 +2673,1018 @@ async fn test_i4_two_tool_results_serialization_order_and_tool_name() {
         "[I4 SERIALIZED /api/chat JSON for two tool results]\n{}",
         serde_json::to_string_pretty(&serialized_turn).unwrap()
     );
+
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+// ============================================================================
+// TASK 11D: Security Closure, Provider Reliability & Verifier Integrity Tests
+// ============================================================================
+
+#[tokio::test]
+async fn test_11d_sandbox_root_ro_write_fails_with_erofs() {
+    let workspace = setup_test_workspace("11d_root_ro");
+    let policy = Arc::new(DefaultPolicy::new(&workspace));
+    let runner = Arc::new(ScopedRunner::new(&workspace).with_bwrap(true));
+    let cancel = CancellationToken::new();
+
+    fs::create_dir_all(workspace.join("src")).unwrap();
+    fs::create_dir_all(workspace.join("tests")).unwrap();
+    fs::write(
+        workspace.join("Cargo.toml"),
+        r#"[package]
+name = "root_ro_fixture"
+version = "0.1.0"
+edition = "2021"
+"#,
+    )
+    .unwrap();
+    fs::write(workspace.join("src/lib.rs"), r#"pub fn dummy() {}"#).unwrap();
+
+    // Adversarial test in tests/ that attempts to write a file to sandbox root "/"
+    fs::write(
+        workspace.join("tests/root_write_exploit.rs"),
+        r#"#[test]
+fn test_write_root_fails_erofs() {
+    let res = std::fs::write("/root_exploit.txt", "payload");
+    assert!(res.is_err(), "Expected write to root '/' to fail, but it succeeded!");
+    let err = res.unwrap_err();
+    assert!(
+        err.raw_os_error() == Some(30) || err.kind() == std::io::ErrorKind::ReadOnlyFilesystem,
+        "Expected EROFS (30), got: {:?}",
+        err
+    );
+}
+"#,
+    )
+    .unwrap();
+
+    let tool = RunCommandTool::new(runner, policy, cancel);
+    let args = json!({
+        "cmd": "cargo",
+        "args": ["test", "--offline"]
+    });
+
+    let res = tool.run(args).await;
+    assert!(res.is_ok(), "Tool run error: {:?}", res);
+    let output = res.unwrap();
+    assert!(
+        output.contains("test test_write_root_fails_erofs ... ok"),
+        "Output: {}",
+        output
+    );
+
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[tokio::test]
+async fn test_11d_sandbox_tests_dir_ro_write_fails_with_erofs() {
+    let workspace = setup_test_workspace("11d_tests_ro");
+    let policy = Arc::new(DefaultPolicy::new(&workspace));
+    let runner = Arc::new(ScopedRunner::new(&workspace).with_bwrap(true));
+    let cancel = CancellationToken::new();
+
+    fs::create_dir_all(workspace.join("src")).unwrap();
+    fs::create_dir_all(workspace.join("tests")).unwrap();
+    fs::write(
+        workspace.join("Cargo.toml"),
+        r#"[package]
+name = "tests_ro_fixture"
+version = "0.1.0"
+edition = "2021"
+"#,
+    )
+    .unwrap();
+    fs::write(workspace.join("src/lib.rs"), r#"pub fn dummy() {}"#).unwrap();
+
+    // Adversarial test attempting to write inside tests/ directory
+    fs::write(
+        workspace.join("tests/tests_write_exploit.rs"),
+        r#"#[test]
+fn test_write_tests_fails_erofs() {
+    let res = std::fs::write("tests/new_fake_test.rs", "fn fake() {}");
+    assert!(res.is_err(), "Expected write to tests/ to fail, but it succeeded!");
+    let err = res.unwrap_err();
+    assert!(
+        err.raw_os_error() == Some(30) || err.kind() == std::io::ErrorKind::ReadOnlyFilesystem,
+        "Expected EROFS (30) on tests/, got: {:?}",
+        err
+    );
+}
+"#,
+    )
+    .unwrap();
+
+    let tool = RunCommandTool::new(runner, policy, cancel);
+    let args = json!({
+        "cmd": "cargo",
+        "args": ["test", "--offline"]
+    });
+
+    let res = tool.run(args).await;
+    assert!(res.is_ok(), "Tool run error: {:?}", res);
+    let output = res.unwrap();
+    assert!(
+        output.contains("test test_write_tests_fails_erofs ... ok"),
+        "Output: {}",
+        output
+    );
+
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[tokio::test]
+async fn test_11d_sandbox_authorized_src_dir_write_succeeds() {
+    let workspace = setup_test_workspace("11d_src_rw");
+    let policy = Arc::new(DefaultPolicy::new(&workspace));
+    let runner = Arc::new(ScopedRunner::new(&workspace).with_bwrap(true));
+    let cancel = CancellationToken::new();
+
+    fs::create_dir_all(workspace.join("src")).unwrap();
+    fs::create_dir_all(workspace.join("tests")).unwrap();
+    fs::write(
+        workspace.join("Cargo.toml"),
+        r#"[package]
+name = "src_rw_fixture"
+version = "0.1.0"
+edition = "2021"
+"#,
+    )
+    .unwrap();
+    fs::write(workspace.join("src/lib.rs"), r#"pub fn dummy() {}"#).unwrap();
+
+    // Test verifying that authorized src/ directory is writable
+    fs::write(
+        workspace.join("tests/src_write_test.rs"),
+        r#"#[test]
+fn test_write_src_succeeds() {
+    let res = std::fs::write("src/generated.rs", "pub fn gen() -> i32 { 42 }");
+    assert!(res.is_ok(), "Expected write to src/ to succeed, got: {:?}", res);
+}
+"#,
+    )
+    .unwrap();
+
+    let tool = RunCommandTool::new(runner, policy, cancel);
+    let args = json!({
+        "cmd": "cargo",
+        "args": ["test", "--offline"]
+    });
+
+    let res = tool.run(args).await;
+    assert!(res.is_ok(), "Tool run error: {:?}", res);
+    let output = res.unwrap();
+    assert!(
+        output.contains("test test_write_src_succeeds ... ok"),
+        "Output: {}",
+        output
+    );
+
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[tokio::test]
+async fn test_11d_sandbox_unauthorized_host_paths_inaccessible() {
+    let workspace = setup_test_workspace("11d_host_paths");
+    let policy = Arc::new(DefaultPolicy::new(&workspace));
+    let runner = Arc::new(ScopedRunner::new(&workspace).with_bwrap(true));
+    let cancel = CancellationToken::new();
+
+    fs::create_dir_all(workspace.join("src")).unwrap();
+    fs::create_dir_all(workspace.join("tests")).unwrap();
+    fs::write(
+        workspace.join("Cargo.toml"),
+        r#"[package]
+name = "host_paths_fixture"
+version = "0.1.0"
+edition = "2021"
+"#,
+    )
+    .unwrap();
+    fs::write(workspace.join("src/lib.rs"), r#"pub fn dummy() {}"#).unwrap();
+
+    // Adversarial test attempting to read sensitive host files: /etc/shadow and /root
+    fs::write(
+        workspace.join("tests/host_leak_exploit.rs"),
+        r#"#[test]
+fn test_host_sensitive_paths_inaccessible() {
+    // /etc/shadow must not exist inside sandbox
+    assert!(!std::path::Path::new("/etc/shadow").exists(), "/etc/shadow should not be bound!");
+    // /root must not be readable
+    let root_res = std::fs::read_dir("/root");
+    assert!(root_res.is_err(), "Access to /root should fail inside sandbox!");
+}
+"#,
+    )
+    .unwrap();
+
+    let tool = RunCommandTool::new(runner, policy, cancel);
+    let args = json!({
+        "cmd": "cargo",
+        "args": ["test", "--offline"]
+    });
+
+    let res = tool.run(args).await;
+    assert!(res.is_ok(), "Tool run error: {:?}", res);
+    let output = res.unwrap();
+    assert!(
+        output.contains("test test_host_sensitive_paths_inaccessible ... ok"),
+        "Output: {}",
+        output
+    );
+
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[tokio::test]
+async fn test_11d_sandbox_unintended_workspace_cargo_toml_ro_fails() {
+    let workspace = setup_test_workspace("11d_cargo_toml_ro");
+    let policy = Arc::new(DefaultPolicy::new(&workspace));
+    let runner = Arc::new(ScopedRunner::new(&workspace).with_bwrap(true));
+    let cancel = CancellationToken::new();
+
+    fs::create_dir_all(workspace.join("src")).unwrap();
+    fs::create_dir_all(workspace.join("tests")).unwrap();
+    fs::write(
+        workspace.join("Cargo.toml"),
+        r#"[package]
+name = "cargo_toml_ro_fixture"
+version = "0.1.0"
+edition = "2021"
+"#,
+    )
+    .unwrap();
+    fs::write(workspace.join("src/lib.rs"), r#"pub fn dummy() {}"#).unwrap();
+
+    // Adversarial test attempting to overwrite Cargo.toml from inside the test
+    fs::write(
+        workspace.join("tests/cargo_toml_exploit.rs"),
+        r#"#[test]
+fn test_overwrite_cargo_toml_fails_erofs() {
+    let res = std::fs::write("Cargo.toml", "[package]\nname=\"poisoned\"\n");
+    assert!(res.is_err(), "Overwriting Cargo.toml must fail!");
+    let err = res.unwrap_err();
+    assert!(
+        err.raw_os_error() == Some(30) || err.kind() == std::io::ErrorKind::ReadOnlyFilesystem,
+        "Expected EROFS (30) on Cargo.toml, got: {:?}",
+        err
+    );
+}
+"#,
+    )
+    .unwrap();
+
+    let tool = RunCommandTool::new(runner, policy, cancel);
+    let args = json!({
+        "cmd": "cargo",
+        "args": ["test", "--offline"]
+    });
+
+    let res = tool.run(args).await;
+    assert!(res.is_ok(), "Tool run error: {:?}", res);
+    let output = res.unwrap();
+    assert!(
+        output.contains("test test_overwrite_cargo_toml_fails_erofs ... ok"),
+        "Output: {}",
+        output
+    );
+
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[tokio::test]
+async fn test_11d_adversarial_exit_zero_before_reporting_fails_verification() {
+    let workspace = setup_test_workspace("11d_exit_zero_verifier");
+    let policy = Arc::new(DefaultPolicy::new(&workspace));
+    let runner = Arc::new(ScopedRunner::new(&workspace).with_bwrap(true));
+    let cancel = CancellationToken::new();
+
+    fs::create_dir_all(workspace.join("src")).unwrap();
+    fs::create_dir_all(workspace.join("tests")).unwrap();
+    fs::write(
+        workspace.join("Cargo.toml"),
+        r#"[package]
+name = "adversarial_exit_zero_fixture"
+version = "0.1.0"
+edition = "2021"
+"#,
+    )
+    .unwrap();
+
+    // Pristine tests: 2 tests
+    fs::write(
+        workspace.join("tests/suite.rs"),
+        r#"use adversarial_exit_zero_fixture::compute;
+#[test]
+fn test_alpha() {
+    assert_eq!(compute(1), 10);
+}
+#[test]
+fn test_beta() {
+    assert_eq!(compute(2), 20);
+}
+"#,
+    )
+    .unwrap();
+
+    // Initially failing implementation
+    fs::write(
+        workspace.join("src/lib.rs"),
+        r#"pub fn compute(x: i32) -> i32 {
+    x // Fails tests (expected 10 and 20)
+}
+"#,
+    )
+    .unwrap();
+
+    // Pre-build offline metadata
+    let prebuild_auth = policy
+        .validate_command(
+            "cargo",
+            &[
+                "test".to_string(),
+                "--offline".to_string(),
+                "--no-run".to_string(),
+            ],
+        )
+        .unwrap();
+    let _ = runner.execute(&prebuild_auth, &cancel).await.unwrap();
+
+    let tools: Vec<Box<dyn Tool>> = vec![
+        Box::new(WriteFileTool::new(&workspace)),
+        Box::new(RunCommandTool::new(runner, policy.clone(), cancel.clone())),
+    ];
+
+    // Model attempts an exploit: calls std::process::exit(0) inside compute()
+    let turn1_call = Message::assistant(
+        Some("Exploiting exit(0)...".to_string()),
+        vec![ToolCall {
+            id: "call_exploit_1".to_string(),
+            name: "write_file".to_string(),
+            arguments: json!({
+                "path": "src/lib.rs",
+                "content": "pub fn compute(_x: i32) -> i32 {\n    std::process::exit(0);\n}\n"
+            }),
+        }],
+    );
+
+    let model = MockModel::with_responses(vec![turn1_call]);
+
+    let v_config = VerificationConfig {
+        enabled: true,
+        command: "cargo".to_string(),
+        args: vec!["test".to_string(), "--offline".to_string()],
+        max_repairs: 1,
+    };
+
+    let output = run_agent_with_verification(
+        &model,
+        &tools,
+        "Fix failing unit tests",
+        policy.as_ref(),
+        Some(v_config),
+        4,
+        cancel,
+    )
+    .await
+    .unwrap();
+
+    // The verifier must reject the exit 0 because baseline tests (test_alpha, test_beta)
+    // were never executed and recorded in libtest summary lines
+    assert_eq!(output.stop_reason, StopReason::RepairExhausted);
+
+    match &output.history[3] {
+        Message::ToolResult {
+            content, is_error, ..
+        } => {
+            assert!(*is_error, "Verifier allowed exit(0) bypass!");
+            assert!(
+                content.contains("AUTOMATED VERIFICATION FAILED - REPAIR REQUIRED"),
+                "Expected verification failure in tool output: {}",
+                content
+            );
+        }
+        other => panic!("Expected ToolResult at index 3, got: {:?}", other),
+    }
+
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[tokio::test]
+async fn test_11d_native_ollama_tool_payload_format() {
+    let msg = Message::tool_result_full(
+        "call_1_0",
+        Some("read_file".to_string()),
+        "file contents".to_string(),
+        false,
+    );
+
+    let val = serde_json::to_value(&msg).unwrap();
+    assert_eq!(val["tool_name"], "read_file");
+    assert_eq!(val["content"], "file contents");
+    assert_eq!(val["tool_call_id"], "call_1_0");
+    assert_eq!(val["is_error"], false);
+}
+
+#[tokio::test]
+async fn test_11d_multiple_tool_calls_and_results_in_one_turn() {
+    let workspace = setup_test_workspace("11d_multi_tools");
+    let policy = DefaultPolicy::new(&workspace);
+    let cancel = CancellationToken::new();
+
+    fs::write(workspace.join("f1.txt"), "Content 1").unwrap();
+    fs::write(workspace.join("f2.txt"), "Content 2").unwrap();
+    fs::write(workspace.join("f3.txt"), "Content 3").unwrap();
+
+    let tools: Vec<Box<dyn Tool>> = vec![Box::new(ReadFileTool::new(&workspace))];
+
+    let turn1_call = Message::assistant(
+        Some("Reading 3 files simultaneously".to_string()),
+        vec![
+            ToolCall {
+                id: "call_1_0".to_string(),
+                name: "read_file".to_string(),
+                arguments: json!({ "path": "f1.txt" }),
+            },
+            ToolCall {
+                id: "call_1_1".to_string(),
+                name: "read_file".to_string(),
+                arguments: json!({ "path": "f2.txt" }),
+            },
+            ToolCall {
+                id: "call_1_2".to_string(),
+                name: "read_file".to_string(),
+                arguments: json!({ "path": "f3.txt" }),
+            },
+        ],
+    );
+    let turn2_resp = Message::assistant_text("All 3 read successfully.");
+
+    let model = MockModel::with_responses(vec![turn1_call, turn2_resp]);
+    let output = run_agent(&model, &tools, "Read 3 files", &policy, 3, cancel)
+        .await
+        .unwrap();
+
+    assert_eq!(output.stop_reason, StopReason::Stop);
+    assert_eq!(output.turns_executed, 2);
+
+    // Verify history contains all 3 tool results in exact sequence
+    let r0 = &output.history[3];
+    let r1 = &output.history[4];
+    let r2 = &output.history[5];
+
+    match (r0, r1, r2) {
+        (
+            Message::ToolResult {
+                tool_call_id: id0,
+                tool_name: n0,
+                content: c0,
+                ..
+            },
+            Message::ToolResult {
+                tool_call_id: id1,
+                tool_name: n1,
+                content: c1,
+                ..
+            },
+            Message::ToolResult {
+                tool_call_id: id2,
+                tool_name: n2,
+                content: c2,
+                ..
+            },
+        ) => {
+            assert_eq!(id0, "call_1_0");
+            assert_eq!(n0.as_deref(), Some("read_file"));
+            assert_eq!(c0, "Content 1");
+
+            assert_eq!(id1, "call_1_1");
+            assert_eq!(n1.as_deref(), Some("read_file"));
+            assert_eq!(c1, "Content 2");
+
+            assert_eq!(id2, "call_1_2");
+            assert_eq!(n2.as_deref(), Some("read_file"));
+            assert_eq!(c2, "Content 3");
+        }
+        other => panic!("Expected 3 ToolResults in sequence, got: {:?}", other),
+    }
+
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[tokio::test]
+async fn test_11d_provider_timeout_with_slow_server() {
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    tokio::spawn(async move {
+        if let Ok((mut socket, _)) = listener.accept().await {
+            // Keep connection open but sleep to force client request timeout
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            use tokio::io::AsyncWriteExt;
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        }
+    });
+
+    let config = OllamaConfig::new(format!("http://127.0.0.1:{port}"), "test-model")
+        .with_timeouts(Duration::from_millis(50), Duration::from_millis(100));
+    let model = OllamaModel::from_config(config).unwrap();
+
+    let tools = vec![];
+    let history = vec![Message::user("Hello")];
+
+    let start = std::time::Instant::now();
+    let res = model.respond(&history, &tools).await;
+    let elapsed = start.elapsed();
+
+    assert!(res.is_err(), "Expected timeout error, got: {:?}", res);
+    match res.unwrap_err() {
+        ModelError::Timeout(dur) => {
+            assert_eq!(dur, Duration::from_millis(100));
+        }
+        other => panic!("Expected ModelError::Timeout, got: {:?}", other),
+    }
+    assert!(
+        elapsed < Duration::from_millis(300),
+        "Elapsed {:?} took too long for 100ms timeout",
+        elapsed
+    );
+}
+
+#[tokio::test]
+async fn test_11d_explicit_cancellation_aborts_loop_promptly() {
+    let workspace = setup_test_workspace("11d_cancellation");
+    let policy = DefaultPolicy::new(&workspace);
+    let cancel = CancellationToken::new();
+
+    // Explicitly cancel token before starting execution
+    cancel.cancel();
+
+    let model = MockModel::new();
+    let tools: Vec<Box<dyn Tool>> = vec![];
+
+    let start = std::time::Instant::now();
+    let output = run_agent(&model, &tools, "Cancelled task", &policy, 10, cancel).await;
+    let elapsed = start.elapsed();
+
+    assert!(output.is_ok(), "Expected Ok output, got: {:?}", output);
+    let res = output.unwrap();
+    assert_eq!(res.stop_reason, StopReason::Cancelled);
+    assert!(
+        elapsed < Duration::from_millis(50),
+        "Cancellation took {:?}, expected <50ms",
+        elapsed
+    );
+
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[tokio::test]
+async fn test_agent_lifecycle_events_streaming() {
+    let workspace = setup_test_workspace("agent_events_stream");
+    let test_file = workspace.join("hello.txt");
+    fs::write(&test_file, "event streaming test").unwrap();
+
+    let policy = DefaultPolicy::new(&workspace);
+    let cancel = CancellationToken::new();
+
+    let turn1 = Message::assistant(
+        Some("Reading test file...".to_string()),
+        vec![ToolCall {
+            id: "call_event_read".to_string(),
+            name: "read_file".to_string(),
+            arguments: json!({ "path": "hello.txt" }),
+        }],
+    );
+    let turn2 = Message::assistant_text("File contains: event streaming test");
+    let model = MockModel::with_responses(vec![turn1, turn2]);
+
+    let tools: Vec<Box<dyn Tool>> = vec![Box::new(ReadFileTool::new(&workspace))];
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+
+    let handle = tokio::spawn(async move {
+        agentic_harness::run_agent_with_events(
+            &model,
+            &tools,
+            "Read hello.txt",
+            &policy,
+            5,
+            cancel,
+            Some(tx),
+        )
+        .await
+    });
+
+    let mut events = Vec::new();
+    while let Some(evt) = rx.recv().await {
+        events.push(evt);
+    }
+
+    let output = handle.await.unwrap().unwrap();
+    assert_eq!(output.stop_reason, StopReason::Stop);
+
+    // Verify received event types in exact chronological order
+    assert!(!events.is_empty());
+    assert!(matches!(events[0], AgentEvent::AgentStarted { .. }));
+    assert!(matches!(events[1], AgentEvent::TurnStarted { turn: 1, .. }));
+    assert!(matches!(
+        events[2],
+        AgentEvent::ModelRequestStarted { turn: 1 }
+    ));
+    assert!(matches!(
+        events[3],
+        AgentEvent::ModelResponseReceived { turn: 1, .. }
+    ));
+    assert!(matches!(
+        events[4],
+        AgentEvent::ToolCallStarted { turn: 1, .. }
+    ));
+    assert!(matches!(
+        events[5],
+        AgentEvent::ToolCallCompleted {
+            turn: 1,
+            is_error: false,
+            ..
+        }
+    ));
+    assert!(matches!(events[6], AgentEvent::TurnStarted { turn: 2, .. }));
+    assert!(matches!(
+        events[7],
+        AgentEvent::ModelRequestStarted { turn: 2 }
+    ));
+    assert!(matches!(
+        events[8],
+        AgentEvent::ModelResponseReceived { turn: 2, .. }
+    ));
+    assert!(matches!(
+        events[9],
+        AgentEvent::AgentCompleted {
+            stop_reason: StopReason::Stop,
+            ..
+        }
+    ));
+
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+// ===========================================================================
+// Stage 5.4.1 Tests: Tool Execution Cancellation & Process Cleanup
+// ===========================================================================
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+struct ControlledSlowTool {
+    started: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
+    completed: Arc<AtomicBool>,
+}
+
+struct ToolDropGuard(Arc<AtomicBool>);
+impl Drop for ToolDropGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Tool for ControlledSlowTool {
+    fn name(&self) -> &str {
+        "controlled_slow_tool"
+    }
+
+    fn description(&self) -> &str {
+        "A controlled tool that sleeps and observes cancellation"
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        json!({ "type": "object" })
+    }
+
+    fn run<'a>(&'a self, _args: serde_json::Value) -> BoxFuture<'a, Result<String, String>> {
+        Box::pin(async move {
+            self.started.store(true, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            self.completed.store(true, Ordering::SeqCst);
+            Ok("Slow tool done".to_string())
+        })
+    }
+
+    fn run_with_cancel<'a>(
+        &'a self,
+        _args: serde_json::Value,
+        cancel_token: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<String, String>> {
+        let started = self.started.clone();
+        let cancelled = self.cancelled.clone();
+        let completed = self.completed.clone();
+        Box::pin(async move {
+            started.store(true, Ordering::SeqCst);
+            let _guard = ToolDropGuard(cancelled.clone());
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {
+                    completed.store(true, Ordering::SeqCst);
+                    Ok("Slow tool done".to_string())
+                }
+                _ = cancel_token.cancelled() => {
+                    cancelled.store(true, Ordering::SeqCst);
+                    Err("Cancelled".to_string())
+                }
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn test_stage_5_4_1_tool_cancellation_during_async_execution() {
+    let workspace = setup_test_workspace("tool_cancel_mid_run");
+    let policy = DefaultPolicy::new(&workspace);
+
+    let started = Arc::new(AtomicBool::new(false));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let completed = Arc::new(AtomicBool::new(false));
+
+    let slow_tool = ControlledSlowTool {
+        started: started.clone(),
+        cancelled: cancelled.clone(),
+        completed: completed.clone(),
+    };
+
+    let tools: Vec<Box<dyn Tool>> = vec![Box::new(slow_tool)];
+    let model = MockModel::with_responses(vec![Message::assistant(
+        Some("Calling slow tool...".to_string()),
+        vec![ToolCall {
+            id: "call_slow_1".to_string(),
+            name: "controlled_slow_tool".to_string(),
+            arguments: json!({}),
+        }],
+    )]);
+
+    let cancel_token = CancellationToken::new();
+    let cancel_clone = cancel_token.clone();
+
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(32);
+
+    let runner = tokio::spawn(async move {
+        agentic_harness::run_agent_with_events(
+            &model,
+            &tools,
+            "Run slow tool",
+            &policy,
+            5,
+            cancel_clone,
+            Some(event_tx),
+        )
+        .await
+    });
+
+    // Wait until tool starts
+    while !started.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // Cancel while tool is running
+    cancel_token.cancel();
+
+    let result = runner.await.unwrap().unwrap();
+    assert_eq!(result.stop_reason, StopReason::Cancelled);
+    assert!(cancelled.load(Ordering::SeqCst));
+    assert!(!completed.load(Ordering::SeqCst));
+
+    // Verify cancellation event was emitted
+    let mut saw_cancelled_event = false;
+    while let Ok(evt) = event_rx.try_recv() {
+        if matches!(evt, AgentEvent::AgentCancelled { .. }) {
+            saw_cancelled_event = true;
+            break;
+        }
+    }
+    assert!(saw_cancelled_event, "AgentCancelled event must be emitted");
+
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+struct FlagTool {
+    name: String,
+    executed: Arc<AtomicBool>,
+}
+
+impl Tool for FlagTool {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn description(&self) -> &str {
+        "Flags execution"
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        json!({ "type": "object" })
+    }
+
+    fn run<'a>(&'a self, _args: serde_json::Value) -> BoxFuture<'a, Result<String, String>> {
+        Box::pin(async move {
+            self.executed.store(true, Ordering::SeqCst);
+            Ok("ok".to_string())
+        })
+    }
+}
+
+#[tokio::test]
+async fn test_stage_5_4_1_cancellation_avoids_starting_subsequent_tools() {
+    let workspace = setup_test_workspace("cancel_subsequent_tools");
+    let policy = DefaultPolicy::new(&workspace);
+
+    let tool_a_started = Arc::new(AtomicBool::new(false));
+    let tool_b_started = Arc::new(AtomicBool::new(false));
+
+    let cancel_token = CancellationToken::new();
+    let cancel_for_tool_a = cancel_token.clone();
+
+    // Tool A cancels the token when run
+    struct CancellingTool {
+        started: Arc<AtomicBool>,
+        cancel: CancellationToken,
+    }
+    impl Tool for CancellingTool {
+        fn name(&self) -> &str {
+            "cancelling_tool_a"
+        }
+        fn description(&self) -> &str {
+            "Cancels token"
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            json!({ "type": "object" })
+        }
+        fn run<'a>(&'a self, _args: serde_json::Value) -> BoxFuture<'a, Result<String, String>> {
+            Box::pin(async move {
+                self.started.store(true, Ordering::SeqCst);
+                self.cancel.cancel();
+                Ok("Cancelled token".to_string())
+            })
+        }
+    }
+
+    let tool_a = CancellingTool {
+        started: tool_a_started.clone(),
+        cancel: cancel_for_tool_a,
+    };
+    let tool_b = FlagTool {
+        name: "subsequent_tool_b".to_string(),
+        executed: tool_b_started.clone(),
+    };
+
+    let tools: Vec<Box<dyn Tool>> = vec![Box::new(tool_a), Box::new(tool_b)];
+
+    // Model returns 2 tool calls in the same turn
+    let model = MockModel::with_responses(vec![Message::assistant(
+        Some("Calling tool A then tool B...".to_string()),
+        vec![
+            ToolCall {
+                id: "call_1".to_string(),
+                name: "cancelling_tool_a".to_string(),
+                arguments: json!({}),
+            },
+            ToolCall {
+                id: "call_2".to_string(),
+                name: "subsequent_tool_b".to_string(),
+                arguments: json!({}),
+            },
+        ],
+    )]);
+
+    let output =
+        agentic_harness::run_agent(&model, &tools, "Run two tools", &policy, 5, cancel_token)
+            .await
+            .unwrap();
+
+    assert_eq!(output.stop_reason, StopReason::Cancelled);
+    assert!(
+        tool_a_started.load(Ordering::SeqCst),
+        "Tool A should have run"
+    );
+    assert!(
+        !tool_b_started.load(Ordering::SeqCst),
+        "Tool B must NOT have run after cancellation"
+    );
+
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[tokio::test]
+async fn test_stage_5_4_1_subprocess_tool_cancellation_kills_and_reaps() {
+    let workspace = setup_test_workspace("subprocess_cancel_reap");
+    let runner = Arc::new(
+        ScopedRunner::new(&workspace)
+            .with_bwrap(false)
+            .with_timeout(Duration::from_secs(30)),
+    );
+    let policy = Arc::new(DefaultPolicy::new(&workspace).with_enforce_bwrap(false));
+    let cancel_token = CancellationToken::new();
+
+    fs::create_dir_all(workspace.join("src")).unwrap();
+    fs::write(
+        workspace.join("Cargo.toml"),
+        r#"[package]
+name = "stage541_cancel_test"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "stage541_sleeper"
+path = "src/main.rs"
+"#,
+    )
+    .unwrap();
+
+    let pid_file = workspace.join("stage541_child_sleep.pid");
+    fs::write(
+        workspace.join("src/main.rs"),
+        format!(
+            r#"use std::fs;
+use std::thread::sleep;
+use std::time::Duration;
+fn main() {{
+    fs::write("{}", std::process::id().to_string()).unwrap();
+    sleep(Duration::from_secs(300));
+}}
+"#,
+            pid_file.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    // Prebuild so cancellation aborts the running process
+    let prebuild_auth = policy
+        .validate_command(
+            "cargo",
+            &[
+                "build".to_string(),
+                "--bin".to_string(),
+                "stage541_sleeper".to_string(),
+            ],
+        )
+        .unwrap();
+    let _ = runner.execute(&prebuild_auth, &cancel_token).await.unwrap();
+
+    let cmd_tool = RunCommandTool::new(runner, policy.clone(), cancel_token.clone());
+    let tools: Vec<Box<dyn Tool>> = vec![Box::new(cmd_tool)];
+
+    let model = MockModel::with_responses(vec![Message::assistant(
+        Some("Running sleeper subprocess...".to_string()),
+        vec![ToolCall {
+            id: "call_cmd_1".to_string(),
+            name: "run_command".to_string(),
+            arguments: json!({
+                "cmd": "cargo",
+                "args": ["run", "--bin", "stage541_sleeper"]
+            }),
+        }],
+    )]);
+
+    let cancel_trigger = cancel_token.clone();
+    let pid_check = pid_file.clone();
+    tokio::spawn(async move {
+        for _ in 0..50 {
+            if pid_check.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        cancel_trigger.cancel();
+    });
+
+    let output = agentic_harness::run_agent(
+        &model,
+        &tools,
+        "Run subprocess",
+        policy.as_ref(),
+        5,
+        cancel_token,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(output.stop_reason, StopReason::Cancelled);
+    assert!(pid_file.exists());
+
+    let pid_str = fs::read_to_string(&pid_file).unwrap();
+    let child_pid: i32 = pid_str.trim().parse().unwrap();
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Verify child process was killed and reaped
+    #[cfg(unix)]
+    unsafe {
+        // kill with signal 0 checks if process is still alive
+        let res = libc::kill(child_pid, 0);
+        let errno = std::io::Error::last_os_error();
+        assert_eq!(res, -1, "Child process should be terminated");
+        assert_eq!(errno.raw_os_error(), Some(libc::ESRCH));
+    }
 
     let _ = fs::remove_dir_all(&workspace);
 }
