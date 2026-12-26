@@ -1,0 +1,35 @@
+name: sahayak
+on:
+  push:
+    paths: [sahayak/**, Cargo.toml, Cargo.lock, .github/workflows/sahayak.yml]
+  pull_request:
+    paths: [sahayak/**, Cargo.toml, Cargo.lock, .github/workflows/sahayak.yml]
+
+jobs:
+  arch:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+      # The tests start their own sandboxes inside this one.
+      options: --privileged
+    steps:
+      - run: pacman -Syu --noconfirm --needed git rust bubblewrap chromium
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the version of the package counts the commits
+      - run: cargo fmt -p sahayak -- --check
+      - run: cargo clippy --locked -p sahayak --all-targets -- -D warnings
+      # Builds the package and runs all tests, as a normal user.
+      - run: |
+          useradd -m builder && chown -R builder .
+          su builder -c "cd sahayak/packaging && makepkg --noconfirm"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sahayak-arch
+          path: sahayak/packaging/*.pkg.tar.zst
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --locked -p sahayak
