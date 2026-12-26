@@ -1,0 +1,486 @@
+//! Makes sense of what small models actually write.
+//!
+//! A 4B model often picks the right action but gets the wrapping wrong: a tool call inside
+//! plain text, JSON with a missing brace, `cmd` instead of `command`. Fixing that here costs
+//! nothing. Sending it back to the model costs another slow turn.
+
+use crate::msg::ToolDef;
+use serde_json::{Map, Value};
+
+/// Parses JSON, forgiving the usual mistakes. `None` means it is not recoverable, which includes
+/// a text that was cut off: closing its quote would turn it into half a file or half a command.
+pub fn json(s: &str) -> Option<Value> {
+    let s = s.trim();
+    if let Ok(v) = serde_json::from_str::<Value>(s) {
+        // A JSON object that was itself quoted as a string.
+        if let Value::String(inner) = &v
+            && inner.trim_start().starts_with('{')
+        {
+            return json(inner);
+        }
+        return Some(v);
+    }
+    let start = s.find('{')?;
+    serde_json::from_str(&mend(&s[start..])?).ok()
+}
+
+/// One pass that quotes bare keys, swaps quote styles, drops trailing commas, escapes raw
+/// newlines and closes whatever was left open.
+fn mend(s: &str) -> Option<String> {
+    let c: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut stack = Vec::new();
+    let mut i = 0;
+    while i < c.len() {
+        match c[i] {
+            q @ ('"' | '\'') => {
+                out.push('"');
+                i += 1;
+                let mut closed = false;
+                while i < c.len() {
+                    match c[i] {
+                        '\\' if i + 1 < c.len() => {
+                            // Keep valid escapes; "\U" in a Windows path is not one.
+                            if "\"\\/bfnrtu".contains(c[i + 1]) {
+                                out.push('\\');
+                            } else if c[i + 1] != '\'' {
+                                out.push_str("\\\\");
+                            }
+                            out.push(c[i + 1]);
+                            i += 2;
+                        }
+                        ch if ch == q => {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                        '"' => {
+                            out.push_str("\\\"");
+                            i += 1;
+                        }
+                        '\n' => {
+                            out.push_str("\\n");
+                            i += 1;
+                        }
+                        '\r' => i += 1,
+                        '\t' => {
+                            out.push_str("\\t");
+                            i += 1;
+                        }
+                        ch => {
+                            out.push(ch);
+                            i += 1;
+                        }
+                    }
+                }
+                if !closed {
+                    return None;
+                }
+                out.push('"');
+            }
+            open @ ('{' | '[') => {
+                stack.push(if open == '{' { '}' } else { ']' });
+                out.push(open);
+                i += 1;
+            }
+            close @ ('}' | ']') => {
+                trim_comma(&mut out);
+                if stack.last() == Some(&close) {
+                    stack.pop();
+                    out.push(close);
+                }
+                i += 1;
+                if stack.is_empty() {
+                    break; // ignore anything after the object
+                }
+            }
+            ch if ch.is_alphabetic() || ch == '_' => {
+                let start = i;
+                while i < c.len() && (c[i].is_alphanumeric() || matches!(c[i], '_' | '-')) {
+                    i += 1;
+                }
+                let word: String = c[start..i].iter().collect();
+                match word.as_str() {
+                    "true" | "True" => out.push_str("true"),
+                    "false" | "False" => out.push_str("false"),
+                    "null" | "None" => out.push_str("null"),
+                    _ => {
+                        out.push('"');
+                        out.push_str(&word);
+                        out.push('"');
+                    }
+                }
+            }
+            ch => {
+                out.push(ch);
+                i += 1;
+            }
+        }
+    }
+    trim_comma(&mut out);
+    if out.trim_end().ends_with(':') {
+        out.push_str("null");
+    }
+    while let Some(close) = stack.pop() {
+        out.push(close);
+    }
+    Some(out)
+}
+
+fn trim_comma(out: &mut String) {
+    let keep = out.trim_end().len();
+    out.truncate(keep);
+    if out.ends_with(',') {
+        out.pop();
+    }
+}
+
+/// Finds tool calls written into the text. Returns them and the text with them removed.
+/// `names` are the tools that exist. Between the proper tags a name may be a little wrong;
+/// elsewhere it must be exact, so ordinary JSON in an answer is left alone.
+pub fn calls_in_text(text: &str, names: &[String]) -> (Vec<(String, Value)>, String) {
+    for (open, close, tagged) in [
+        ("<tool_call>", "</tool_call>", true),
+        ("<function_call>", "</function_call>", true),
+        ("```tool_call", "```", true),
+        ("```json", "```", false),
+    ] {
+        let (mut found, mut rest, mut left) = (Vec::new(), String::new(), text);
+        while let Some(i) = left.find(open) {
+            let body = &left[i + open.len()..];
+            // The file inside a call can contain the end mark itself, so try the next one too.
+            let ends = body.match_indices(close).map(|(j, _)| (j, j + close.len())).chain([(body.len(), body.len())]);
+            let hit = ends.take(50).find_map(|(j, after)| Some((call_from(&body[..j], names, tagged)?, after)));
+            let after = match hit {
+                Some((call, after)) => {
+                    rest.push_str(&left[..i]);
+                    found.push(call);
+                    after
+                }
+                None => {
+                    let after = body.find(close).map_or(body.len(), |j| j + close.len());
+                    rest.push_str(&left[..i + open.len() + after]);
+                    after
+                }
+            };
+            left = &body[after..];
+        }
+        if !found.is_empty() {
+            rest.push_str(left);
+            return (found, rest.trim().to_string());
+        }
+    }
+    // The whole reply is a bare call.
+    match Some(text.trim()).filter(|t| t.starts_with('{')).and_then(|t| call_from(t, names, false)) {
+        Some(call) => (vec![call], String::new()),
+        None => (vec![], text.to_string()),
+    }
+}
+
+fn call_from(s: &str, names: &[String], tagged: bool) -> Option<(String, Value)> {
+    let v = json(s)?;
+    let v = if v["function"].is_object() { v["function"].clone() } else { v };
+    let (key, name) =
+        ["tool", "tool_name", "function", "action", "name"].iter().find_map(|k| Some((*k, v[*k].as_str()?.to_string())))?;
+    let known = if tagged { tool_name(&name, names).is_some() } else { names.contains(&name) };
+    if !known {
+        return None;
+    }
+    let args = ["arguments", "args", "parameters", "input", "action_input"].iter().find_map(|k| v.get(*k)).cloned();
+    // The flat form {"tool": "read", "path": "a.txt"}. With "name" it could be any data.
+    let args = args.or_else(|| {
+        let mut m = v.as_object().cloned().filter(|_| tagged || key != "name")?;
+        m.shift_remove(key);
+        Some(Value::Object(m))
+    })?;
+    Some((name, args))
+}
+
+const ALIASES: &[(&str, &[&str])] = &[
+    ("command", &["cmd", "script", "shell_command", "code", "input", "commandline"]),
+    ("path", &["file", "file_path", "filepath", "filename", "file_name", "directory", "dir", "folder"]),
+    ("content", &["text", "contents", "data", "body", "file_content"]),
+    ("old", &["old_text", "old_string", "find", "search", "old_str", "original"]),
+    ("new", &["new_text", "new_string", "replace", "replacement", "new_str"]),
+    ("text", &["query", "pattern", "search", "keyword", "content", "value"]),
+    ("url", &["link", "address", "uri", "href", "target"]),
+    ("target", &["url", "link", "element", "host", "ip", "address", "selector", "id"]),
+    ("tasks", &["task", "jobs", "items"]),
+    ("name", &["file", "pattern", "glob", "tool"]),
+    ("start", &["offset", "line", "from", "start_line"]),
+    ("host", &["target", "ip", "address", "hostname"]),
+];
+
+/// Fits arguments to the tool's schema: unwraps, renames near-miss names, converts types.
+pub fn fit_args(def: &ToolDef, args: Value) -> Value {
+    let mut args = match args {
+        Value::String(s) => json(&s).unwrap_or_else(|| Value::String(s)),
+        other => other,
+    };
+    let Some(props) = def.params["properties"].as_object() else {
+        return args;
+    };
+    let required: Vec<&str> =
+        def.params["required"].as_array().map(|r| r.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+
+    // {"arguments": {...}} or {"run": {...}} wrapped once more than needed.
+    if let Some(m) = args.as_object()
+        && m.len() == 1
+        && let Some((k, inner)) = m.iter().next()
+        && inner.is_object()
+        && !props.contains_key(k)
+    {
+        args = inner.clone();
+    }
+    // A bare value for a tool with one required argument.
+    if !args.is_object() {
+        let mut m = Map::new();
+        if let (Some(first), false) = (required.first(), args.is_null()) {
+            m.insert((*first).to_string(), args);
+        }
+        args = Value::Object(m);
+    }
+    let Some(m) = args.as_object_mut() else {
+        return args;
+    };
+    for want in props.keys() {
+        if m.contains_key(want) {
+            continue;
+        }
+        let near = m
+            .iter()
+            .find(|(k, v)| {
+                // "pattern" is a file name with a wildcard, or the text to look for.
+                let glob = v.as_str().is_some_and(|v| v.contains(['*', '?']));
+                !props.contains_key(*k)
+                    && !(want == "name" && *k == "pattern" && !glob && props.contains_key("text"))
+                    && (k.eq_ignore_ascii_case(want)
+                        || ALIASES.iter().any(|(name, alts)| name == want && alts.contains(&k.to_lowercase().as_str())))
+            })
+            .map(|(k, _)| k.clone());
+        if let Some(k) = near
+            && let Some(v) = m.shift_remove(&k)
+        {
+            m.insert(want.clone(), v);
+        }
+    }
+    // The only argument a tool needs is missing and one with an unknown name is there.
+    let stray: Vec<String> = m.keys().filter(|k| !props.contains_key(*k)).cloned().collect();
+    if let ([need], [k]) = (required.as_slice(), stray.as_slice())
+        && !m.contains_key(*need)
+        && let Some(v) = m.shift_remove(k)
+    {
+        m.insert((*need).to_string(), v);
+    }
+    for (k, spec) in props {
+        let Some(v) = m.get_mut(k) else { continue };
+        if v.is_null() && !required.contains(&k.as_str()) {
+            m.shift_remove(k);
+            continue;
+        }
+        convert(v, spec["type"].as_str().unwrap_or(""));
+    }
+    args
+}
+
+fn convert(v: &mut Value, want: &str) {
+    let new = match (want, &*v) {
+        ("string", Value::Number(n)) => Some(Value::String(n.to_string())),
+        ("string", Value::Bool(b)) => Some(Value::String(b.to_string())),
+        ("string", Value::Array(a)) if a.iter().all(|x| x.is_string() || x.is_number()) => {
+            // A command as a list: ["grep", "two words", "a.txt"].
+            let word = |x: &Value| {
+                let w = x.as_str().map_or_else(|| x.to_string(), str::to_string);
+                if a.len() > 1 && w.contains(char::is_whitespace) { format!("'{}'", w.replace('\'', "'\\''")) } else { w }
+            };
+            Some(Value::String(a.iter().map(word).collect::<Vec<_>>().join(" ")))
+        }
+        ("integer", Value::String(s)) => s.trim().parse::<i64>().ok().map(Value::from),
+        ("integer", Value::Number(n)) if !n.is_i64() => n.as_f64().map(|f| Value::from(f as i64)),
+        ("number", Value::String(s)) => s.trim().parse::<f64>().ok().map(Value::from),
+        ("boolean", Value::String(s)) => match s.to_lowercase().as_str() {
+            "true" | "yes" | "1" => Some(Value::Bool(true)),
+            "false" | "no" | "0" => Some(Value::Bool(false)),
+            _ => None,
+        },
+        ("array", Value::String(s)) => {
+            Some(serde_json::from_str::<Vec<Value>>(s).map_or_else(|_| serde_json::json!([s]), Value::Array))
+        }
+        _ => None,
+    };
+    if let Some(n) = new {
+        *v = n;
+    }
+}
+
+/// The names small models reach for, mapped to the tool that does it here.
+const NAME_ALIASES: &[(&str, &[&str])] = &[
+    (
+        "run",
+        &[
+            "bash", "shell", "sh", "terminal", "execute", "exec", "command", "run_command", "execute_command", "run_shell",
+            "powershell", "cmd", "run_terminal_cmd", "run_shell_command",
+        ],
+    ),
+    ("read", &["read_file", "cat", "open_file", "view", "view_file", "get_file", "file_read", "type"]),
+    ("write", &["write_file", "create_file", "save_file", "file_write", "create", "save"]),
+    ("edit", &["edit_file", "replace", "str_replace", "modify", "update_file", "replace_in_file", "file_edit"]),
+    (
+        "find",
+        &[
+            "search", "grep", "list", "ls", "dir", "list_dir", "list_files", "list_directory", "glob", "search_files",
+            "find_files",
+        ],
+    ),
+    ("web", &["fetch", "web_fetch", "http_get", "get_url", "open_url", "browse", "curl"]),
+    ("browser", &["browser_navigate", "navigate", "browser_open", "browser_click"]),
+    ("delegate", &["spawn", "subagent", "sub_agent", "task", "swarm", "agents"]),
+];
+
+/// Resolves a tool name the model wrote to one that exists.
+pub fn tool_name(wrote: &str, exists: &[String]) -> Option<String> {
+    let clean = wrote.trim().trim_start_matches("functions.").trim_matches(['"', '`', '\'']);
+    if let Some(n) = exists.iter().find(|n| *n == clean) {
+        return Some(n.clone());
+    }
+    let low = clean.to_lowercase().replace('-', "_");
+    if let Some(n) = exists.iter().find(|n| n.to_lowercase().replace('-', "_") == low) {
+        return Some(n.clone());
+    }
+    if let Some((n, _)) = NAME_ALIASES.iter().find(|(_, alts)| alts.contains(&low.as_str()))
+        && exists.iter().any(|e| e == n)
+    {
+        return Some((*n).to_string());
+    }
+    // An MCP tool named without its server ("nmap_scan" for "kali_nmap_scan"), or a small typo.
+    let mut ends = exists.iter().filter(|n| {
+        let n = n.to_lowercase();
+        n.ends_with(&format!("_{low}")) || n.ends_with(&format!("/{low}"))
+    });
+    if let (Some(n), None) = (ends.next(), ends.next()) {
+        return Some(n.clone());
+    }
+    exists
+        .iter()
+        .map(|n| (distance(&low, &n.to_lowercase()), n))
+        .filter(|(d, n)| *d <= 1 && n.len() > 4)
+        .min_by_key(|(d, _)| *d)
+        .map(|(_, n)| n.clone())
+}
+
+fn distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut diag = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let next = (diag + usize::from(ca != *cb)).min(row[j] + 1).min(row[j + 1] + 1);
+            diag = row[j + 1];
+            row[j + 1] = next;
+        }
+    }
+    row[b.len()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json as j;
+
+    #[test]
+    fn mends_broken_json() {
+        for (bad, want) in [
+            (r#"{"command": "ls -la""#, j!({"command": "ls -la"})),
+            (r#"{'path': 'a.txt', }"#, j!({"path": "a.txt"})),
+            (r#"{path: "a.txt", start: 5}"#, j!({"path": "a.txt", "start": 5})),
+            ("{\"content\": \"a\nb\"}", j!({"content": "a\nb"})),
+            (r#"{"path": "C:\Users\me"}"#, j!({"path": "C:\\Users\\me"})),
+            (r#"{"a": [1, 2, {"b": True"#, j!({"a": [1, 2, {"b": true}]})),
+            (r#"{"q": "say "}"#, j!({"q": "say "})),
+            (r#""{\"command\": \"ls\"}""#, j!({"command": "ls"})),
+        ] {
+            assert_eq!(json(bad), Some(want), "input: {bad}");
+        }
+        assert_eq!(json("no braces here"), None);
+        assert_eq!(json(r#"{"path": "a.sh", "content": "rm -rf /tmp/x"#), None, "half a file is worse than none");
+    }
+
+    #[test]
+    fn reads_calls_written_as_text() {
+        let names = ["run", "read", "write"].map(String::from);
+        let (calls, rest) = calls_in_text(
+            "Let me look.\n<tool_call>\n{\"name\": \"run\", \"arguments\": {\"command\": \"ls\"}}\n</tool_call>",
+            &names,
+        );
+        assert_eq!(calls, vec![("run".into(), j!({"command": "ls"}))]);
+        assert_eq!(rest, "Let me look.");
+
+        let (calls, _) = calls_in_text("```json\n{\"tool\": \"read\", \"path\": \"a.txt\"}\n```", &names);
+        assert_eq!(calls, vec![("read".into(), j!({"path": "a.txt"}))]);
+
+        let (calls, _) = calls_in_text("<tool_call>{\"name\": \"run\", \"arguments\": {\"command\": \"ls\"}", &names);
+        assert_eq!(calls.len(), 1, "an unclosed tag still counts");
+
+        let file = r#"```json
+{"name": "write", "arguments": {"path": "a.md", "content": "use:\n```\nls\n```\ndone"}}
+```"#;
+        let (calls, _) = calls_in_text(file, &names);
+        assert_eq!(calls[0].1["content"], "use:\n```\nls\n```\ndone", "the end mark inside the file is not the end");
+    }
+
+    #[test]
+    fn leaves_ordinary_json_answers_alone() {
+        let names = ["run", "write"].map(String::from);
+        for text in [
+            "Here is the config:\n```json\n{\"name\": \"my-app\", \"port\": 80}\n```\nDone.",
+            "```json\n{\"name\": \"run\", \"port\": 80}\n```",
+            "```json\n{\"action\": \"create\", \"id\": 5}\n```",
+        ] {
+            let (calls, rest) = calls_in_text(text, &names);
+            assert!(calls.is_empty(), "{text}");
+            assert_eq!(rest, text);
+        }
+    }
+
+    fn def(params: Value) -> ToolDef {
+        ToolDef::new("t", "", params)
+    }
+
+    #[test]
+    fn fits_arguments_to_the_schema() {
+        let run = def(j!({"properties": {"command": {"type": "string"}}, "required": ["command"]}));
+        for given in [
+            j!({"cmd": "ls"}),
+            j!({"arguments": {"command": "ls"}}),
+            j!("ls"),
+            j!("{\"command\": \"ls\"}"),
+            j!({"whatever": "ls"}),
+        ] {
+            assert_eq!(fit_args(&run, given.clone()), j!({"command": "ls"}), "{given}");
+        }
+        let read = def(j!({"properties": {"path": {"type": "string"}, "start": {"type": "integer"}}, "required": ["path"]}));
+        assert_eq!(fit_args(&read, j!({"file_path": "a", "start": "12"})), j!({"path": "a", "start": 12}));
+        assert_eq!(fit_args(&read, j!({"path": "a", "start": null})), j!({"path": "a"}));
+        let many = def(j!({"properties": {"tasks": {"type": "array"}}, "required": ["tasks"]}));
+        assert_eq!(fit_args(&many, j!({"tasks": "one"})), j!({"tasks": ["one"]}));
+        assert_eq!(fit_args(&run, j!({"command": ["grep", "it's two", "a.txt"]})), j!({"command": r"grep 'it'\''s two' a.txt"}));
+        let find = def(j!({"properties": {"path": {"type": "string"}, "name": {"type": "string"}, "text": {"type": "string"}}}));
+        assert_eq!(fit_args(&find, j!({"pattern": "TODO"})), j!({"text": "TODO"}));
+        assert_eq!(fit_args(&find, j!({"pattern": "*.rs"})), j!({"name": "*.rs"}));
+        // Which of two it was meant to be can't be told, so the model is asked.
+        let edit = def(j!({"properties": {"path": {"type": "string"}, "old": {"type": "string"}}, "required": ["path", "old"]}));
+        assert_eq!(fit_args(&edit, j!({"path": "a", "note": "x"})), j!({"path": "a", "note": "x"}));
+    }
+
+    #[test]
+    fn resolves_near_miss_tool_names() {
+        let have: Vec<String> = ["run", "read", "find", "kali_nmap_scan"].map(String::from).to_vec();
+        let get = |n: &str| tool_name(n, &have);
+        assert_eq!(get("bash").as_deref(), Some("run"));
+        assert_eq!(get("read_file").as_deref(), Some("read"));
+        assert_eq!(get("nmap_scan").as_deref(), Some("kali_nmap_scan"));
+        assert_eq!(get("kali_nmap_scann").as_deref(), Some("kali_nmap_scan"));
+        assert_eq!(get("teleport"), None);
+    }
+}

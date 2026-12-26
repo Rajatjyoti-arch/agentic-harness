@@ -1,0 +1,723 @@
+//! Talks to the model server. Everything here serves one goal: on a slow machine, never
+//! make the model read something twice, and never leave the user staring at a blank screen.
+
+use crate::cancel::Cancel;
+use crate::msg::{Call, Msg, ToolDef};
+use crate::{repair, web};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::fmt;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Api {
+    Ollama,
+    OpenAi,
+}
+
+/// One model on one server. A swarm can use several.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Endpoint {
+    pub url: String,
+    pub model: String,
+    pub api: Api,
+    /// Name of the environment variable that holds the key. Keys are never stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_env: Option<String>,
+    /// Context window in tokens.
+    #[serde(default = "default_ctx")]
+    pub ctx: usize,
+    /// How many agents may use this server at once. 1 keeps a single cache slot warm.
+    #[serde(default = "one")]
+    pub parallel: usize,
+}
+
+fn default_ctx() -> usize {
+    8192
+}
+fn one() -> usize {
+    1
+}
+
+impl Endpoint {
+    pub fn is_local(&self) -> bool {
+        web::is_nearby(&self.url)
+    }
+}
+
+pub struct Ask<'a> {
+    pub msgs: &'a [Msg],
+    pub tools: &'a [ToolDef],
+    /// Every tool that can be called, also those not listed in `tools`.
+    pub names: &'a [String],
+    pub think: bool,
+    pub max_tokens: usize,
+}
+
+/// What the user can be shown while the model works.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Live<'a> {
+    /// Nothing has come back yet. `done` and `total` are prompt tokens, when the server says.
+    Waiting {
+        ms: u64,
+        done: usize,
+        total: usize,
+    },
+    Thinking(&'a str),
+    Text(&'a str),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Stats {
+    /// Prompt tokens in total, and how many of those were already in the cache.
+    pub prompt: usize,
+    pub cached: usize,
+    pub output: usize,
+    pub first_ms: u64,
+    pub total_ms: u64,
+    pub load_ms: u64,
+    pub prompt_ms: u64,
+    pub output_ms: u64,
+}
+
+impl Stats {
+    pub fn add(&mut self, o: &Stats) {
+        self.prompt += o.prompt;
+        self.cached += o.cached;
+        self.output += o.output;
+        self.first_ms += o.first_ms;
+        self.total_ms += o.total_ms;
+        self.load_ms += o.load_ms;
+        self.prompt_ms += o.prompt_ms;
+        self.output_ms += o.output_ms;
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Reply {
+    pub text: String,
+    pub calls: Vec<Call>,
+    pub stats: Stats,
+    /// The reply hit the output limit, so a tool call may be incomplete.
+    pub cut: bool,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum LlmError {
+    Cancelled,
+    Unreachable(String),
+    MissingModel(String),
+    Auth(String),
+    TooLong(String),
+    /// The model wrote a tool call that the server could not read.
+    BadCall(String),
+    Other(String),
+}
+
+impl fmt::Display for LlmError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LlmError::Cancelled => write!(f, "stopped"),
+            LlmError::Unreachable(url) => {
+                write!(f, "can't reach the model server at {url}. If you use Ollama, start it with: ollama serve")
+            }
+            LlmError::MissingModel(m) => {
+                write!(f, "the model \"{m}\" isn't installed. Get it with: ollama pull {m}")
+            }
+            LlmError::Auth(s) => write!(f, "the server refused the API key: {s}"),
+            LlmError::TooLong(s) => write!(f, "the conversation is too long for this model: {s}"),
+            LlmError::BadCall(s) | LlmError::Other(s) => write!(f, "{s}"),
+        }
+    }
+}
+
+/// Things a server or model turned out not to support, learned from its own errors.
+#[derive(Clone, Copy, Default)]
+struct Without {
+    tools: bool,
+    think: bool,
+    extras: bool,
+}
+
+pub struct Llm {
+    pub ep: Endpoint,
+    http: reqwest::Client,
+    without: Mutex<Without>,
+    only_thinks: tokio::sync::OnceCell<bool>,
+}
+
+const RETRIES: u32 = 3;
+/// Reading a long prompt on an old CPU can take many minutes, so the limit is generous.
+const SILENCE: Duration = Duration::from_secs(30 * 60);
+
+impl Llm {
+    pub fn new(ep: Endpoint) -> Self {
+        let http = web::client(&ep.url)
+            .connect_timeout(Duration::from_secs(8))
+            .read_timeout(SILENCE)
+            .user_agent(concat!("sahayak/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .unwrap_or_default();
+        Self { ep, http, without: Mutex::new(Without::default()), only_thinks: tokio::sync::OnceCell::new() }
+    }
+
+    pub async fn chat(&self, ask: &Ask<'_>, cancel: &Cancel, live: &dyn Fn(Live<'_>)) -> Result<Reply, LlmError> {
+        let mut attempt = 0;
+        loop {
+            let without = *self.without.lock().unwrap_or_else(|e| e.into_inner());
+            let started = std::cell::Cell::new(false);
+            let watch = |l: Live<'_>| {
+                if !matches!(l, Live::Waiting { .. }) {
+                    started.set(true);
+                }
+                live(l);
+            };
+            match self.once(ask, without, cancel, &watch).await {
+                Err(Fail::Unsupported(change)) => {
+                    let mut w = self.without.lock().unwrap_or_else(|e| e.into_inner());
+                    change(&mut w);
+                }
+                // Safe to repeat only while the user has seen nothing of this reply.
+                Err(Fail::Retry(_)) if attempt < RETRIES && !started.get() => {
+                    attempt += 1;
+                    let pause = Duration::from_millis(400 * 3u64.pow(attempt - 1));
+                    tokio::select! {
+                        () = tokio::time::sleep(pause) => {}
+                        () = cancel.wait() => return Err(LlmError::Cancelled),
+                    }
+                }
+                Err(Fail::Retry(why)) => return Err(why),
+                Err(Fail::Final(why)) => return Err(why),
+                Ok(reply) => return Ok(reply),
+            }
+        }
+    }
+
+    fn body(&self, ask: &Ask<'_>, without: Without) -> Value {
+        let plain = without.tools;
+        let mut msgs: Vec<Value> = ask
+            .msgs
+            .iter()
+            .map(|m| match self.ep.api {
+                _ if plain => m.to_plain(),
+                Api::Ollama => m.to_ollama(),
+                Api::OpenAi => m.to_openai(),
+            })
+            .collect();
+        if plain && !ask.tools.is_empty() {
+            let list: Vec<String> = ask.tools.iter().map(crate::shelf::describe).collect();
+            let how = format!(
+                "\n\nTools:\n{}\n\nTo use one, reply with only:\n<tool_call>\n{{\"name\": \"...\", \"arguments\": {{...}}}}\n</tool_call>",
+                list.join("\n")
+            );
+            if let Some(Value::String(s)) = msgs.first_mut().and_then(|m| m.get_mut("content")) {
+                s.push_str(&how);
+            }
+        }
+        let mut body = json!({"model": self.ep.model, "messages": msgs, "stream": true});
+        if !plain && !ask.tools.is_empty() {
+            body["tools"] = ask.tools.iter().map(ToolDef::to_json).collect();
+        }
+        match self.ep.api {
+            Api::Ollama => {
+                // Always sent: Ollama's own default window is small, and it drops the start of a
+                // longer prompt without saying so. We want to hear about it and shorten it better.
+                body["truncate"] = json!(false);
+                body["shift"] = json!(false);
+                body["options"] = json!({
+                    "num_ctx": self.ep.ctx,
+                    "num_predict": ask.max_tokens,
+                    "temperature": 0.2,
+                });
+                body["keep_alive"] = json!("30m");
+                if !without.think {
+                    body["think"] = json!(ask.think);
+                }
+            }
+            Api::OpenAi => {
+                body["stream_options"] = json!({"include_usage": true});
+                let limit = if self.ep.url.contains("api.openai.com") {
+                    "max_completion_tokens"
+                } else {
+                    body["temperature"] = json!(0.2);
+                    "max_tokens"
+                };
+                body[limit] = json!(ask.max_tokens);
+                if self.ep.is_local() && !without.extras {
+                    body["cache_prompt"] = json!(true);
+                    body["return_progress"] = json!(true);
+                    body["chat_template_kwargs"] = json!({"enable_thinking": ask.think});
+                }
+            }
+        }
+        body
+    }
+
+    async fn once(&self, ask: &Ask<'_>, without: Without, cancel: &Cancel, live: &dyn Fn(Live<'_>)) -> Result<Reply, Fail> {
+        let begin = Instant::now();
+        let base = self.ep.url.trim_end_matches('/');
+        let url = match self.ep.api {
+            Api::Ollama => format!("{base}/api/chat"),
+            Api::OpenAi if base.ends_with("/v1") || base.contains("/v1") || base.contains("/openai") => {
+                format!("{base}/chat/completions")
+            }
+            Api::OpenAi => format!("{base}/v1/chat/completions"),
+        };
+        let mut req = self.http.post(&url).header("content-type", "application/json").body(self.body(ask, without).to_string());
+        if let Some(var) = &self.ep.key_env {
+            match std::env::var(var) {
+                Ok(key) => req = req.bearer_auth(key.trim()),
+                Err(_) => {
+                    return Err(Fail::Final(LlmError::Auth(format!("set the environment variable {var} to your key"))));
+                }
+            }
+        }
+
+        let (mut done, mut total) = (0usize, 0usize);
+        let wait = |ms: Instant, done, total| {
+            live(Live::Waiting { ms: ms.elapsed().as_millis() as u64, done, total });
+        };
+        let sent = ticking(req.send(), cancel, || wait(begin, 0, 0)).await.ok_or(Fail::Final(LlmError::Cancelled))?;
+        let mut resp = sent.map_err(|e| self.transport(&e))?;
+        let status = resp.status().as_u16();
+        if status >= 400 {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(self.refused(status, &text, without, ask));
+        }
+
+        let mut parse = Parser::new(self.ep.api);
+        let mut buf: Vec<u8> = Vec::new();
+        let mut reply = Reply::default();
+        let mut first = None;
+        loop {
+            let quiet = first.is_none();
+            let chunk = ticking(resp.chunk(), cancel, || {
+                if quiet {
+                    wait(begin, done, total);
+                }
+            })
+            .await
+            .ok_or(Fail::Final(LlmError::Cancelled))?;
+            let Some(bytes) = chunk.map_err(|e| self.transport(&e))? else {
+                break;
+            };
+            buf.extend_from_slice(&bytes);
+            while let Some(i) = buf.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = buf.drain(..=i).collect();
+                let line = String::from_utf8_lossy(&line);
+                for ev in parse.line(line.trim(), &mut reply).map_err(Fail::Final)? {
+                    match ev {
+                        Piece::Progress(d, t) => (done, total) = (d, t),
+                        Piece::Think(s) => {
+                            first.get_or_insert_with(|| begin.elapsed());
+                            live(Live::Thinking(&s));
+                        }
+                        Piece::Text(s) => {
+                            first.get_or_insert_with(|| begin.elapsed());
+                            live(Live::Text(&s));
+                        }
+                    }
+                }
+            }
+        }
+        if !buf.is_empty() {
+            let line = String::from_utf8_lossy(&buf).to_string();
+            parse.line(line.trim(), &mut reply).map_err(Fail::Final)?;
+        }
+        parse.finish(&mut reply);
+
+        reply.stats.total_ms = begin.elapsed().as_millis() as u64;
+        reply.stats.first_ms = first.map_or(reply.stats.total_ms, |d| d.as_millis() as u64);
+
+        if reply.calls.is_empty() {
+            let (calls, rest) = repair::calls_in_text(&reply.text, ask.names);
+            if !calls.is_empty() {
+                reply.text = rest;
+                reply.calls = calls.into_iter().map(|(name, args)| Call { id: String::new(), name, args }).collect();
+            }
+        }
+        reply.text = reply.text.trim().to_string();
+        Ok(reply)
+    }
+
+    fn transport(&self, e: &reqwest::Error) -> Fail {
+        if e.is_connect() {
+            Fail::Retry(LlmError::Unreachable(self.ep.url.clone()))
+        } else {
+            Fail::Retry(LlmError::Other(format!("the model server stopped answering: {e}")))
+        }
+    }
+
+    fn refused(&self, status: u16, text: &str, without: Without, ask: &Ask<'_>) -> Fail {
+        let why = serde_json::from_str::<Value>(text)
+            .ok()
+            .and_then(|v| v["error"]["message"].as_str().or(v["error"].as_str()).or(v["message"].as_str()).map(str::to_string))
+            .unwrap_or_else(|| crate::text::one_line(text, 300));
+        let low = why.to_lowercase();
+        if is_bad_call(&low) {
+            return Fail::Final(LlmError::BadCall(why));
+        }
+        if status == 400 || status == 422 || status == 501 {
+            if !without.tools && !ask.tools.is_empty() && low.contains("support tools") {
+                return Fail::Unsupported(|w| w.tools = true);
+            }
+            if !without.think && low.contains("think") {
+                return Fail::Unsupported(|w| w.think = true);
+            }
+            if !without.extras
+                && self.ep.api == Api::OpenAi
+                && self.ep.is_local()
+                && ["unrecognized", "unknown", "extra", "unexpected", "not permitted"].iter().any(|w| low.contains(w))
+            {
+                return Fail::Unsupported(|w| w.extras = true);
+            }
+        }
+        match status {
+            404 if low.contains("model") || low.contains("not found") => {
+                Fail::Final(LlmError::MissingModel(self.ep.model.clone()))
+            }
+            401 | 403 => Fail::Final(LlmError::Auth(why)),
+            _ if is_too_long(&low) => Fail::Final(LlmError::TooLong(why)),
+            408 | 429 | 500..=599 => Fail::Retry(LlmError::Other(format!("the model server said: {why} ({status})"))),
+            _ => Fail::Final(LlmError::Other(format!("the model server said: {why} ({status})"))),
+        }
+    }
+
+    /// Whether this model always reasons first, whatever it is told. Ollama's `qwen3:4b` is one.
+    /// Its reasoning then has to be asked for, or it comes back mixed into the answer.
+    pub async fn only_thinks(&self) -> bool {
+        if self.ep.api != Api::Ollama {
+            return false;
+        }
+        let look = || async {
+            let url = format!("{}/api/show", self.ep.url.trim_end_matches('/'));
+            let body = json!({"model": self.ep.model}).to_string();
+            let r = self.http.post(url).timeout(Duration::from_secs(10)).body(body).send().await?;
+            let v: Value = serde_json::from_str(&r.text().await?).unwrap_or_default();
+            Ok::<_, reqwest::Error>(v["model_info"]["general.finetune"].as_str().is_some_and(|f| f.contains("Thinking")))
+        };
+        // Asked again next time if the server didn't answer.
+        self.only_thinks.get_or_try_init(look).await.copied().unwrap_or(false)
+    }
+
+    /// Asks Ollama to load the model and the fixed prompt now, so the first question is quick.
+    pub async fn warm(&self, msgs: &[Msg], tools: &[ToolDef], cancel: &Cancel) -> Option<Stats> {
+        let ask = Ask { msgs, tools, names: &[], think: false, max_tokens: 1 };
+        self.chat(&ask, cancel, &|_| {}).await.ok().map(|r| r.stats)
+    }
+}
+
+/// Ollama reads tool calls itself, and gives up on the whole reply if one is malformed.
+fn is_bad_call(error: &str) -> bool {
+    error.contains("tool call") && ["pars", "invalid", "unmarshal"].iter().any(|w| error.contains(w))
+}
+
+fn is_too_long(error: &str) -> bool {
+    error.contains("context") && (error.contains("exceed") || error.contains("length"))
+}
+
+enum Fail {
+    Unsupported(fn(&mut Without)),
+    Retry(LlmError),
+    Final(LlmError),
+}
+
+/// Runs a future while calling `tick` twice a second. `None` means it was cancelled; dropping
+/// the future closes the connection, so the server stops working too.
+async fn ticking<F: Future>(fut: F, cancel: &Cancel, tick: impl Fn()) -> Option<F::Output> {
+    tokio::pin!(fut);
+    let mut clock = tokio::time::interval(Duration::from_millis(500));
+    clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            biased;
+            () = cancel.wait() => return None,
+            out = &mut fut => return Some(out),
+            _ = clock.tick() => tick(),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Piece {
+    Progress(usize, usize),
+    Think(String),
+    Text(String),
+}
+
+struct Parser {
+    api: Api,
+    tags: ThinkTags,
+    /// OpenAI sends tool calls in fragments, keyed by index.
+    partial: Vec<(String, String, String)>,
+}
+
+impl Parser {
+    fn new(api: Api) -> Self {
+        Self { api, tags: ThinkTags::default(), partial: Vec::new() }
+    }
+
+    fn line(&mut self, line: &str, r: &mut Reply) -> Result<Vec<Piece>, LlmError> {
+        let data = match self.api {
+            Api::Ollama => line,
+            Api::OpenAi => match line.strip_prefix("data:") {
+                Some(d) => d.trim(),
+                // Some servers answer with one plain JSON object even when asked to stream.
+                None if line.starts_with('{') => line,
+                None => return Ok(vec![]),
+            },
+        };
+        if data.is_empty() || data == "[DONE]" {
+            return Ok(vec![]);
+        }
+        let v: Value = match serde_json::from_str(data) {
+            Ok(v) => v,
+            Err(_) => return Ok(vec![]),
+        };
+        if let Some(e) = v["error"].as_str().or(v["error"]["message"].as_str()) {
+            let low = e.to_lowercase();
+            let kind = if is_bad_call(&low) {
+                LlmError::BadCall
+            } else if is_too_long(&low) {
+                LlmError::TooLong
+            } else {
+                LlmError::Other
+            };
+            return Err(kind(format!("the model server said: {e}")));
+        }
+        Ok(match self.api {
+            Api::Ollama => self.ollama(&v, r),
+            Api::OpenAi => self.openai(&v, r),
+        })
+    }
+
+    fn content(&mut self, s: &str, r: &mut Reply, out: &mut Vec<Piece>) {
+        for (thinking, part) in self.tags.push(s) {
+            if thinking {
+                out.push(Piece::Think(part));
+            } else {
+                r.text.push_str(&part);
+                out.push(Piece::Text(part));
+            }
+        }
+    }
+
+    fn ollama(&mut self, v: &Value, r: &mut Reply) -> Vec<Piece> {
+        let mut out = vec![];
+        let m = &v["message"];
+        if let Some(s) = m["thinking"].as_str().filter(|s| !s.is_empty()) {
+            out.push(Piece::Think(s.to_string()));
+        }
+        if let Some(s) = m["content"].as_str().filter(|s| !s.is_empty()) {
+            self.content(s, r, &mut out);
+        }
+        for c in m["tool_calls"].as_array().into_iter().flatten() {
+            r.calls.push(Call {
+                id: c["id"].as_str().unwrap_or("").to_string(),
+                name: c["function"]["name"].as_str().unwrap_or("").to_string(),
+                args: c["function"]["arguments"].clone(),
+            });
+        }
+        if v["done"] == json!(true) {
+            let n = |k: &str| v[k].as_u64().unwrap_or(0);
+            r.stats.prompt = n("prompt_eval_count") as usize;
+            r.stats.cached = n("prompt_eval_cached_count") as usize;
+            r.stats.output = n("eval_count") as usize;
+            r.stats.load_ms = n("load_duration") / 1_000_000;
+            r.stats.prompt_ms = n("prompt_eval_duration") / 1_000_000;
+            r.stats.output_ms = n("eval_duration") / 1_000_000;
+            r.cut = v["done_reason"] == json!("length");
+        }
+        out
+    }
+
+    fn openai(&mut self, v: &Value, r: &mut Reply) -> Vec<Piece> {
+        let mut out = vec![];
+        let p = &v["prompt_progress"];
+        if let Some(total) = p["total"].as_u64() {
+            out.push(Piece::Progress(p["processed"].as_u64().unwrap_or(0) as usize, total as usize));
+        }
+        let choice = &v["choices"][0];
+        let d = if choice["delta"].is_object() { &choice["delta"] } else { &choice["message"] };
+        for k in ["reasoning_content", "reasoning"] {
+            if let Some(s) = d[k].as_str().filter(|s| !s.is_empty()) {
+                out.push(Piece::Think(s.to_string()));
+                break;
+            }
+        }
+        if let Some(s) = d["content"].as_str().filter(|s| !s.is_empty()) {
+            self.content(s, r, &mut out);
+        }
+        for c in d["tool_calls"].as_array().into_iter().flatten() {
+            let i = c["index"].as_u64().map_or(self.partial.len(), |i| i as usize);
+            if i > 64 {
+                continue;
+            }
+            while self.partial.len() <= i {
+                self.partial.push(Default::default());
+            }
+            let slot = &mut self.partial[i];
+            if let Some(s) = c["id"].as_str().filter(|s| !s.is_empty()) {
+                slot.0 = s.to_string();
+            }
+            if let Some(s) = c["function"]["name"].as_str() {
+                slot.1.push_str(s);
+            }
+            match &c["function"]["arguments"] {
+                Value::String(s) => slot.2.push_str(s),
+                o @ Value::Object(_) => slot.2 = o.to_string(),
+                _ => {}
+            }
+        }
+        if choice["finish_reason"] == json!("length") {
+            r.cut = true;
+        }
+        let u = &v["usage"];
+        if let Some(n) = u["prompt_tokens"].as_u64() {
+            r.stats.prompt = n as usize;
+            r.stats.output = u["completion_tokens"].as_u64().unwrap_or(0) as usize;
+            if let Some(c) = u["prompt_tokens_details"]["cached_tokens"].as_u64() {
+                r.stats.cached = c as usize;
+            }
+        }
+        let t = &v["timings"];
+        if t.is_object() {
+            let n = |k: &str| t[k].as_f64().unwrap_or(0.0) as u64;
+            r.stats.cached = n("cache_n") as usize;
+            r.stats.prompt = (n("prompt_n") + n("cache_n")) as usize;
+            r.stats.prompt_ms = n("prompt_ms");
+            r.stats.output_ms = n("predicted_ms");
+            r.stats.output = n("predicted_n") as usize;
+        }
+        out
+    }
+
+    fn finish(&mut self, r: &mut Reply) {
+        if let Some((thinking, rest)) = self.tags.flush()
+            && !thinking
+        {
+            r.text.push_str(&rest);
+        }
+        for (id, name, args) in self.partial.drain(..) {
+            if name.is_empty() {
+                continue;
+            }
+            let args = if args.trim().is_empty() { json!({}) } else { repair::json(&args).unwrap_or(Value::String(args)) };
+            r.calls.push(Call { id, name, args });
+        }
+    }
+}
+
+/// Splits `<think>...</think>` out of streamed text, even when a tag arrives in two chunks.
+#[derive(Default)]
+struct ThinkTags {
+    inside: bool,
+    held: String,
+}
+
+impl ThinkTags {
+    fn push(&mut self, s: &str) -> Vec<(bool, String)> {
+        self.held.push_str(s);
+        let mut out = Vec::new();
+        loop {
+            let tag = if self.inside { "</think>" } else { "<think>" };
+            if let Some(i) = self.held.find(tag) {
+                if i > 0 {
+                    out.push((self.inside, self.held[..i].to_string()));
+                }
+                self.held.drain(..i + tag.len());
+                self.inside = !self.inside;
+                continue;
+            }
+            // Hold back a tail that could be the start of a tag.
+            let keep = (1..tag.len()).rev().find(|n| self.held.ends_with(&tag[..*n])).unwrap_or(0);
+            let ready = self.held.len() - keep;
+            if ready > 0 {
+                out.push((self.inside, self.held.drain(..ready).collect()));
+            }
+            return out;
+        }
+    }
+
+    fn flush(&mut self) -> Option<(bool, String)> {
+        (!self.held.is_empty()).then(|| (self.inside, std::mem::take(&mut self.held)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(api: Api, lines: &[&str]) -> (Reply, String) {
+        let (mut p, mut r, mut thought) = (Parser::new(api), Reply::default(), String::new());
+        for l in lines {
+            for piece in p.line(l, &mut r).unwrap() {
+                if let Piece::Think(s) = piece {
+                    thought.push_str(&s);
+                }
+            }
+        }
+        p.finish(&mut r);
+        (r, thought)
+    }
+
+    #[test]
+    fn reads_an_ollama_stream() {
+        let (r, _) = run(
+            Api::Ollama,
+            &[
+                r#"{"message":{"role":"assistant","content":"Looking"},"done":false}"#,
+                r#"{"message":{"content":"","tool_calls":[{"function":{"name":"run","arguments":{"command":"ls"}}}]},"done":false}"#,
+                r#"{"message":{"content":""},"done":true,"done_reason":"stop","prompt_eval_count":500,"prompt_eval_cached_count":420,"eval_count":12,"prompt_eval_duration":2000000}"#,
+            ],
+        );
+        assert_eq!(r.text, "Looking");
+        assert_eq!(r.calls[0].name, "run");
+        assert_eq!((r.stats.prompt, r.stats.cached, r.stats.output), (500, 420, 12));
+        assert_eq!(r.stats.prompt_ms, 2);
+    }
+
+    #[test]
+    fn joins_openai_tool_call_fragments() {
+        let (r, thought) = run(
+            Api::OpenAi,
+            &[
+                r#"data: {"choices":[{"delta":{"reasoning_content":"hmm"}}]}"#,
+                r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"read","arguments":"{\"pa"}}]}}]}"#,
+                r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"th\":\"a\"}"}}]}}]}"#,
+                r#"data: {"choices":[],"usage":{"prompt_tokens":90,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":64}}}"#,
+                "data: [DONE]",
+            ],
+        );
+        assert_eq!(thought, "hmm");
+        assert_eq!(r.calls[0], Call { id: "c1".into(), name: "read".into(), args: json!({"path": "a"}) });
+        assert_eq!((r.stats.prompt, r.stats.cached), (90, 64));
+    }
+
+    #[test]
+    fn think_tags_split_across_chunks_stay_out_of_the_answer() {
+        let mut t = ThinkTags::default();
+        let mut got = Vec::new();
+        for s in ["<thi", "nk>plan", " more</th", "ink>\nHi <b", ">x"] {
+            got.extend(t.push(s));
+        }
+        got.extend(t.flush());
+        let join = |want: bool| -> String { got.iter().filter(|(i, _)| *i == want).map(|(_, s)| s.as_str()).collect() };
+        assert_eq!(join(true), "plan more");
+        assert_eq!(join(false), "\nHi <b>x");
+    }
+
+    #[test]
+    fn knows_which_servers_are_local() {
+        let ep =
+            |url: &str| Endpoint { url: url.into(), model: "m".into(), api: Api::OpenAi, key_env: None, ctx: 8192, parallel: 1 };
+        for u in ["http://localhost:11434", "http://127.0.0.1:8080/v1", "http://192.168.1.9:1234", "http://172.20.0.2"] {
+            assert!(ep(u).is_local(), "{u}");
+        }
+        for u in ["https://api.deepseek.com", "http://172.40.0.2", "https://10gb.example.com"] {
+            assert!(!ep(u).is_local(), "{u}");
+        }
+    }
+}

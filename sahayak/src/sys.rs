@@ -1,0 +1,229 @@
+//! The few things we need to ask the operating system, without a helper library.
+
+use std::path::PathBuf;
+
+/// Total and available memory in bytes. Zero when unknown.
+pub fn ram() -> (u64, u64) {
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+        let get = |k: &str| {
+            text.lines()
+                .find(|l| l.starts_with(k))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|n| n.parse::<u64>().ok())
+                .unwrap_or(0)
+                * 1024
+        };
+        (get("MemTotal:"), get("MemAvailable:"))
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        // SAFETY: the struct is plain data and dwLength is set as the API requires.
+        unsafe {
+            let mut m: MEMORYSTATUSEX = std::mem::zeroed();
+            m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+            if GlobalMemoryStatusEx(&mut m) != 0 {
+                return (m.ullTotalPhys, m.ullAvailPhys);
+            }
+        }
+        (0, 0)
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    (0, 0)
+}
+
+/// Peak memory of this process in bytes.
+pub fn own_peak() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        status_kb("/proc/self/status", "VmHWM:") * 1024
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        // SAFETY: plain data, sized as the API requires.
+        unsafe {
+            let mut c: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+            let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+            if GetProcessMemoryInfo(GetCurrentProcess(), &mut c, size) != 0 {
+                return c.PeakWorkingSetSize as u64;
+            }
+        }
+        0
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    0
+}
+
+#[cfg(target_os = "linux")]
+fn status_kb(path: &str, key: &str) -> u64 {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .find(|l| l.starts_with(key))
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Memory of all programs with this name, whoever started them. Linux only; zero elsewhere.
+pub fn mem_of(name: &str) -> u64 {
+    #[cfg(target_os = "linux")]
+    return std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| std::fs::read_to_string(e.path().join("comm")).is_ok_and(|c| c.trim() == name))
+        .map(|e| status_kb(&e.path().join("status").to_string_lossy(), "VmRSS:") * 1024)
+        .sum();
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = name;
+        0
+    }
+}
+
+/// Memory used right now by a process and everything it started. Linux only; zero elsewhere.
+/// Uses proportional size, so memory shared between processes is counted once.
+pub fn tree_mem(root: u32) -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        let mut kids: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+        for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+            let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            // "pid (name) state ppid ..." where the name may contain spaces or brackets.
+            let ppid = stat.rsplit_once(')').and_then(|(_, r)| r.split_whitespace().nth(1)).and_then(|s| s.parse::<u32>().ok());
+            if let Some(ppid) = ppid {
+                kids.entry(ppid).or_default().push(pid);
+            }
+        }
+        let (mut todo, mut sum) = (vec![root], 0);
+        while let Some(pid) = todo.pop() {
+            let pss = status_kb(&format!("/proc/{pid}/smaps_rollup"), "Pss:");
+            sum += if pss > 0 { pss } else { status_kb(&format!("/proc/{pid}/status"), "VmRSS:") } * 1024;
+            todo.extend(kids.get(&pid).into_iter().flatten());
+        }
+        sum
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = root;
+        0
+    }
+}
+
+pub fn cpu() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+        let name = text.lines().find(|l| l.starts_with("model name")).and_then(|l| l.split(": ").nth(1));
+        name.unwrap_or("unknown CPU").to_string()
+    }
+    #[cfg(not(target_os = "linux"))]
+    std::env::var("PROCESSOR_IDENTIFIER").unwrap_or_else(|_| std::env::consts::ARCH.into())
+}
+
+pub fn user_home() -> PathBuf {
+    let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    std::env::var_os(var).map_or_else(|| PathBuf::from("."), PathBuf::from)
+}
+
+/// Where settings, sessions and learned things live.
+pub fn home() -> PathBuf {
+    std::env::var_os("SAHAYAK_HOME").map_or_else(|| user_home().join(".sahayak"), PathBuf::from)
+}
+
+pub fn unix_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Local date, for the model: "2026-12-26".
+pub fn today() -> String {
+    #[cfg(unix)]
+    {
+        let t = (unix_ms() / 1000) as libc::time_t;
+        // SAFETY: localtime_r writes only into the struct we pass.
+        let tm = unsafe {
+            let mut tm: libc::tm = std::mem::zeroed();
+            libc::localtime_r(&t, &mut tm);
+            tm
+        };
+        format!("{:04}-{:02}-{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday)
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+        // SAFETY: fills a plain struct.
+        let t = unsafe {
+            let mut t = std::mem::zeroed();
+            GetLocalTime(&mut t);
+            t
+        };
+        format!("{:04}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay)
+    }
+}
+
+/// Finds a program on PATH. On Windows also tries .exe, .cmd and .bat, which npx and friends need.
+pub fn which(name: &str) -> Option<PathBuf> {
+    let direct = PathBuf::from(name);
+    if direct.components().count() > 1 {
+        return direct.is_file().then_some(direct);
+    }
+    let exts: &[&str] = if cfg!(windows) { &["", ".exe", ".cmd", ".bat"] } else { &[""] };
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .flat_map(|d| exts.iter().map(move |e| d.join(format!("{name}{e}"))))
+        .find(|p| p.is_file())
+}
+
+/// A short unique name that sorts by time.
+pub fn new_id() -> String {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static N: AtomicU32 = AtomicU32::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{:x}{:02x}", unix_ms(), std::process::id() & 0xffff, n & 0xff)
+}
+
+/// Lets old Windows consoles show colours. Nothing to do elsewhere.
+pub fn enable_colors() {
+    #[cfg(windows)]
+    // SAFETY: only reads and sets the mode of our own console handle.
+    unsafe {
+        use windows_sys::Win32::System::Console::{
+            ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, GetStdHandle, STD_OUTPUT_HANDLE, SetConsoleMode,
+            SetConsoleOutputCP,
+        };
+        SetConsoleOutputCP(65001);
+        let h = GetStdHandle(STD_OUTPUT_HANDLE);
+        let mut mode = 0;
+        if GetConsoleMode(h, &mut mode) != 0 {
+            SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_machine() {
+        assert!(own_peak() > 0);
+        assert!(!cpu().is_empty());
+        assert_eq!(today().len(), 10);
+        assert_ne!(new_id(), new_id());
+        #[cfg(target_os = "linux")]
+        {
+            let (total, free) = ram();
+            assert!(total > free && free > 0);
+            assert!(tree_mem(std::process::id()) > 0);
+            assert!(which("sh").is_some());
+        }
+        assert!(which("no-such-program-here").is_none());
+    }
+}

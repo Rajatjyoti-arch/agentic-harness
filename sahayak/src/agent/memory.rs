@@ -1,0 +1,174 @@
+//! What the model is told, and how a long conversation is made to fit.
+
+use super::*;
+use crate::text::{head, one_line};
+
+/// Rough size of a message in tokens.
+pub(super) fn tokens(m: &Msg) -> usize {
+    let extra = match m {
+        Msg::Assistant { calls, .. } => calls.iter().map(|c| est_tokens(&c.args.to_string()) + 20).sum(),
+        _ => 0,
+    };
+    est_tokens(m.text()) + extra + 6
+}
+
+/// The call the model meant, whether or not it went through `use_tool`.
+fn real(c: &Call) -> (&str, &Value) {
+    if c.name == "use_tool" { (c.args["name"].as_str().unwrap_or(""), &c.args["args"]) } else { (&c.name, &c.args) }
+}
+
+impl Agent {
+    /// Continues an earlier conversation.
+    pub(super) fn resume(&mut self) {
+        let mut old = self.session.load();
+        // If it was cut off in the middle of a step, that step has calls without results, and
+        // some servers refuse the whole conversation for that.
+        let mut i = 0;
+        while i < old.len() {
+            let results = old[i + 1..].iter().take_while(|m| matches!(m, Msg::Tool { .. })).count();
+            if matches!(&old[i], Msg::Assistant { calls, .. } if calls.len() > results) {
+                old.drain(i..=i + results);
+            } else {
+                i += 1;
+            }
+        }
+        for m in &old {
+            if let Msg::User { text, skip } = m {
+                let told = text.get(..*skip).unwrap_or("");
+                self.described.extend(self.names.iter().filter(|n| told.contains(&format!("\n- {n}: "))).cloned());
+                self.listed |= told.contains(LISTED);
+            }
+            if let Msg::Assistant { calls, .. } = m {
+                self.tainted |= calls.iter().map(real).any(|(name, args)| self.by_strangers(name, args));
+            }
+        }
+        old.iter().for_each(|m| self.keep_private(m));
+        self.logs = (1..1000).find(|n| !self.session.dir.join(format!("log{n}.txt")).exists()).unwrap_or(1) - 1;
+        self.msgs.extend(old);
+    }
+
+    /// Where we are, and what the user wants us to know. Only in the first message.
+    pub(super) fn opening(&self) -> String {
+        let mut s = format!("Folder: {}\nDate: {}\n", self.cwd.display(), crate::sys::today());
+        let project = ["AGENTS.md", "CLAUDE.md"].map(|n| self.cwd.join(n)).into_iter().find(|p| p.exists());
+        let max = (self.llm.ep.ctx / 4).min(2000);
+        for (title, path) in
+            [("The user asked you to remember", Some(self.shared.home.join("notes.md"))), ("Notes about this project", project)]
+        {
+            if let Some(path) = path
+                && let Ok(t) = std::fs::read_to_string(&path)
+                && !t.trim().is_empty()
+            {
+                let more = if t.len() > max { format!("\n(more in {})", path.display()) } else { String::new() };
+                s.push_str(&format!("{title}:\n{}{more}\n", head(t.trim(), max)));
+            }
+        }
+        s
+    }
+
+    /// Describes tools from the shelf that fit the request and aren't in the conversation yet.
+    pub(super) fn extra(&mut self, request: &str) -> String {
+        let fit: Vec<(String, String)> =
+            shelf::pick(&self.shelf, request, 450).into_iter().map(|i| (i.def.name.clone(), shelf::describe(&i.def))).collect();
+        let none = fit.is_empty();
+        let new: Vec<String> = fit.into_iter().filter(|(n, _)| self.described.insert(n.clone())).map(|(_, d)| d).collect();
+        if !new.is_empty() {
+            return format!("These extra tools fit this request. Call them with use_tool:\n{}\n", new.join("\n"));
+        }
+        // Their descriptions share no word with the request, so at least their names are given.
+        let names: Vec<&str> =
+            self.shelf.iter().filter(|i| i.source != Source::Builtin).map(|i| i.def.name.as_str()).take(30).collect();
+        if !none || names.is_empty() || std::mem::replace(&mut self.listed, true) {
+            return String::new();
+        }
+        format!("{LISTED} {}\n", names.join(", "))
+    }
+
+    /// A very long message is saved, and the model gets its start and end.
+    pub(super) fn shorten(&mut self, request: &str) -> String {
+        let max = self.budget() * 2;
+        if request.len() <= max {
+            return request.to_string();
+        }
+        let request = crate::receipts::hide_secrets(request);
+        let r = self.ledger.record("paste", &json!({}), true, 0, &request);
+        clip(&request, max, r.n, "")
+    }
+
+    /// Longest tool result that goes into the conversation, in characters.
+    pub(super) fn budget(&self) -> usize {
+        self.llm.ep.ctx * 3 / 8
+    }
+
+    /// Estimated size of the next prompt in tokens.
+    pub(super) fn size(&self) -> usize {
+        let sum: usize = self.msgs[1..].iter().map(tokens).sum();
+        ((sum + self.fixed) as f64 * self.scale) as usize
+    }
+
+    /// Makes room in one big step, because every change empties the model server's cache. Old
+    /// exchanges and finished steps become a line each, with the number of the receipt that
+    /// holds the rest. What the user asked last always stays.
+    pub(super) fn compact(&mut self, room: usize) {
+        let Some(now) = self.msgs.iter().rposition(|m| m.request().is_some()) else { return };
+        let request = self.msgs[now].request().unwrap_or("").to_string();
+        let mut steps = self.msgs.split_off(now + 1);
+        self.known = 0;
+        let (mut asked, mut answer, mut receipt) = ("", "", String::new());
+        for m in &self.msgs[1..] {
+            match m {
+                Msg::Assistant { text, calls } if calls.is_empty() => answer = text,
+                Msg::Tool { receipt: n @ 1.., .. } => receipt = format!(" (r{n})"),
+                m => {
+                    let Some(q) = m.request() else { continue };
+                    if !answer.is_empty() {
+                        self.earlier.push(format!("- \"{}\" -> {}{receipt}", one_line(asked, 120), one_line(answer, 200)));
+                    }
+                    (asked, answer, receipt) = (q, "", String::new());
+                }
+            }
+        }
+        self.earlier.drain(..self.earlier.len().saturating_sub(10));
+
+        self.msgs.truncate(1);
+        self.described.clear();
+        self.listed = false;
+        let (opening, extra) = (self.opening(), self.extra(&request));
+        loop {
+            let mut text = opening.clone();
+            for (title, lines) in
+                [("Earlier in this conversation", &self.earlier), ("Steps already done for this request", &self.steps)]
+            {
+                if !lines.is_empty() {
+                    text.push_str(&format!("{title}:\n{}\n", lines.join("\n")));
+                }
+            }
+            text.push_str(&extra);
+            text.push('\n');
+            let skip = text.len();
+            self.msgs.push(Msg::User { text: text + &request, skip });
+            let left: usize = steps.iter().map(tokens).sum();
+            // The newest step always stays.
+            let next = (1..steps.len()).find(|i| matches!(steps[*i], Msg::Assistant { .. }));
+            let Some(next) = next.filter(|_| self.size() + (left as f64 * self.scale) as usize > room) else { break };
+            self.msgs.truncate(1);
+            let gone: Vec<Msg> = steps.drain(..next).collect();
+            if let Msg::Assistant { calls, .. } = &gone[0] {
+                self.steps.extend(calls.iter().zip(&gone[1..]).map(|(c, r)| {
+                    let (name, args) = real(c);
+                    let receipt = if let Msg::Tool { receipt: n @ 1.., .. } = r { format!(" (r{n})") } else { String::new() };
+                    format!("- {name} {}: {}{receipt}", one_line(&hands::flat(args), 100), first_line(r.text(), 120))
+                }));
+                self.steps.drain(..self.steps.len().saturating_sub(30));
+            }
+        }
+        self.msgs.extend(steps);
+    }
+}
+
+/// In front of the names of tools that were not described.
+const LISTED: &str = "Extra tools, called with use_tool:";
+
+fn first_line(s: &str, max: usize) -> String {
+    one_line(s.lines().find(|l| !l.trim().is_empty()).unwrap_or(""), max)
+}

@@ -1,0 +1,50 @@
+# Builds the checkout this file is in: cd sahayak/packaging && makepkg -si
+# For the AUR, point `source` at the GitHub address instead.
+pkgname=sahayak-git
+pkgver=0.1.0.r1.g0000000
+pkgrel=1
+pkgdesc='Light agent harness for small local models that shows proof of what it did'
+arch=(x86_64 aarch64)
+url='https://github.com/Rajatjyoti-arch/agentic-harness'
+license=('MIT OR Apache-2.0')
+depends=(gcc-libs glibc)
+makedepends=(cargo git)
+optdepends=('ollama: run models on this computer'
+            'bubblewrap: run commands that change files in a sandbox'
+            'chromium: the agent browser')
+provides=(sahayak)
+conflicts=(sahayak)
+# GCC's link-time optimisation breaks the C parts of the TLS library.
+options=(!lto)
+source=("sahayak::git+file://$(git rev-parse --show-toplevel)")
+sha256sums=(SKIP)
+
+export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
+
+pkgver() {
+  cd sahayak
+  printf '%s.r%s.g%s' "$(sed -n 's/^version = "\(.*\)"/\1/p' sahayak/Cargo.toml)" \
+    "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+prepare() {
+  cd sahayak
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd sahayak
+  cargo build --frozen --release -p sahayak
+}
+
+check() {
+  cd sahayak
+  cargo test --frozen --release -p sahayak
+}
+
+package() {
+  cd sahayak
+  install -Dm755 target/release/sahayak "$pkgdir/usr/bin/sahayak"
+  install -Dm644 sahayak/README.md "$pkgdir/usr/share/doc/sahayak/README.md"
+  install -Dm644 sahayak/LICENSE-MIT "$pkgdir/usr/share/licenses/$pkgname/LICENSE-MIT"
+}

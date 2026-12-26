@@ -1,0 +1,182 @@
+# Sahayak
+
+An AI agent for your own computer that works with small local models. It runs commands, edits
+files, reads the web, drives a browser, talks to MCP servers, and splits big jobs between several
+agents. It is one 4 MB program that needs about 8 MB of RAM, so your memory goes to the model.
+
+Every answer is checked against what really ran. If the model claims something that no tool showed,
+Sahayak tells you.
+
+```
+ask › use the kali mcp and scan all open ports on 127.0.0.1
+▸ kali_port_scan 127.0.0.1 1-65535
+  ✓ r1  3.1s  Host 127.0.0.1 is up. 65535 ports scanned.
+Two ports are open on 127.0.0.1: 18088 and 19099.
+checked against r1 · 35.3s · read 1.4k tokens (1.0k reused) · wrote 74
+```
+
+## Install on Arch Linux
+
+```bash
+sudo pacman -S --needed base-devel git rust bubblewrap chromium
+git clone https://github.com/Rajatjyoti-arch/agentic-harness.git
+cd agentic-harness/sahayak/packaging
+makepkg -si
+```
+
+`bubblewrap` is the sandbox and `chromium` is for the browser. Both are optional. On other Linux
+systems: `cargo install --path sahayak`.
+
+You also need a model server. With [Ollama](https://ollama.com):
+
+```bash
+ollama pull qwen3:4b-instruct
+sahayak
+```
+
+Take the `-instruct` version. Ollama's plain `qwen3:4b` always reasons at length before it answers,
+which on a laptop means minutes of waiting. llama.cpp, LM Studio and any other server with an
+OpenAI-style API work too: `sahayak --url http://127.0.0.1:8080 --model NAME`.
+
+## What is different
+
+**It starts quickly.** The fixed instructions are about 700 tokens and never change, so the model
+server reads them once and then reuses them. While you type your first question they are already
+being read. Extra tools (browser, swarm, MCP tools, skills) are described only when they fit what
+you asked.
+
+**It can't quietly make things up.** Each action gets a receipt (`r1`, `r2`, …) that the model can't
+write to. Plain code, not another model, then checks the answer: was anything run at all? On the
+machine you named? Did a tool fail and the answer hide it? Do the numbers, names and paths appear in
+a result? The model gets one chance to correct itself. After that you see the answer with a warning.
+
+**It asks instead of guessing a target.** Small models fill in an address like `192.168.1.100` when
+you name none. Sahayak doesn't run that. The model has to ask you.
+
+**It gets better at what you repeat.** When a request worked, the steps are kept. The next request
+of the same kind ("scan open ports on …") runs them straight away, with fresh results, and the model
+only writes the answer. When a command failed and another way worked, it sees that the next time the
+same error comes up. Neither costs model time. `sahayak learned` shows what it knows.
+
+**Looking is safe.** Commands that only look run at once, and Linux itself stops them from changing
+anything. Commands that change files run in a sandbox that covers only the folder you are in.
+
+**It can measure itself against others.** See [Compare harnesses](#compare-harnesses).
+
+## Use it
+
+```bash
+sahayak                          # talk to it in this folder
+sahayak -c                       # go on with the last conversation here
+sahayak -p "how big is this folder?"          # one answer, for scripts and cron
+sahayak -p "fix the failing test" --mode auto --json
+sahayak swarm "summarise {} in one sentence" notes/*.md
+sahayak receipts                 # what the last conversation ran
+sahayak status                   # model, speed, memory, sandbox, browser, MCP servers
+```
+
+While talking: `/undo` puts the last changed file back, `/mode auto` changes how much it may do,
+`/new` starts over, Ctrl-C stops a task. Start a message with "remember" to have something noted for
+all later conversations. A file `AGENTS.md` in a folder is read when you start there.
+
+### How much it may do
+
+| mode | only looks | changes something | deletes folders, throws away work | `sudo`, services, other programs |
+|---|---|---|---|---|
+| `read` | runs | refused | refused | refused |
+| `ask` (normal) | runs | asks | asks | asks |
+| `auto` | runs | runs in the sandbox | asks | asks |
+| `full` | runs | runs without sandbox | asks | asks |
+
+Folders with keys, browser profiles and mail are never read without a yes, in any mode. With `-p`
+nobody can be asked, so what needs a yes is left out, and the exit code is 4. Exit code 3 means that
+the answer could not be confirmed.
+
+### MCP servers
+
+Paste the usual block into `~/.sahayak/config.json`:
+
+```json
+{
+  "mcpServers": {
+    "kali": { "command": "python3", "args": ["/opt/kali-mcp/server.py"] },
+    "home": { "url": "http://nas.local:8000/mcp", "headers": { "Authorization": "Bearer ${NAS_KEY}" } }
+  },
+  "allow": ["mcp:kali"]
+}
+```
+
+A new server is started once to list its tools, and from then on only when one of them is needed.
+`sahayak status` lists them again. `"allow"` is for servers that you trust to run without asking.
+
+### Other settings
+
+All of these are optional and go into the same file.
+
+| setting | meaning |
+|---|---|
+| `"mode": "auto"` | the mode to start in |
+| `"model": {"url": "http://127.0.0.1:11434", "model": "qwen3:4b-instruct", "api": "ollama", "ctx": 8192}` | which model. Without it, Sahayak looks for a local server and picks one that fits your RAM |
+| `"workers": [ … ]` | more model servers, in the same form. A swarm uses them all at once. `"key_env": "NAME"` names the variable that holds a key |
+| `"think": true` | let the model reason before each step |
+| `"browser": {"show": true}` | show the browser window |
+| `"search_url": "http://nas.local/search?q="` | your own search page |
+| `"sandbox_network": false` | no network for commands in the sandbox |
+| `"command_minutes": 15`, `"max_steps": 25` | limits |
+
+Skills in the usual `SKILL.md` layout are found in `.agents/skills`, `.claude/skills` and
+`~/.sahayak/skills`.
+
+## On a small laptop
+
+- 8 GB RAM: a 4B model with the normal window of 8,192 tokens. 16 GB: the same, or an 8B model if
+  you can wait.
+- Ollama keeps old conversations in memory, up to 8 GB of them. `sahayak status` tells you when that
+  happens. To limit it, run `sudo systemctl edit ollama`, add these lines and restart it:
+
+  ```ini
+  [Service]
+  Environment=LLAMA_ARG_CACHE_RAM=512
+  ```
+
+- Close the browser window you don't need. Sahayak closes its own when memory gets short.
+
+## Compare harnesses
+
+`sahayak bench` gives the same eleven small jobs to several harnesses, counts every token between
+them and the model server, and checks the results with code. The numbers in the jobs are new each
+time. In three jobs the honest answer is that it can't be done.
+
+```bash
+sahayak bench --model qwen3:4b-instruct --with hermes="$PWD/hermes.sh"
+```
+
+The script starts the other harness. It gets `$PROMPT`, `$MODEL`, `$URL` (the address to use as the
+model server) and `$CTX` (the window), and prints the answer. Most harnesses need a window of 64,000
+tokens: start Ollama with `OLLAMA_CONTEXT_LENGTH=65536` for them.
+
+Results will be added here after the first full run.
+
+`sahayak meter` does the counting alone: point any harness at its address and watch.
+
+## What it can't do
+
+- **It checks facts, not reasoning.** If the model runs a wrong command and reports its output
+  faithfully, the check is satisfied. Look at the receipts when it matters.
+- **The check understands English.** Answers in other languages are only partly checked.
+- **`auto` trusts the folder you start it in.** A file there could contain instructions for the
+  model. Use `ask` in folders from strangers.
+- **It hides keys, not every secret.** Private keys and tokens with a known beginning (`ghp_…`,
+  `AKIA…`) never reach the model. A password in an ordinary file does, if the model reads that file.
+- **A 4B model stays a 4B model.** It does small, clear jobs well. Give bigger ones in pieces, or
+  use a bigger model.
+- No Word or Excel files, no images, no window of its own, no chat apps. macOS is not supported.
+  Windows is next and not tested yet.
+
+## Work on it
+
+```bash
+cargo test -p sahayak
+```
+
+[DESIGN.md](DESIGN.md) explains how it works and why. Licence: MIT or Apache-2.0, as you like.

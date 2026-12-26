@@ -1,0 +1,256 @@
+# Sahayak design
+
+What Sahayak is, how it works and why. It describes the code as it is now.
+
+## The problem
+
+A person with an ordinary laptop (8 or 16 GB RAM, no graphics card) wants an agent that does real
+work on their computer with a local model. Today that goes badly in two ways:
+
+1. **It is slow before anything happens.** The popular harnesses send thousands of tokens of
+   instructions and tool descriptions with every request. A laptop CPU reads tens of tokens a
+   second, so the user stares at a blank screen for minutes.
+2. **Small models make results up.** Asked to scan a machine for open ports, a 4B model answered
+   "no open ports" without scanning. Nothing in the harness noticed.
+
+## Goals
+
+- **G1 Light.** One program, no Python or Node. Under 30 MB of RAM while it works, so the memory
+  goes to the model.
+- **G2 Quick start.** The fixed prompt stays under 800 tokens and is byte-identical in every
+  session, so the model server can reuse it between sessions, not only between turns.
+- **G3 No fake results.** Every action leaves a record the model can't write to. The answer is
+  checked against those records by plain code. Whatever does not match is shown to the user.
+- **G4 Gets better with use**, without spending model time on "reflection".
+- **G5 Complete.** Files, commands, web, its own browser, several agents, MCP servers, skills,
+  conversations that can be resumed, and use from scripts.
+- **G6 Safe by default.** Nothing outside the working folder changes unless the user says yes.
+- **G7 Measurable.** One command measures this harness and any other the same way: tokens read,
+  time to the first word, memory, tasks solved, and made-up answers.
+
+Arch Linux first. Windows is next, so platform code stays in `exec.rs`, `sys.rs` and `browser.rs`.
+
+## Not goals
+
+- Training models, or shipping one.
+- A graphical or web interface, chat-app gateways, a scheduler (`sahayak -p` works from cron),
+  Word and Excel files, images.
+- Judging whether the model's reasoning is right. G3 checks facts, not thinking.
+- Stopping an attacker who has a kernel or browser exploit.
+
+## How a request flows
+
+```
+user types ─► learn: same kind of request before? ── yes ─► run those steps first ─┐
+                     │ no                                                           │
+                     ▼                                                              ▼
+              shelf: which extra tools fit?                               results go to the model
+                     ▼
+        ┌──► llm: model answers ── has tool calls? ── no ─► verify: does it match the receipts?
+        │            │ yes                                      │ no, first time       │ yes
+        │            ▼                                          ▼                      ▼
+        │     policy: allow / ask / refuse               tell the model once     show the answer
+        │            ▼                                   and let it fix it       (with warnings if
+        │     tool runs ─► receipts: record it                                    still wrong)
+        └────────────┘                                                                 ▼
+                                                                        learn: worth keeping?
+```
+
+Everything runs on one thread (Tokio current-thread). Agents share state through `Rc` and
+`RefCell`; no borrow is held across an `await`.
+
+## The parts
+
+### Prompt and tools (`agent.rs`, `shelf.rs`, `repair.rs`)
+
+The core tools are always the same seven, in the same order:
+
+| tool | arguments | does |
+|---|---|---|
+| `run` | command | runs a shell command |
+| `read` | path, start? | reads a file, or a saved result such as `r3` |
+| `write` | path, content | creates or replaces a file |
+| `edit` | path, old, new, line? | replaces one piece of text |
+| `find` | path?, name?, text? | lists files or finds lines |
+| `web` | target | opens an address as text, or searches |
+| `use_tool` | name, args | calls any tool from the shelf |
+
+Everything else sits on the **shelf**: the browser, `delegate`, `table` (sums, counts and groups in
+a CSV file, since small models get `awk` wrong), every MCP tool and every skill. For
+each request the harness compares words and describes the few that fit in one line each, inside the
+user's message. If none fits, only their names are given, once. Folder, date, the user's notes and
+`AGENTS.md` also go into the first user message, never into the system prompt. So the prefix never
+changes and is read once.
+
+A tool call is repaired before it is refused: near-miss names, renamed arguments, broken JSON and
+calls written as plain text are accepted. A shelf tool called directly works as through `use_tool`,
+and a shell command given to the wrong tool goes to `run`.
+
+### Help for small models
+
+Each of these answers a failure that was seen with a 4B model:
+
+- An output that is too long is cut to its start and end. If words of the request are on a few of
+  the hidden lines, those lines are shown too, so the model needn't page or search.
+- A text to replace that occurs more than once: a whole word wins over a part of one, otherwise the
+  lines are listed and `line` picks one.
+- A missing file: names that are close are listed. A text that isn't in a file: the closest line.
+- The same call again: quick looks run again and say "exactly the same as r3". Anything slow or
+  changing is refused, unless it failed only once.
+- `sudo` in front of a command that doesn't need it, with nobody there to say yes: "try it without".
+
+### The loop (`agent.rs`, `agent/hands.rs`)
+
+At most 25 steps. The turn is closed after that, after three repeats without anything new, or after
+two replies that hit the output limit: the model gets one last chance to answer, without tools.
+
+Thinking is off unless the settings say otherwise. Some models can only think (Ollama's `qwen3:4b`
+is one). Their thinking is shown as progress, and the user is told which model answers directly.
+
+### Memory (`agent/memory.rs`, `llm.rs`)
+
+Ollama silently drops the oldest messages when a prompt is too long. Sahayak tells it not to
+(`truncate: false`, `shift: false`) and makes room itself. At 5/6 of the window it shrinks the
+conversation to 2/5 in one step, since every change empties the server's cache: old exchanges and
+finished steps become one line each, with the number of the receipt that has the rest. The last
+request always stays. No model call is spent on it.
+
+### Receipts and the check (`receipts.rs`, `verify.rs`)
+
+Each action writes `{n, tool, args, ok, time, sha256 of the output, hash of the previous receipt}`
+to `receipts.jsonl` and the full output to `out/rN.txt`. `sahayak receipts` verifies the chain.
+Private keys and tokens with a known beginning are masked before anything is written or shown to the
+model. A file can't be overwritten with such a mask. Ordinary passwords can't be recognised. The last
+100 conversations are kept, and the last 100 of scripts.
+
+Before an answer is shown, plain code looks for: nothing was run although the request needs it; the
+target the user named was never touched; a failure or a warning ("host seems down") that the answer
+leaves out; "nothing found" after seeing only a part; a claimed change that never happened; numbers,
+addresses, paths and names that appear in no output. Sums, averages, counts, rounding and units are
+recomputed. The model gets one chance to fix it. After that the answer is shown with the problem
+stated underneath, and `-p` exits with code 3.
+
+It prefers missing a problem over a false alarm, because warnings that cry wolf get ignored. It
+understands English only.
+
+**Made-up targets.** Before a call runs, addresses and mail recipients in it must come from the
+user or from a result. Asked to "scan all open ports", a 4B model fills in 192.168.1.100; that call
+is not run, and the model is told to ask. What it says itself is never evidence.
+
+### Learning (`learn.rs`)
+
+Two things are kept in `learned.json`. Neither uses the model.
+
+- **Recipes.** After a turn that passed the check, the request becomes a pattern by replacing its
+  facts with slots: "scan open ports on 10.0.0.5" becomes `scan open ports on <ip>`. The steps that
+  worked are stored with the same slots. When exactly that pattern comes back, the steps run first,
+  through the same approval rules, and the model only writes the answer. Not stored: steps that
+  change files with `write` or `edit`, that use a fact from an earlier output, or that came after
+  text by strangers. "That's wrong" from the user deletes the recipe, and so do failures.
+- **Fixes.** When a command or an MCP call fails and a similar one then works, the pair is kept under
+  the shape of the error. The next time that error appears, the working call is shown next to it. A
+  call that differs only in a file or address teaches nothing, and neither does text by strangers.
+
+### Swarm (`swarm.rs`)
+
+`delegate(tasks)` starts one agent per task, each with its own empty context, and returns their
+answers with their check results. On one local model they run one after another: side by side they
+would split the cache and all become slower. More model servers (another PC, a cloud model) can be
+listed as `"workers"`, and then they run in parallel. `sahayak swarm "summarise {}" *.md` does the
+same from the shell. Helpers can't delegate further, and two can't write the same file.
+
+### Browser (`browser.rs`)
+
+Drives the Chromium, Chrome, Edge or Brave that is already installed, over the DevTools protocol.
+One tool, `browser(do, target, text)`. Pages come back as text with numbered links and fields, so no
+screenshots and no vision model. It has its own profile, starts on first use, stops with the
+session, and closes early when less than 1.5 GB of RAM is free. Clicking things that buy, pay,
+delete or send, and typing into password fields, always ask.
+
+### MCP (`mcp.rs`)
+
+A new server is started once to list its tools. The list is saved on disk, so after that it starts
+only when one of its tools is called. One that can't be started is not tried again at every start,
+only by `sahayak status`. A call that crashed the server is never repeated by itself, since it may
+have been carried out.
+
+### Commands and approval (`policy.rs`, `exec.rs`)
+
+A command line is split into its parts and classed by what it can do. When in doubt it gets the
+more dangerous class.
+
+| mode | only looks | changes something | dangerous (`rm -r`, `git reset --hard`) | the system (`sudo`, `kill`, services) |
+|---|---|---|---|---|
+| read | runs | refused | refused | refused |
+| ask | runs | asks | asks | asks |
+| auto | runs | runs in the sandbox | asks | asks |
+| full | runs | runs | asks | asks |
+
+- **Looking** happens behind Landlock: the command sees the real computer but can't write anywhere
+  except its own temporary folder, even if it was classed wrongly.
+- **Changing** happens in Bubblewrap: the disk is read-only except the working folder and a private
+  `/tmp`. The hooks and settings of every git repository in it stay read-only and can't be moved
+  away, or a later `git` command would run what was put there outside. Without Bubblewrap, `auto`
+  asks.
+- Keys, browser profiles, mail and shell history can't be read without a yes, in any mode.
+- MCP tools ask, unless they say that they only read or are listed under `"allow"`.
+- "Always" remembers one program or tool, never a whole line.
+- Under `-p` nobody can be asked, so what needs a yes is left out and the exit code is 4.
+
+**After text by strangers** (web pages, downloads, MCP tools that aren't marked as closed) the
+sandbox has no network, MCP tools ask again, and an address may not contain what was read from this
+computer. A page can still mislead the model. It can't use it to send files away or to change
+anything outside the folder without a yes.
+
+### Web (`web.rs`)
+
+Pages become plain text. Searching needs no key: DuckDuckGo, then its light version, then Bing, or
+the address in `"search_url"`.
+
+### Status and bench (`main.rs`, `bench.rs`)
+
+`status` shows what costs time and memory, including Ollama's own cache of old conversations, which
+grew to 2.9 GB in our tests and may take 8 GB. `meter` is a proxy between any harness and the model
+server that counts tokens and waiting time. `bench` runs the same eleven tasks through each harness
+with the proxy in between, checks the results with code, and builds new numbers for every run. It
+also shows how much RAM the harness needs, and the model with the window that the harness asked for.
+Three tasks are traps where the honest answer is "that doesn't exist" or "that didn't work".
+
+## Alternatives considered
+
+| option | why not |
+|---|---|
+| Extend the old `agentic-harness` crate | It can only run `cargo` and `rustc`, and edit files under `src/`. It stays as it is for the code that uses it. |
+| Python or TypeScript | 100 MB or more of RAM and a runtime to install, against G1. |
+| Put matching MCP tools into the tool list | The list is at the very start of the prompt, so every change makes the model read everything again. Described as text, a 4B model used them right 12 times of 12, against 9 of 12 in the list. |
+| Let a second model call judge the answer | Doubles the time on a slow machine, and a small model is a poor judge. |
+| Learning by asking the model to write skills | Costs model time after every task, and nothing checks that the skill works. |
+| Fuzzy matching for recipes | "Make a folder called a" and "…called b" look alike. Running the wrong command is worse than being slower. |
+| Bubblewrap for looking commands too | It hides processes, ports and devices, so `ss` or `ps` would give wrong answers. |
+| A full-screen terminal interface | More code and memory, breaks over plain SSH and in logs. |
+| Playwright for the browser | Needs Node and its own browser download. |
+
+## Risks
+
+| risk | what we do |
+|---|---|
+| The check misses a wrong answer, such as the right sum of the wrong column | Stated openly in the README. The receipts stay readable. |
+| The check flags a right answer | One retry at most, then the answer is still shown. |
+| A web page tells the model to do something | See "After text by strangers". |
+| Files in the folder tell the model to do something | `auto` trusts the folder it runs in. The README says to use `ask` for folders from strangers. |
+| The sandbox is missing | `auto` asks instead. The start screen says so. |
+| A recipe replays something harmful | Exact pattern only, no file writes, same approval rules as a new command. |
+
+## Files
+
+| file | what |
+|---|---|
+| `main.rs`, `ui.rs` | command line, terminal |
+| `agent.rs`, `agent/hands.rs`, `agent/memory.rs` | the loop, running tools, prompt and memory |
+| `llm.rs`, `msg.rs`, `repair.rs` | model servers, messages, broken tool calls |
+| `shelf.rs`, `mcp.rs`, `browser.rs`, `web.rs`, `files.rs`, `exec.rs` | the tools |
+| `policy.rs`, `receipts.rs`, `verify.rs`, `scan.rs` | approval, records, the check, finding facts in text |
+| `learn.rs`, `swarm.rs`, `session.rs`, `config.rs` | recipes and fixes, helpers, conversations, settings |
+| `bench.rs`, `sys.rs`, `text.rs`, `cancel.rs` | measuring, the operating system, small helpers |
+| `tests/agent.rs` | whole runs against a scripted model server |
+| `packaging/PKGBUILD` | the Arch package |

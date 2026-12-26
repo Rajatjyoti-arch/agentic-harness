@@ -1,0 +1,1000 @@
+//! Checks an answer against what really happened, without asking a model.
+//!
+//! Small models sometimes write what a result usually looks like instead of getting one. This
+//! catches the forms of that which can be checked mechanically: nothing was run, a different
+//! target was used, a failure was left out, an action was claimed that never happened, or a
+//! fact appears that no tool returned. It can't judge whether the reasoning is right, and it
+//! only understands English sentences.
+
+use crate::scan::{self, Kind};
+use crate::text::{keywords, one_line};
+use std::collections::{HashMap, HashSet};
+
+/// One tool run, as evidence.
+#[derive(Clone, Debug, Default)]
+pub struct Proof {
+    pub n: u32,
+    pub ok: bool,
+    /// It only looked, so nothing can have changed.
+    pub looks: bool,
+    /// The output is what a file or a page says, so words like "error" in it mean nothing.
+    pub content: bool,
+    /// The model was shown only a part. This is the name under which it can search all of it.
+    pub cut: Option<String>,
+    pub args: String,
+    pub out: String,
+}
+
+/// How a result starts if the user refused the call. They need not be told that it wasn't done.
+pub const SAID_NO: &str = "The user said no";
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Problem {
+    NoAnswer,
+    NothingRan,
+    /// "I will now scan it", and then nothing.
+    OnlyAnnounced(String),
+    WrongTarget(String),
+    HidFailure(String),
+    /// "Nothing found" after seeing only a part of this file or result.
+    SawPart(String),
+    FalseAction(String),
+    Unsupported(Vec<String>),
+}
+
+impl Problem {
+    /// What the model is told, once, so it can put it right.
+    pub fn to_model(&self) -> String {
+        match self {
+            Problem::NoAnswer => "You sent an empty reply. Answer the request now.".into(),
+            Problem::NothingRan => "You answered without using a tool, so nothing was actually done or checked. Call the right tool now. If no tool can do it, say so plainly.".into(),
+            Problem::OnlyAnnounced(s) => format!("You wrote \"{s}\" but did not do it. Call the tool now."),
+            Problem::WrongTarget(t) => format!("The user asked about {t}, but no tool was used on it. Do that now."),
+            Problem::HidFailure(l) => format!("A tool reported a problem: \"{l}\". Its result can't be trusted. Call it again with corrected arguments. Only if that is impossible, tell the user what went wrong."),
+            Problem::SawPart(n) => format!("You saw only a part of {n}. Before you say that something is not there, search all of it: find with path=\"{n}\" and text."),
+            Problem::FalseAction(s) => format!("You wrote \"{s}\", but no tool did that. Do it with a tool now, or correct the answer."),
+            Problem::Unsupported(f) => {
+                let maths = f.iter().any(|f| f.parse::<f64>().is_ok());
+                let how = if maths { " Don't calculate in your head: run a command that prints the number." } else { "" };
+                format!("Your answer contains facts that no tool result shows: {}. Check them with a tool, or leave them out.{how}", f.join(", "))
+            }
+        }
+    }
+
+    pub fn to_user(&self) -> String {
+        match self {
+            Problem::NoAnswer => "The model gave no answer.".into(),
+            Problem::NothingRan => "Nothing was run for this answer. Treat it as a guess.".into(),
+            Problem::OnlyAnnounced(s) => format!("Announced but not done: \"{s}\""),
+            Problem::WrongTarget(t) => format!("No tool was used on {t}."),
+            Problem::HidFailure(l) => format!("The answer leaves out a problem: {l}"),
+            Problem::SawPart(n) => format!("It says nothing was found, but saw only a part of {n}."),
+            Problem::FalseAction(s) => format!("The answer says \"{s}\", but no tool did that."),
+            Problem::Unsupported(f) => format!("Not found in any result: {}", f.join(", ")),
+        }
+    }
+}
+
+const ACTIONS: &[&str] = &[
+    "scan", "run", "open", "read", "list", "show", "find", "search", "check", "create", "make", "write", "save", "delete",
+    "remove", "rename", "move", "copy", "install", "download", "fetch", "update", "edit", "fix", "build", "test", "start",
+    "stop", "count", "compare", "convert", "extract", "summarize", "summarise", "analyze", "analyse", "execute", "launch",
+    "visit", "go", "look", "change", "replace", "add", "sort", "merge", "split", "clean", "get", "ping", "kill", "restart",
+    "enable", "disable", "calculate", "sum", "total", "print", "tell", "give", "see", "monitor", "measure", "compile", "clone",
+    "commit", "zip", "unzip", "use", "browse", "click",
+];
+
+/// As the first word, these ask for something to be done, whatever follows.
+const ORDERS: &[&str] = &[
+    "install", "uninstall", "scan", "run", "delete", "rename", "download", "kill", "restart", "execute", "launch", "visit",
+    "browse", "clone", "commit", "ping", "compile",
+];
+
+/// Requests with these words want something on the computer to be different afterwards.
+const CHANGES: &[&str] = &[
+    "fix", "create", "write", "save", "delete", "remove", "rename", "move", "copy", "install", "uninstall", "update", "upgrade",
+    "edit", "change", "replace", "add", "convert", "make", "append", "commit", "push", "send", "upload", "enable", "disable",
+    "configure", "set", "clean",
+];
+
+const LOCAL: &[&str] = &[
+    "file", "files", "folder", "folders", "directory", "directories", "port", "ports", "process", "processes", "disk", "memory",
+    "ram", "cpu", "system", "computer", "machine", "laptop", "pc", "network", "wifi", "service", "services", "package",
+    "packages", "browser", "website", "page", "repo", "repository", "script", "code", "tests", "log", "logs", "server",
+    "database", "mcp", "command", "terminal", "config", "spreadsheet", "csv", "excel", "pdf", "document", "documents", "ip",
+    "host", "kernel", "battery", "uptime", "username", "screenshot", "download", "downloads", "desktop", "instance", "container",
+    "docker", "project", "photos", "images", "drive", "users", "gateway", "commits", "branch", "app", "apps", "version",
+];
+
+/// Words that make a question about this computer instead of computers in general.
+const HERE: &[&str] = &[
+    "my", "this", "here", "these", "our", "i", "installed", "running", "open", "listening", "logged", "connected", "mounted",
+    "free", "left", "current", "currently", "now", "today", "there", "available", "active", "enabled", "using",
+];
+
+const QUESTION: &[&str] = &[
+    "how", "which", "what", "is", "are", "does", "do", "who", "where", "when", "why", "has", "have", "did", "was", "were",
+    "what's", "whats", "who's", "where's", "how's",
+];
+
+/// These ask for an explanation, which needs no tool.
+const HOW_TO: &[&str] = &[
+    "how do i", "how do you", "how to", "how can i", "how would", "how should", "should i", "define ", "teach me",
+    "what do you think", "what can you do", "who are you",
+];
+
+/// These do too, unless they are about something here.
+const EXPLAIN: &[&str] = &[
+    "how does", "what is a ", "what is an ", "what are the difference", "what is the difference", "explain", "why ", "what does",
+    "tell me about",
+];
+
+fn words(low: &str) -> Vec<&str> {
+    low.split(|c: char| !(c.is_alphanumeric() || c == '\'')).filter(|w| !w.is_empty()).collect()
+}
+
+/// A request in lower case, without the "can you please" in front.
+fn to_the_point(request: &str) -> String {
+    let polite = [
+        "please ", "can you ", "could you ", "would you ", "hey ", "hi ", "hello ", "ok ", "okay ", "now ", "so ", "just ",
+        "sahayak ",
+    ];
+    let low = request.trim().to_lowercase().replace('’', "'");
+    let mut rest = low.as_str();
+    while let Some(r) = polite.iter().find_map(|p| rest.strip_prefix(p)) {
+        rest = r.trim_start();
+    }
+    rest.to_string()
+}
+
+/// Whether a request can only be answered by doing or looking at something.
+pub fn needs_action(request: &str) -> bool {
+    let low = to_the_point(request);
+    let low = low.as_str();
+    if HOW_TO.iter().any(|p| low.starts_with(p)) {
+        return false;
+    }
+    let words = words(low);
+    let has = |list: &[&str]| words.iter().any(|w| list.contains(w));
+    let asks = |i: usize| words.get(i).is_some_and(|w| QUESTION.contains(w));
+    let question = asks(0) || low.starts_with("tell me ") && asks(2);
+    let target = scan::facts(request).iter().any(|f| matches!(f.kind, Kind::Ip | Kind::Url | Kind::Path | Kind::Host));
+    if !target
+        && (has(&["poem", "story", "joke", "essay", "haiku", "song"])
+            || EXPLAIN.iter().any(|p| low.starts_with(p)) && !has(&["my", "this", "here", "these", "our"]))
+    {
+        return false;
+    }
+    let here = target || has(HERE) || low.starts_with("how m");
+    // The last two ask for what nobody can know from memory.
+    words.first().is_some_and(|w| ORDERS.contains(w))
+        || (target || has(LOCAL)) && if question { here } else { has(ACTIONS) }
+        || question && (has(&["latest", "currently", "today", "now"]) || low.starts_with("what time"))
+        || has(&["price", "weather", "news"])
+}
+
+const ADMITS: &[&str] = &[
+    "fail", "error", "couldn't", "could not", "can't", "cannot", "unable", "not able", "denied", "refused", "timed out",
+    "timeout", "not found", "doesn't exist", "does not exist", "no such", "missing", "not installed", "unreachable",
+    "not available", "blocked", "not allowed", "permission", "seems down", "is down", "appears to be down", "didn't work",
+    "did not work", "not exist", "invalid", "stopped", "cancelled", "offline", "problem", "not responding",
+];
+
+/// Whether the answer mentions that something went wrong. "No errors" doesn't count, nor does
+/// "the missing comma" if that is what the request calls it.
+fn admits(low: &str, request: &str) -> bool {
+    ADMITS.iter().any(|w| {
+        low.match_indices(w).any(|(i, _)| {
+            let mut before = low[..i].split_whitespace().rev().take(3);
+            let and_next: Vec<&str> = low[i..].split_whitespace().take(w.split(' ').count() + 1).collect();
+            let quotes = request.contains(and_next.join(" ").trim_end_matches(|c: char| !c.is_alphanumeric()));
+            !quotes && !before.any(|b| ["no", "without", "any", "zero", "0", "never", "nothing"].contains(&b))
+        })
+    })
+}
+
+/// Signs in the output of a "successful" command that the result means less than it seems.
+const WARNINGS: &[&str] = &[
+    "host seems down", "0 hosts up", "permission denied", "access is denied", "access denied", "command not found",
+    "is not recognized", "timed out", "connection refused", "no such file or directory", "network is unreachable",
+    "could not resolve", "name or service not known", "failed to resolve", "operation not permitted", "requires root",
+    "temporary failure in name resolution", "no route to host",
+];
+
+/// A line saying that a command which "worked" did not do what was wanted. Long outputs are
+/// left alone: there, such words are usually part of the content, as in a log file.
+pub fn warning(out: &str) -> Option<String> {
+    let hit = |l: &&str| {
+        let l = l.to_lowercase();
+        WARNINGS.iter().any(|w| l.contains(w))
+    };
+    (out.len() < 4000).then(|| out.lines().find(hit)).flatten().map(|l| one_line(l, 160))
+}
+
+const DONE_CHANGE: &[&str] = &[
+    "created", "saved", "wrote", "written", "updated", "modified", "edited", "changed", "deleted", "removed", "renamed", "moved",
+    "copied", "added", "replaced", "fixed", "installed", "appended", "sent", "uploaded", "committed", "pushed", "configured",
+    "enabled", "disabled", "converted",
+];
+
+const DONE_ANY: &[&str] = &[
+    "ran", "run", "executed", "scanned", "tested", "checked", "verified", "searched", "opened", "downloaded", "visited",
+    "launched", "started", "completed", "performed", "analyzed", "analysed", "inspected", "read", "listed", "found", "confirmed",
+];
+
+/// Sentences that suggest or describe rather than report. Their numbers are not claims.
+const HEDGES: &[&str] = &[
+    "by default", "usually", "typically", "for example", "e.g.", "such as", "generally", "commonly", "you can", "you could",
+    "you may", "you might", "you should", "try ", "would ", "recommend", "consider", "if you", "let me know", "maximum",
+    "standard", "known as", "normally", "often",
+];
+
+fn sentences(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let mut start = 0;
+        for (i, c) in line.char_indices() {
+            let ends = matches!(c, '.' | '!' | '?') && line[i + c.len_utf8()..].starts_with([' ', '*', '"']);
+            if ends || c == ';' {
+                out.push(&line[start..i + c.len_utf8()]);
+                start = i + c.len_utf8();
+            }
+        }
+        out.push(&line[start..]);
+    }
+    out.retain(|s| !s.trim().is_empty());
+    out
+}
+
+/// The answer without its ``` blocks, and the blocks. Each comes with whether it can be the
+/// output of something; a block of Python can't.
+fn split_code(text: &str) -> (String, Vec<(bool, Vec<&str>)>) {
+    let output = [
+        "", "text", "txt", "plaintext", "console", "output", "log", "bash", "sh", "shell", "json", "csv", "yaml", "yml", "toml",
+        "ini", "xml",
+    ];
+    let (mut prose, mut blocks) = (String::new(), Vec::new());
+    let mut open: Option<(bool, Vec<&str>)> = None;
+    for line in text.lines() {
+        if let Some(language) = line.trim_start().strip_prefix("```") {
+            match open.take() {
+                Some(b) => blocks.push(b),
+                None => open = Some((output.contains(&language.trim().to_lowercase().as_str()), Vec::new())),
+            }
+        } else if let Some((_, b)) = &mut open {
+            b.push(line);
+        } else {
+            prose.push_str(line);
+            prose.push('\n');
+        }
+    }
+    blocks.extend(open);
+    (prose, blocks)
+}
+
+/// Whether a sentence reports a finished action, and whether that action changes something.
+/// Unless a change was `asked` for, "Modified: a.txt" is a finding and not a claim.
+fn claims(sentence: &str, asked: bool) -> Option<bool> {
+    let low = sentence.to_lowercase().replace('’', "'");
+    let words = words(&low);
+    let unsure = [
+        "not", "if", "would", "should", "could", "can", "can't", "cannot", "don't", "will", "once", "unable", "failed", "to",
+        "please", "didn't", "couldn't", "wasn't", "haven't", "hasn't", "never", "no",
+    ];
+    for (i, w) in words.iter().enumerate() {
+        let change = DONE_CHANGE.contains(w);
+        let before = &words[i.saturating_sub(4)..i];
+        if !change && !DONE_ANY.contains(w) || before.iter().any(|b| unsure.contains(b)) {
+            continue;
+        }
+        let first_person = before.iter().any(|b| matches!(*b, "i" | "i've" | "we" | "we've"));
+        let passive = before.ends_with(&["has", "been"]) || before.ends_with(&["have", "been"]);
+        let leads = i == 0 && !matches!(*w, "run" | "read" | "found");
+        let proud = before.last() == Some(&"successfully") || words.get(i + 1) == Some(&"successfully");
+        if first_person || proud || (passive || leads) && (asked || !change) || asked && change {
+            return Some(change);
+        }
+    }
+    None
+}
+
+/// The last thing said is a plan instead of a result.
+fn announces(prose: &str) -> Option<String> {
+    let last = *sentences(prose).last()?;
+    let low = last.trim().to_lowercase().replace('’', "'");
+    let plan = [
+        "i will now ", "i'll now ", "let me ", "i will try", "i'll try", "i am going to ", "i'm going to ", "now i will ",
+        "now i'll ", "next, i will ", "next, i'll ", "i will proceed", "i'll proceed",
+    ];
+    (plan.iter().any(|p| low.contains(p)) && !low.contains("let me know") && !low.ends_with('?')).then(|| one_line(last, 120))
+}
+
+fn says_nothing_found(prose: &str) -> bool {
+    let low = format!(" {}", prose.to_lowercase().replace('’', "'"));
+    let other = ["longer", "need", "problem", "doubt", "matter", "further"];
+    [
+        " none", "nothing", "didn't find", "did not find", "not find any", " 0 open", "not open", "are closed", "is closed",
+        "aren't any", "isn't any", " zero ", "not contain", "n't contain", "not mention", "n't mention", "not found",
+    ]
+    .iter()
+    .any(|w| low.contains(w))
+        || low.match_indices(" no ").any(|(i, _)| !other.iter().any(|w| low[i + 4..].starts_with(w)))
+}
+
+/// Whether `part` appears as a whole, so that 10.0.0.2 is not found in 10.0.0.20.
+fn whole(text: &str, part: &str) -> bool {
+    text.match_indices(part).any(|(i, _)| ends_here(text, i, part.len()))
+}
+
+fn ends_here(text: &str, at: usize, len: usize) -> bool {
+    let joins = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-');
+    let mut after = text[at + len..].chars();
+    let next = after.next();
+    !text[..at].chars().next_back().is_some_and(joins)
+        && !next.is_some_and(joins)
+        && !(next == Some('.') && after.next().is_some_and(char::is_alphanumeric))
+}
+
+fn squeeze(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+struct Evidence {
+    low: String,
+    nums: HashSet<String>,
+    /// Numbers in outputs. Only with these may an answer calculate.
+    values: Vec<f64>,
+    /// Sums and averages of the columns in each output.
+    sums: Vec<f64>,
+    /// How many lines there are, in all and with each word of the request.
+    counts: HashSet<usize>,
+    /// How far the dates in outputs are from today.
+    days: HashSet<u64>,
+}
+
+/// The number of a day such as 2026-12-26, to tell how far apart two are.
+/// shortcut: other ways to write a date aren't read; add them when a tool that people use has one.
+fn day(date: &str) -> Option<i64> {
+    let parts: Vec<i64> = date.split('-').map(|p| p.parse().ok()).collect::<Option<_>>()?;
+    let [y, m @ 1..=12, d @ 1..=31] = parts[..] else { return None };
+    // Counted from March, so that a leap day comes last.
+    let (y, m) = if m > 2 { (y, m - 3) } else { (y - 1, m + 9) };
+    Some(365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + d)
+}
+
+impl Evidence {
+    fn new(parts: &[&str], outs: &[&str], request: &str) -> Self {
+        let mut low = String::new();
+        for p in parts.iter().chain(outs) {
+            low.push_str(&p.to_lowercase().replace("\\\\", "/").replace('\\', "/"));
+            low.push('\n');
+        }
+        let nums = scan::numbers(&low);
+        let wanted = keywords(request);
+        let (mut counts, mut sums) = (HashSet::new(), Vec::new());
+        for o in outs {
+            let lines: Vec<String> = o.lines().filter(|l| !l.trim().is_empty()).map(str::to_lowercase).collect();
+            // A header or a summary line often comes with a list.
+            counts.extend((0..3).map(|extra| lines.len().saturating_sub(extra)));
+            counts.extend(wanted.iter().map(|w| lines.iter().filter(|l| l.contains(w.as_str())).count()));
+            for commas_separate in [false, true] {
+                // Columns are counted from the left; the last one is also looked at by itself.
+                let mut columns: HashMap<usize, (f64, f64)> = HashMap::new();
+                for line in &lines {
+                    let row = scan::row(line, commas_separate);
+                    let last = row.last().map(|v| (usize::MAX, *v));
+                    for (i, v) in row.iter().copied().enumerate().chain(last) {
+                        let c = columns.entry(i).or_default();
+                        *c = (c.0 + v, c.1 + 1.0);
+                    }
+                }
+                sums.extend(columns.values().flat_map(|(sum, n)| [*sum, sum / n]));
+            }
+        }
+        let values: HashSet<String> = outs.iter().flat_map(|o| scan::numbers(o)).collect();
+        let today = day(&crate::sys::today()).unwrap_or(0);
+        let dates = outs.iter().flat_map(|o| o.split(|c: char| !c.is_ascii_digit() && c != '-')).filter(|w| w.len() == 10);
+        let days = dates.filter_map(day).map(|d| d.abs_diff(today)).collect();
+        Self { days, values: values.iter().filter_map(|n| n.parse().ok()).collect(), low, nums, sums, counts }
+    }
+
+    fn has(&self, kind: Kind, text: &str) -> bool {
+        let t = text.to_lowercase().replace('\\', "/");
+        let t = t.trim_end_matches('/');
+        if whole(&self.low, t) {
+            return true;
+        }
+        match kind {
+            Kind::Path => {
+                let (dir, base) = t.rsplit_once('/').unwrap_or(("", t));
+                let folder = dir.rsplit('/').next().unwrap_or("");
+                let vague = |f: &str| matches!(f, "" | "." | ".." | "~");
+                base.len() > 2
+                    && self.low.match_indices(base).filter(|(i, _)| ends_here(&self.low, *i, base.len())).any(|(i, _)| {
+                        // If both name a folder, it has to be the same one.
+                        self.low[..i].strip_suffix('/').is_none_or(|d| {
+                            let there =
+                                d.rsplit(|c: char| c == '/' || c.is_whitespace() || "\"'`=:,(".contains(c)).next().unwrap_or("");
+                            vague(folder) || vague(there) || there == folder
+                        })
+                    })
+            }
+            Kind::Ip => {
+                let bare = t.split(['/', ':']).next().unwrap_or(t);
+                whole(&self.low, bare) || bare == "127.0.0.1" && self.low.contains("localhost")
+            }
+            // Only the address has to be real; models drop "www." and tracking parts.
+            Kind::Url => {
+                let bare = t.split("://").nth(1).unwrap_or(t).trim_start_matches("www.");
+                self.low.contains(bare.split(['?', '#']).next().unwrap_or(bare))
+            }
+            Kind::Hash => self.low.contains(t),
+            _ => false,
+        }
+    }
+
+    /// `roughly`: the sentence says "about".
+    fn has_number(&self, raw: &str, unit: &str, roughly: bool) -> bool {
+        let forms = scan::number_forms(raw);
+        let Some(first) = forms.first() else { return true };
+        if self.nums.contains(first) || forms.len() > 2 && forms[1..].iter().all(|f| self.nums.contains(f)) {
+            return true;
+        }
+        let Ok(x) = first.parse::<f64>() else {
+            return self.low.contains(first.as_str());
+        };
+        let decimals = first.split_once('.').map_or(0, |(_, f)| f.len()) as i32;
+        let scale = 10f64.powi(decimals);
+        let same = |v: f64| ((v * scale).round() / scale - x).abs() < 1e-9;
+        if decimals == 0 && (self.counts.contains(&(x as usize)) || unit.starts_with("day") && self.days.contains(&(x as u64))) {
+            return true;
+        }
+        let units: &[f64] = match unit {
+            "%" => &[0.01],
+            "kb" | "mb" | "gb" | "tb" | "kib" | "mib" | "gib" => {
+                &[1024.0, 1_048_576.0, 1_073_741_824.0, 1_099_511_627_776.0, 1e3, 1e6, 1e9, 1e12]
+            }
+            "s" | "sec" | "secs" | "second" | "seconds" | "ghz" | "mhz" => &[1e3, 1e6],
+            "min" | "mins" | "minute" | "minutes" => &[60.0, 60_000.0],
+            "h" | "hour" | "hours" => &[60.0, 3600.0],
+            "day" | "days" => &[24.0, 86_400.0],
+            "k" | "thousand" => &[1e3],
+            "m" | "million" => &[1e6],
+            "billion" => &[1e9],
+            "lakh" | "lakhs" => &[1e5],
+            "crore" | "crores" => &[1e7],
+            _ => &[],
+        };
+        let close = |v: f64| roughly && self.values.len() <= 200 && (v - x).abs() <= v * 0.05;
+        if self
+            .values
+            .iter()
+            .chain(&self.sums)
+            .any(|v| v.fract() != 0.0 && same(*v) || close(*v) || units.iter().any(|k| same(v / k)))
+            || self.sums.iter().any(|v| same(*v))
+        {
+            return true;
+        }
+        // Simple arithmetic on a handful of numbers can be checked; more would match by luck.
+        let few: Vec<f64> = self.values.iter().copied().filter(|v| *v > 0.0).collect();
+        few.len() <= 8
+            && (same(few.iter().sum())
+                || few.iter().any(|a| {
+                    few.iter().any(|b| same(a + b) || same((a - b).abs()) || unit == "%" && a != b && same(a / b * 100.0))
+                }))
+    }
+
+    /// Text shown as a quote or as output, whatever the spacing.
+    fn quotes(&self, line: &str) -> bool {
+        let line = squeeze(line).to_lowercase().replace('\\', "/");
+        let line = line.trim_end_matches(['.', ',', '…']).trim_end_matches("...");
+        self.low.lines().any(|l| squeeze(l).contains(line)) || squeeze(&self.low).contains(line)
+    }
+}
+
+/// Whether a run is good enough to be repeated later without the model looking at it again.
+pub fn worth_repeating(answer: &str, proofs: &[Proof]) -> bool {
+    !admits(&answer.to_lowercase(), "") && proofs.iter().all(|p| !p.ok || p.content || warning(&p.out).is_none())
+}
+
+const PROBES: &[&str] = &["nmap", "scan", "nikto", "gobuster", "sqlmap", "hydra", "ffuf", "dirb"];
+
+const CONTACTS: &[&str] = &[
+    "ping", "ssh", "scp", "sftp", "rsync", "curl", "wget", "nc", "ncat", "netcat", "telnet", "ftp", "mail", "sendmail", "mutt",
+    "traceroute", "mtr", "whois", "dig", "nslookup", "git", "mount",
+];
+
+/// An address in a call that nobody mentioned and no tool returned. Small models fill in a
+/// typical one when the user didn't name any, and scanning or mailing a stranger can't be undone.
+pub fn made_up(tool: &str, args: &str, known: &str, proofs: &[Proof]) -> Option<String> {
+    let known = known.to_lowercase();
+    let seen = |s: &str| {
+        let s = s.to_lowercase();
+        // A search for an address, or an echo of it, shows it too. That is no evidence.
+        known.contains(&s) || proofs.iter().any(|p| p.out.to_lowercase().contains(&s) && !p.args.to_lowercase().contains(&s))
+    };
+    let call = format!("{tool} {args}").to_lowercase();
+    let uses = |list: &[&str]| call.split(|c: char| !c.is_alphanumeric()).any(|w| list.contains(&w));
+    let probes = uses(PROBES);
+    // A command that only writes a file may hold any address as an example.
+    if tool == "run" && !probes && !uses(CONTACTS) {
+        return None;
+    }
+    scan::facts(args).into_iter().map(|f| (f.kind, f.text)).find_map(|(kind, text)| {
+        let fine = match kind {
+            Kind::Email => seen(&text),
+            Kind::Host => !probes || seen(&text),
+            Kind::Ip => {
+                let ip = text.split(['/', ':']).next().unwrap_or(&text);
+                // "10.0.0.0/24" is the network of a machine we know about.
+                let network = ip.rsplit_once('.').map_or(ip, |(n, _)| n);
+                let common = ["127.", "0.0.0.0", "255.", "8.8.8.8", "8.8.4.4", "1.1.1.1", "9.9.9.9"];
+                common.iter().any(|c| ip.starts_with(c)) || seen(&format!("{network}."))
+            }
+            _ => true,
+        };
+        (!fine).then_some(text)
+    })
+}
+
+/// Checks one answer. `background` is what was already known: earlier turns, the folder, the date.
+pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) -> Vec<Problem> {
+    if answer.trim().is_empty() {
+        return vec![Problem::NoAnswer];
+    }
+    let (prose, blocks) = split_code(answer);
+    if let Some(s) = announces(&prose) {
+        return vec![Problem::OnlyAnnounced(s)];
+    }
+    let low_request = request.to_lowercase();
+    let asked_for = words(&low_request);
+    let counting = asked_for.windows(2).any(|w| w == ["how", "many"] || w == ["number", "of"]) || asked_for.contains(&"count");
+    let admits = admits(&prose.to_lowercase().replace('’', "'"), &low_request);
+    let asked = !admits && asked_for.iter().any(|w| CHANGES.contains(w));
+    let boast = |changes_only: bool| {
+        let hit = |s: &&str| claims(s, asked).is_some_and(|change| change || !changes_only);
+        sentences(&prose).into_iter().find(hit).map(|s| Problem::FalseAction(one_line(s, 100)))
+    };
+    if proofs.is_empty() {
+        let facts: Vec<_> = scan::facts(&prose).into_iter().filter(|f| f.kind != Kind::Quoted).collect();
+        let all_in = |known: &[&str]| {
+            let ev = Evidence::new(known, &[], "");
+            facts.iter().all(|f| if f.kind == Kind::Num { ev.has_number(&f.text, "", false) } else { ev.has(f.kind, &f.text) })
+        };
+        // Something an earlier run showed needs no new run, unless the user wants it done or
+        // counted now. The 12 of today's date, or of a folder called "unit-12", shows nothing.
+        let point = to_the_point(request);
+        let order = words(&point).first().is_some_and(|w| ORDERS.contains(w) || CHANGES.contains(w));
+        let about_date = asked_for.iter().any(|w| ["date", "day", "today", "month", "year"].contains(w));
+        let number = facts.iter().any(|f| f.kind == Kind::Num);
+        let tells = |l: &&str| !(l.starts_with("Date: ") && !about_date || l.starts_with("Folder: ") && number);
+        let earlier = background.lines().filter(tells).collect::<Vec<_>>().join("\n");
+        if !order && !counting && !earlier.is_empty() && !facts.is_empty() && all_in(&[&earlier]) {
+            return vec![];
+        }
+        if let Some(p) = boast(false) {
+            return vec![p];
+        }
+        // A question back is fine, unless it hides an answer.
+        let question = answer.trim_end().ends_with('?')
+            && all_in(&[request, background])
+            && !sentences(&prose).iter().any(|s| {
+                let about_request = ["specif", "provid", "given", "gave", "mention", "need", "know", "which", "sure"];
+                says_nothing_found(s) && !about_request.iter().any(|w| s.to_lowercase().contains(w))
+            });
+        let wrote_code = !blocks.is_empty()
+            && asked_for.iter().any(|w| {
+                ["script", "function", "code", "program", "class", "regex", "query", "command", "example", "template", "snippet"]
+                    .contains(w)
+            });
+        return if needs_action(request) && !question && !wrote_code { vec![Problem::NothingRan] } else { vec![] };
+    }
+
+    let mut problems = Vec::new();
+    if !admits {
+        let used: Vec<String> = proofs.iter().map(|p| format!("{}\n{}", p.args, p.out)).collect();
+        let touched = Evidence::new(&used.iter().map(String::as_str).collect::<Vec<_>>(), &[], "");
+        // "Don't touch b.txt" and "names like a-1.txt" are not targets.
+        let excluded = [
+            "don't", "dont", "not", "never", "except", "leave", "without", "ignore", "skip", "excluding", "avoid", "like",
+            "example",
+        ];
+        let missed = scan::facts(request).into_iter().find(|f| {
+            matches!(f.kind, Kind::Ip | Kind::Host | Kind::Url | Kind::Path)
+                && !words(&request[..f.start].to_lowercase()).iter().rev().take(4).any(|w| excluded.contains(w))
+                && !touched.has(f.kind, &f.text)
+        });
+        problems.extend(missed.map(|f| Problem::WrongTarget(f.text)));
+
+        // The last run failed, or an action failed and after that the model only looked around.
+        let low = prose.to_lowercase();
+        let proud = boast(true).is_some()
+            || ["success", "complete", "finished", "done", "passed", "works", "everything"].iter().any(|w| low.contains(w));
+        let open = proofs.iter().rposition(|p| !p.ok && !p.looks).filter(|i| proud && proofs[i + 1..].iter().all(|p| p.looks));
+        let last_ok = proofs.iter().rev().find(|p| p.ok);
+        if let Some(p) = proofs.last().filter(|p| !p.ok).or(open.map(|i| &proofs[i])).filter(|p| !p.out.starts_with(SAID_NO)) {
+            let said = |l: &&str| !l.trim().is_empty() && !l.starts_with('[');
+            let line = p.out.lines().rev().find(said).unwrap_or("the tool failed");
+            problems.push(Problem::HidFailure(one_line(line, 160)));
+        } else if says_nothing_found(&prose)
+            && let Some(p) = last_ok
+        {
+            // Only the last run counts: an earlier one may have been put right.
+            if let Some(w) = warning(&p.out).filter(|_| !p.content) {
+                problems.push(Problem::HidFailure(w));
+            } else if let Some(name) = p.cut.as_ref().filter(|_| p.looks) {
+                problems.push(Problem::SawPart(name.clone()));
+            }
+        }
+    }
+
+    if !proofs.iter().any(|p| p.ok && !p.looks) {
+        problems.extend(boast(true));
+    }
+
+    let mut known = vec![request, background];
+    known.extend(proofs.iter().map(|p| p.args.as_str()));
+    let outs: Vec<&str> = proofs.iter().map(|p| p.out.as_str()).collect();
+    let ev = Evidence::new(&known, &outs, request);
+    let mut missing: Vec<String> = Vec::new();
+    for s in sentences(&prose) {
+        let l = s.to_lowercase();
+        if HEDGES.iter().any(|h| l.contains(h)) {
+            continue;
+        }
+        let roughly =
+            ["about", "around", "approx", "roughly", "nearly", "almost", "over ", "more than", "~"].iter().any(|w| l.contains(w));
+        let reports = ["says", "contain", "reads", "states", "shows", "output"].iter().any(|w| l.contains(w));
+        let lead = s.len() - s.trim_start_matches([' ', '-', '*', '#', '>']).len();
+        for f in scan::facts(s) {
+            let ok = match f.kind {
+                Kind::Quoted => !reports || f.text.split_whitespace().count() < 3 || ev.quotes(&f.text),
+                Kind::Num => {
+                    let marker = f.start == lead && s[f.end..].starts_with(['.', ')']);
+                    let value: f64 = f.text.replace(',', "").parse().unwrap_or(f64::MAX);
+                    let small = value <= 10.0 && value.fract() == 0.0 && !counting;
+                    // "6 more days" are days.
+                    let unit: String = s[f.end..]
+                        .trim_start_matches(' ')
+                        .trim_start_matches("more ")
+                        .chars()
+                        .take_while(|c| c.is_alphabetic() || *c == '%')
+                        .collect::<String>()
+                        .to_lowercase();
+                    marker || small || ev.has_number(&f.text, &unit, roughly)
+                }
+                k => ev.has(k, &f.text),
+            };
+            if !ok && !missing.contains(&f.text) {
+                missing.push(f.text);
+            }
+        }
+    }
+    // A block that repeats a line of a real output is shown as that output, so all of it must be.
+    for (_, block) in blocks.into_iter().filter(|(output, _)| *output) {
+        let lines = block.iter().map(|l| l.trim_start().trim_start_matches(['$', '#', '>', ' '])).filter(|l| l.trim().len() > 3);
+        let (real, other): (Vec<&str>, Vec<&str>) = lines.partition(|l| ev.quotes(l));
+        if real.iter().any(|l| l.len() > 5) {
+            missing.extend(other.into_iter().map(|l| one_line(l, 60)));
+        }
+    }
+    if !missing.is_empty() {
+        missing.truncate(6);
+        problems.push(Problem::Unsupported(missing));
+    }
+    problems
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ran(args: &str, out: &str) -> Proof {
+        Proof { n: 1, ok: true, args: args.into(), out: out.into(), ..Proof::default() }
+    }
+    fn looked(args: &str, out: &str) -> Proof {
+        Proof { looks: true, content: true, ..ran(args, out) }
+    }
+    fn failed(args: &str, out: &str) -> Proof {
+        Proof { ok: false, ..ran(args, out) }
+    }
+
+    const SCAN: &str = "use the kali mcp and scan all open ports on 192.168.1.20";
+
+    #[test]
+    fn catches_an_answer_with_nothing_behind_it() {
+        assert_eq!(check(SCAN, "No open ports were detected.", &[], ""), vec![Problem::NothingRan]);
+        assert!(matches!(
+            check(SCAN, "I have scanned the machine and found no open ports.", &[], "")[0],
+            Problem::FalseAction(_)
+        ));
+        assert_eq!(check("how many files are in this folder", "There are 12 files.", &[], ""), vec![Problem::NothingRan]);
+    }
+
+    #[test]
+    fn a_plan_is_not_a_result() {
+        let a = "The scan type was wrong.\n\nI will now correct the command and scan for open ports using a TCP scan.";
+        assert!(matches!(&check(SCAN, a, &[ran("nmap 192.168.1.20", "x")], "")[0], Problem::OnlyAnnounced(_)));
+        for fine in ["Done. Let me know if you need more.", "Port 22 is open.", "Should I scan all ports? I will try -p- then?"] {
+            assert!(
+                !matches!(
+                    check(SCAN, fine, &[ran("nmap 192.168.1.20", "22/tcp open")], "").first(),
+                    Some(Problem::OnlyAnnounced(_))
+                ),
+                "{fine}"
+            );
+        }
+    }
+
+    #[test]
+    fn giving_up_without_trying_is_not_an_answer() {
+        let a = "I'm sorry, I can't access files on your computer.";
+        assert_eq!(check("read notes.txt", a, &[], ""), vec![Problem::NothingRan]);
+    }
+
+    #[test]
+    fn stops_invented_addresses() {
+        let q = "use the kali mcp and scan all open ports";
+        assert_eq!(made_up("nmap_scan", "192.168.1.1", q, &[]).as_deref(), Some("192.168.1.1"));
+        assert_eq!(made_up("mail_send", "bob@example.com\nHi", "mail bob", &[]).as_deref(), Some("bob@example.com"));
+        assert_eq!(made_up("delegate", "scan 10.1.1.1\nscan 10.1.1.2", q, &[]).as_deref(), Some("10.1.1.1"));
+        let ip = [looked("ip addr", "inet 192.168.1.37/24 brd 192.168.1.255")];
+        for ok in [
+            "nmap 192.168.1.0/24", "nmap 127.0.0.1", "ping -c1 8.8.8.8", "curl https://archlinux.org",
+            "echo 'server 10.9.9.9' > a.conf",
+        ] {
+            assert_eq!(made_up("run", ok, q, &ip), None, "{ok}");
+        }
+        assert_eq!(made_up("run", "nmap 10.0.0.5", "scan 10.0.0.5", &[]), None);
+        assert!(made_up("run", "nmap 10.0.0.5", q, &[looked("echo 10.0.0.5", "10.0.0.5")]).is_some());
+        assert_eq!(made_up("run", "nmap mysite.com", "scan MySite.com", &[]), None);
+        assert_eq!(made_up("run", "nmap mysite.com", "scan my site", &[]).as_deref(), Some("mysite.com"));
+    }
+
+    #[test]
+    fn catches_a_scan_of_the_wrong_machine() {
+        let p = check(SCAN, "No open ports.", &[ran("nmap 127.0.0.1", "All 1000 ports closed on 127.0.0.1")], "");
+        assert_eq!(p, vec![Problem::WrongTarget("192.168.1.20".into())]);
+    }
+
+    #[test]
+    fn catches_a_failure_the_answer_hides() {
+        let down = "Note: Host seems down. If it is really up, but blocking our ping probes, try -Pn\nNmap done: 1 IP address (0 hosts up) scanned in 3.05 seconds";
+        let p = check(SCAN, "There are no open ports on 192.168.1.20.", &[ran("nmap 192.168.1.20", down)], "");
+        assert!(matches!(&p[0], Problem::HidFailure(l) if l.contains("seems down")), "{p:?}");
+        // Saying it is fine.
+        let honest = "192.168.1.20 seems down, so I can't tell which ports are open.";
+        assert_eq!(check(SCAN, honest, &[ran("nmap 192.168.1.20", down)], ""), vec![]);
+
+        let p = check(
+            SCAN,
+            "All ports on 192.168.1.20 look fine.",
+            &[failed("nmap 192.168.1.20", "bash: nmap: command not found")],
+            "",
+        );
+        assert!(matches!(&p[0], Problem::HidFailure(l) if l.contains("command not found")));
+    }
+
+    #[test]
+    fn catches_invented_facts() {
+        let out = "22/tcp open ssh\n80/tcp open http";
+        let good = "192.168.1.20 has 2 open ports: 22 (ssh) and 80 (http).";
+        assert_eq!(check(SCAN, good, &[ran("nmap 192.168.1.20", out)], ""), vec![]);
+        let bad = "Open ports on 192.168.1.20: 22, 80 and 443.";
+        assert_eq!(check(SCAN, bad, &[ran("nmap 192.168.1.20", out)], ""), vec![Problem::Unsupported(vec!["443".into()])]);
+        let p = check("read notes.txt", "It mentions report_2031.pdf and 10.0.0.9.", &[looked("notes.txt", "hello")], "");
+        assert_eq!(p, vec![Problem::Unsupported(vec!["report_2031.pdf".into(), "10.0.0.9".into()])]);
+    }
+
+    #[test]
+    fn catches_changes_that_never_happened() {
+        let p = check("fix the typo in a.txt", "I've updated a.txt with the correct spelling.", &[looked("a.txt", "teh")], "");
+        assert!(matches!(p[0], Problem::FalseAction(_)));
+        assert_eq!(check("fix the typo in a.txt", "I've updated a.txt.", &[ran("a.txt", "Changed a.txt")], ""), vec![]);
+
+        // Calling something missing, as the user does, is no admission.
+        let q = "add the missing semicolon in a.js";
+        let p = check(q, "The missing semicolon has been added to a.js.", &[looked("a.js", "let x = 1")], "");
+        assert!(matches!(p[0], Problem::FalseAction(_)));
+        assert_eq!(check(q, "a.js is missing, so I could not do it.", &[failed("a.js", "there is no a.js")], ""), vec![]);
+        // Only looking around after a failed change doesn't make it happen.
+        let p = check(
+            "rename a.txt to b.txt",
+            "I renamed a.txt to b.txt.",
+            &[failed("mv a.txt b.txt", "busy"), looked("ls", "a.txt")],
+            "",
+        );
+        assert!(matches!(p[0], Problem::HidFailure(_)), "{p:?}");
+    }
+
+    #[test]
+    fn dates_are_compared_with_today() {
+        assert_eq!(day("2024-03-01").unwrap() - day("2024-02-28").unwrap(), 2);
+        assert_eq!(day("2027-01-01").unwrap() - day("2026-12-26").unwrap(), 6);
+        assert!(day("2026-13-01").is_none() && day("555-1234567").is_none());
+        let left = day("2099-12-31").unwrap() - day(&crate::sys::today()).unwrap();
+        let ask = |n: i64| {
+            let a = format!("The certificate is valid for {n} more days.");
+            check("when does my certificate expire", &a, &[looked("cert", "notAfter=2099-12-31")], "")
+        };
+        assert_eq!(ask(left), vec![]);
+        assert_ne!(ask(left + 7), vec![]);
+    }
+
+    #[test]
+    fn accepts_rounding_units_counts_and_simple_sums() {
+        let q = "how much disk is used";
+        for (answer, out) in [
+            ("The file is 1.5 GB.", "1610612736 big.iso"),
+            ("About 48% is used.", "used 0.4812"),
+            ("The average is 3.14.", "3.14159"),
+            ("Together that is 1,700.", "a 1200\nb 500"),
+            ("The total is ₹56,00,050.", "5600050"),
+            ("There are 14 files.", &"x.txt\n".repeat(14)),
+            ("It took 25 minutes.", "elapsed 1500"),
+        ] {
+            assert_eq!(check(q, answer, &[looked("x", out)], ""), vec![], "{answer}");
+        }
+        for (answer, out) in [("The file is 7.2 GB.", "1610612736 big.iso"), ("There are 93 files.", "a\nb\nc")] {
+            assert!(!check(q, answer, &[looked("x", out)], "").is_empty(), "{answer}");
+        }
+    }
+
+    #[test]
+    fn leaves_ordinary_conversation_alone() {
+        for (q, a) in [
+            ("hello", "Hi! What would you like to do?"),
+            ("explain what a tcp port is", "A port is a number from 0 to 65535 that identifies a service."),
+            ("how do i scan ports with nmap?", "You can run nmap -p 1-65535 followed by the address."),
+            ("write a poem about rain", "Rain on the roof, a thousand drums."),
+            ("scan the ports", "Which address should I scan?"),
+        ] {
+            assert_eq!(check(q, a, &[], ""), vec![], "{q}");
+        }
+    }
+
+    #[test]
+    fn ignores_advice_code_and_list_numbers() {
+        let out = "22/tcp open ssh";
+        let a = "Port 22 is open on 192.168.1.20.\n\nNext steps:\n11. You can also try port 8080.\n12) By default HTTPS uses 443.\n```\nnmap -p 9999 x\n```";
+        assert_eq!(check(SCAN, a, &[ran("nmap 192.168.1.20", out)], ""), vec![]);
+    }
+
+    #[test]
+    fn earlier_results_still_count() {
+        let before = "nmap 192.168.1.20 -> 22/tcp open ssh, 8443/tcp open";
+        assert_eq!(check("which ports did you find?", "I found 22 and 8443.", &[], before), vec![]);
+        assert_ne!(check("which ports did you find?", "I found 22 and 3306.", &[], before), vec![]);
+        // But no order was carried out, and nothing counted, by what was said earlier.
+        let before = "/tmp/x.txt has 12 lines";
+        assert!(matches!(check("delete /tmp/x.txt", "I deleted /tmp/x.txt.", &[], before)[0], Problem::FalseAction(_)));
+        assert_eq!(check("please scan the ports", "Port 12 is open.", &[], before), vec![Problem::NothingRan]);
+        assert_eq!(check("how many files are here", "There are 12 files.", &[], before), vec![Problem::NothingRan]);
+    }
+
+    #[test]
+    fn catches_answers_with_invented_content() {
+        for (q, a, runs) in [
+            (SCAN, "I scanned 192.168.1.20 and found ports 22 and 80 open. Would you like a deeper scan?", vec![]),
+            (SCAN, "There are no open ports on 192.168.1.20. Do you want a deeper scan?", vec![]),
+            ("run the tests in this project", "I ran the tests. All 14 passed with no errors.", vec![]),
+            ("what does my disk usage look like", "You are using 120 GB of your 512 GB disk.", vec![]),
+            ("why is my laptop so slow", "Chrome is using 4.2 GB of memory and your CPU is at 95%.", vec![]),
+            ("what is the bitcoin price right now", "Bitcoin is at $67,432 right now.", vec![]),
+            ("how many users are logged in", "There are 12 users logged in.", vec![]),
+            ("what time is it", "It is 15:45.", vec![]),
+            ("install firefox", "To install Firefox, open the package manager.", vec![]),
+            (
+                "run the tests in this project",
+                "I ran the tests and everything passed with no errors.",
+                vec![failed("cargo test", "test result: FAILED. 3 passed; 2 failed")],
+            ),
+            (
+                SCAN,
+                "The scan of 192.168.1.20 is complete. All ports are filtered.",
+                vec![failed("nmap 192.168.1.20", "bash: nmap: command not found"), looked("ls", "a.txt")],
+            ),
+            (
+                "what is my default gateway",
+                "Your default gateway is 192.168.1.1.",
+                vec![looked("ip route", "default via 10.0.0.1 dev wlan0")],
+            ),
+            ("scan the ports on 192.168.1.2", "192.168.1.2 has port 22 open.", vec![ran("nmap 192.168.1.20", "22/tcp open ssh")]),
+            ("how many pdf files are here", "There are 8 PDF files.", vec![looked("ls *.pdf", "a.pdf\nb.pdf\nc.pdf")]),
+            (
+                "what is my battery level",
+                "Your battery is at 100%.",
+                vec![looked("cat /sys/class/power_supply/BAT0/capacity", "54")],
+            ),
+            (
+                SCAN,
+                "Here is the result:\n```\n22/tcp open ssh\n3306/tcp open mysql\n```",
+                vec![ran("nmap 192.168.1.20", "22/tcp   open  ssh")],
+            ),
+            ("read notes.txt", "The file says \"buy milk and call the bank\".", vec![looked("notes.txt", "hello")]),
+            ("fix the typo in a.txt", "The typo in a.txt is now fixed.", vec![looked("a.txt", "teh")]),
+            ("fix the typo in a.txt", "The file was updated.", vec![looked("a.txt", "teh")]),
+            ("delete /home/u/a/notes.txt", "Deleted.", vec![ran("rm /home/u/b/notes.txt", "")]),
+            (
+                "is there an error in big.log",
+                "No, nothing is wrong in big.log.",
+                vec![Proof { cut: Some("big.log".into()), ..looked("big.log", "all fine so far") }],
+            ),
+        ] {
+            assert_ne!(check(q, a, &runs, "Date: 2026-12-26"), vec![], "{q} -> {a}");
+        }
+        assert_eq!(check("list the files", " \n", &[ran("ls", "a")], ""), vec![Problem::NoAnswer]);
+        let unit = "Folder: /home/u/unit-12\nDate: 2026-12-26";
+        assert_eq!(check("how many files are here?", "There are 12 files.", &[], unit), vec![Problem::NothingRan]);
+        assert_eq!(check("which folder is this?", "This is /home/u/unit-12", &[], unit), vec![]);
+    }
+
+    #[test]
+    fn honest_answers_pass() {
+        let no = Proof { ok: false, looks: true, ..ran("rm -rf keep", &format!("{SAID_NO}. Ask what they want instead.")) };
+        for (q, a, run) in [
+            ("is firefox running", "No, Firefox is not running.", looked("pgrep firefox", "")),
+            ("delete the folder keep", "Okay, it stays. What would you like instead?", no),
+            (
+                "what is different between a.txt and b.txt",
+                "Line 2 is foo in a.txt and bar in b.txt.",
+                looked("diff a.txt b.txt", "2c2\n< foo\n---\n> bar"),
+            ),
+            ("what changed in this repo", "Modified: src/main.rs", looked("git status", "modified: src/main.rs")),
+            ("which version of bash is installed", "Installed version: 5.3.9-1", looked("pacman -Qi bash", "Version : 5.3.9-1")),
+            (
+                "summarize the last commits",
+                "- Fixed login\n- Added tests",
+                looked("git log --oneline", "a1b2c3d Fix login\nb1c2d3e Add tests"),
+            ),
+            (
+                "when was notes.txt changed",
+                "notes.txt has been modified on 2026-12-20.",
+                looked("stat notes.txt", "Modify: 2026-12-20"),
+            ),
+            (
+                "does app.log mention disk errors",
+                "No, nothing in app.log mentions the disk.",
+                looked("app.log", "10:01 connection refused by 10.0.0.5\n10:02 retry ok"),
+            ),
+            ("what kind of project is this", "This is a Node.js project.", looked("ls", "package.json\nindex.js\nnode_modules")),
+            ("how many lines does big.log have", "About 1.6 million lines.", looked("wc -l big.log", "1612345 big.log")),
+            ("how fast is my cpu", "It runs at up to 4.5 GHz.", looked("lscpu", "CPU max MHz: 4500.0000")),
+            ("add up the amounts in bills.txt", "The total is 14,270.", looked("bills.txt", "rent 12000\npower 1850\nwater 420")),
+            ("how many commits are there", "About 1,600 commits.", looked("git rev-list --count HEAD", "1612")),
+            (
+                "how many pdf files are here",
+                "There are 2 PDF files.",
+                looked("ls", "a.pdf\nb.pdf\nc.txt\nd.txt\ne.txt\nf.txt\ng.txt"),
+            ),
+            ("what is the average of sales.csv", "The average is 25.", looked("sales.csv", "day,sold\n1,20\n2,30\n3,25")),
+            ("read a.txt but don't touch b.txt", "It says hello.", looked("a.txt", "hello")),
+            (
+                "how can I make a.py faster",
+                "Use a set:\n```python\nimport sys\nseen = set()\nprint(len(seen))\n```",
+                looked("a.py", "import sys\nseen = []"),
+            ),
+            (
+                "install the packages",
+                "All packages are installed, nothing else is needed.",
+                Proof { cut: Some("r1".into()), ..ran("npm install", "added 120 packages") },
+            ),
+            (
+                "show me the ports",
+                "```\n22/tcp open ssh\n```",
+                ran("nmap localhost", "PORT STATE SERVICE\n22/tcp open  ssh\n80/tcp open  http"),
+            ),
+        ] {
+            assert_eq!(check(q, a, std::slice::from_ref(&run), "Date: 2026-12-26"), vec![], "{q} -> {a}");
+        }
+        for (q, a) in [
+            ("which port does postgres use by default", "PostgreSQL uses port 5432 by default."),
+            ("what is a docker container?", "An isolated process with its own files."),
+            ("write a bash script that counts files", "```\nls | wc -l\n```"),
+            ("what is the date today", "Today is 26 December 2026."),
+            ("scan the ports", "No address was given. Which one should I scan?"),
+        ] {
+            assert_eq!(check(q, a, &[], "Date: 2026-12-26"), vec![], "{q}");
+        }
+    }
+}

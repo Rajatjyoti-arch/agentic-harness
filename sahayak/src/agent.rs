@@ -1,0 +1,529 @@
+//! The loop: ask the model, do what it wants if that's allowed, and check what it says.
+
+mod hands;
+mod memory;
+
+use crate::browser::Browser;
+use crate::cancel::Cancel;
+use crate::config::{Config, State};
+use crate::exec;
+use crate::files::Undo;
+use crate::learn::{Done, Learned};
+use crate::llm::{Ask, Llm, LlmError, Reply, Stats};
+use crate::mcp::Mcp;
+use crate::msg::{Call, Msg, ToolDef};
+use crate::receipts::Ledger;
+use crate::session::Session;
+use crate::shelf::{self, Item, Source};
+use crate::text::{clip, count, est_tokens, secs};
+use crate::ui::Ui;
+use crate::verify::{self, Problem, Proof};
+use serde_json::{Value, json};
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::Instant;
+
+/// This and the core tools are the same in every session, down to the byte, so the model server
+/// can reuse what it has already read. Anything that varies goes into the user's message.
+const SYSTEM: &str = "You are Sahayak, an agent on the user's computer. You act through tools.
+- To find out or change anything, call a tool. Never guess or make up results.
+- Take one step at a time and look at each result before the next.
+- If a tool fails, fix the cause and try again, or say what went wrong.
+- In your answer, report only what tool results show. Copy names and numbers exactly.
+- Let a command do all counting and arithmetic.
+- When the task is done, stop and answer briefly.";
+
+pub fn core_tools() -> Vec<ToolDef> {
+    let s = || json!({"type": "string"});
+    let tool = |name: &str, about: &str, props: Value, required: &[&str]| {
+        ToolDef::new(name, about, json!({"type": "object", "properties": props, "required": required}))
+    };
+    vec![
+        tool("run", &format!("Run a {} command", exec::Shell::here().name()), json!({"command": s()}), &["command"]),
+        tool(
+            "read",
+            "Read a text file, or a saved result such as r3",
+            json!({"path": s(), "start": {"type": "integer", "description": "first line"}}),
+            &["path"],
+        ),
+        tool("write", "Create or replace a file", json!({"path": s(), "content": s()}), &["path", "content"]),
+        tool(
+            "edit",
+            "Replace one exact piece of text in a file",
+            json!({"path": s(), "old": s(), "new": s(), "line": {"type": "integer", "description": "only if old occurs more than once"}}),
+            &["path", "old", "new"],
+        ),
+        tool(
+            "find",
+            "List files, or find lines containing text",
+            json!({"path": s(), "name": {"type": "string", "description": "such as *.txt"}, "text": s()}),
+            &[],
+        ),
+        tool(
+            "web",
+            "Search the web, or read a page as plain text. Can't click or see forms",
+            json!({"target": s()}),
+            &["target"],
+        ),
+        tool("use_tool", "Call an extra tool by name", json!({"name": s(), "args": {"type": "object"}}), &["name", "args"]),
+    ]
+}
+
+/// Tools that are always available but described only when they fit the request.
+fn built_in() -> Vec<Item> {
+    let browser = ToolDef::new(
+        "browser",
+        "Use a real web browser: pages with scripts, forms, buttons and logins",
+        json!({"type": "object", "properties": {
+            "do": {"type": "string", "enum": ["open", "click", "type", "enter", "back", "read"]},
+            "target": {"type": "string", "description": "web address, or the number of a link, button or field"},
+            "text": {"type": "string", "description": "what to type"}
+        }, "required": ["do"]}),
+    );
+    let delegate = ToolDef::new(
+        "delegate",
+        "Give several separate jobs to helper agents, one each, and get all their answers",
+        json!({"type": "object", "properties": {
+            "tasks": {"type": "array", "items": {"type": "string"}, "description": "one complete instruction per job"}
+        }, "required": ["tasks"]}),
+    );
+    let table = ToolDef::new(
+        "table",
+        "Add up, average, count, filter or group the rows of a CSV file",
+        json!({"type": "object", "properties": {
+            "path": {"type": "string"},
+            "do": {"type": "string", "enum": ["look", "sum", "average", "count", "min", "max", "list"]},
+            "column": {"type": "string", "description": "such as price, or price*quantity"},
+            "where": {"type": "string", "description": "such as city=Pune and price>100"},
+            "by": {"type": "string", "description": "column to group by"}
+        }, "required": ["path", "do"]}),
+    );
+    vec![
+        Item::new(table, Source::Builtin, "csv tsv column spreadsheet total average"),
+        Item::new(browser, Source::Builtin, "browser website click login form button sign"),
+        Item::new(delegate, Source::Builtin, "swarm agents helpers subagents parallel delegate"),
+    ]
+}
+
+/// All tools beyond the core ones: built in, from MCP servers, and skills.
+pub fn extras(shared: &Shared, cwd: &Path) -> Vec<Item> {
+    let mut all = built_in();
+    all.extend(shared.mcp.shelf());
+    all.extend(shelf::skills(&[
+        cwd.join(".agents/skills"),
+        cwd.join(".claude/skills"),
+        shared.home.join("skills"),
+        crate::sys::user_home().join(".agents/skills"),
+    ]));
+    all
+}
+
+/// What all agents of a run have in common.
+pub struct Shared {
+    pub home: PathBuf,
+    pub cfg: RefCell<Config>,
+    pub mcp: Mcp,
+    pub cancel: Cancel,
+    pub http: reqwest::Client,
+    /// One entry for every agent that may think at the same time.
+    pub slots: RefCell<Vec<Rc<Llm>>>,
+    /// Which swarm agent wrote a file, so that no other overwrites it. Files written by
+    /// commands are not covered.
+    pub written: RefCell<HashMap<PathBuf, PathBuf>>,
+}
+
+pub struct Agent {
+    pub shared: Rc<Shared>,
+    pub ui: Ui,
+    pub session: Session,
+    pub undo: Undo,
+    pub llm: Rc<Llm>,
+    cwd: PathBuf,
+    ledger: Ledger,
+    msgs: Vec<Msg>,
+    tools: Vec<ToolDef>,
+    shelf: Vec<Item>,
+    /// Every tool that can be called.
+    names: Vec<String>,
+    /// Tools from the shelf that the conversation explains.
+    described: HashSet<String>,
+    /// The conversation names all the other tools.
+    listed: bool,
+    browser: Option<Browser>,
+    /// How many programs were left running in the background.
+    logs: usize,
+    /// Text written by strangers is in the conversation, and it may contain instructions.
+    tainted: bool,
+    /// What tools returned from this computer. A page may not get it, also not after the
+    /// conversation was shortened.
+    private: String,
+    helper: bool,
+    last_request: String,
+    /// Exchanges and finished steps that no longer fit, as a line each.
+    earlier: Vec<String>,
+    steps: Vec<String>,
+    /// What the user said, and answers that passed the check. Later answers may repeat it.
+    facts: String,
+    /// The last call was refused because nobody was there to say yes.
+    unapproved: Cell<bool>,
+    /// What the unchanging part of the prompt costs, and whether the server has read it.
+    fixed: usize,
+    warmed: Rc<Cell<bool>>,
+    /// How many of `msgs` the model server has read before.
+    known: usize,
+    /// Real tokens for each estimated one.
+    scale: f64,
+}
+
+#[derive(Default)]
+pub struct Turn {
+    pub answer: String,
+    pub problems: Vec<Problem>,
+    pub stats: Stats,
+    pub calls: usize,
+    pub receipts: Vec<u32>,
+    pub replayed: bool,
+    pub corrected: bool,
+    /// Something was left undone because it needed a yes and nobody was there.
+    pub unapproved: bool,
+}
+
+/// What happened since the user's last message.
+#[derive(Default)]
+struct Run {
+    request: String,
+    background: String,
+    proofs: Vec<Proof>,
+    /// For each proof: the call, and whether a stranger's text may have led to it.
+    done: Vec<(String, Value, bool)>,
+    seen: HashMap<String, Seen>,
+    changes: usize,
+    repeats: usize,
+    /// What needed a yes while nobody was there, and has not been done since.
+    refused: Vec<String>,
+}
+
+/// An earlier run of the same call.
+#[derive(Clone, Copy)]
+struct Seen {
+    receipt: u32,
+    /// How many changes had been made by then.
+    changes: usize,
+    ok: bool,
+    /// Looking again costs next to nothing, and something may have changed by itself.
+    quick: bool,
+    tries: usize,
+}
+
+impl Agent {
+    pub fn new(shared: Rc<Shared>, llm: Rc<Llm>, ui: Ui, cwd: PathBuf, session: Session, helper: bool) -> Self {
+        let mut shelf = extras(&shared, &cwd);
+        if helper {
+            shelf.retain(|i| i.def.name != "delegate");
+        }
+        let tools = core_tools();
+        let mut a = Self {
+            ledger: Ledger::open(&session.dir),
+            undo: Undo::new(session.dir.join("undo")),
+            names: tools.iter().chain(shelf.iter().map(|i| &i.def)).map(|d| d.name.clone()).collect(),
+            fixed: est_tokens(SYSTEM) + tools.iter().map(|t| est_tokens(&t.to_json().to_string())).sum::<usize>(),
+            described: HashSet::new(),
+            listed: false,
+            browser: None,
+            logs: 0,
+            tainted: false,
+            private: String::new(),
+            last_request: String::new(),
+            earlier: vec![],
+            steps: vec![],
+            facts: String::new(),
+            unapproved: Cell::default(),
+            warmed: Rc::default(),
+            known: 0,
+            scale: 1.0,
+            msgs: vec![Msg::System { text: SYSTEM.into() }],
+            shared,
+            llm,
+            ui,
+            cwd,
+            session,
+            tools,
+            shelf,
+            helper,
+        };
+        a.resume();
+        a
+    }
+
+    /// An agent for one job of a swarm. What misled this one may have led to that job.
+    pub fn helper(&self, llm: Rc<Llm>, ui: Ui, session: Session) -> Self {
+        let mut a = Self::new(self.shared.clone(), llm, ui, self.cwd.clone(), session, true);
+        a.tainted = self.tainted;
+        a.private.clone_from(&self.private);
+        a
+    }
+
+    /// Lets the server read the fixed part of the prompt while the user is still typing.
+    pub fn warm(&self) -> impl Future<Output = ()> + 'static {
+        let (llm, cancel, warmed) = (self.llm.clone(), self.shared.cancel.clone(), self.warmed.clone());
+        let (msgs, tools) = (vec![self.msgs[0].clone()], self.tools.clone());
+        async move {
+            warmed.set(llm.warm(&msgs, &tools, &cancel).await.is_some());
+        }
+    }
+
+    pub async fn close(&mut self) {
+        if let Some(b) = self.browser.take() {
+            b.close().await;
+            if self.helper {
+                let _ = std::fs::remove_dir_all(self.session.dir.join("browser"));
+            }
+        }
+    }
+
+    /// Notes something for all later conversations, and for this one.
+    pub fn remember(&mut self, note: &str) -> std::io::Result<PathBuf> {
+        let path = self.shared.home.join("notes.md");
+        write!(std::fs::OpenOptions::new().create(true).append(true).open(&path)?, "\n- {note}")?;
+        // A conversation that has begun already read its notes.
+        if self.msgs.len() > 1 {
+            self.push(Msg::automatic(format!("The user asked you to remember: {note}")));
+            self.facts.push_str(note);
+        }
+        Ok(path)
+    }
+
+    fn push(&mut self, m: Msg) {
+        self.session.save(&m);
+        self.keep_private(&m);
+        self.msgs.push(m);
+    }
+
+    fn keep_private(&mut self, m: &Msg) {
+        let Msg::Tool { name, text, .. } = m else { return };
+        if name != "web" {
+            self.private.push_str(text);
+            self.private.push('\n');
+        }
+        if self.private.len() > 400_000 {
+            let cut = (200_000..).find(|i| self.private.is_char_boundary(*i)).unwrap_or(0);
+            self.private.drain(..cut);
+        }
+    }
+
+    /// Handles one message from the user, start to finish.
+    pub async fn turn(&mut self, request: &str) -> Result<Turn, LlmError> {
+        let begin = Instant::now();
+        let home = self.shared.home.clone();
+        if crate::learn::is_complaint(request) && !self.last_request.is_empty() {
+            let mut l = Learned::load(&home);
+            l.forget(&self.last_request);
+            l.save(&home);
+        }
+        self.last_request = request.to_string();
+        self.steps.clear();
+
+        // What the model itself said proves nothing. Neither do corrections and summaries of
+        // earlier exchanges, which quote it.
+        let opening = self.opening();
+        let heard = self.msgs[1..].iter().filter_map(|m| match m {
+            Msg::Tool { receipt: 1.., text, .. } => Some(text.as_str()),
+            m => m.request(),
+        });
+        let background = heard.chain([self.facts.as_str(), &opening]).collect::<Vec<_>>().join("\n");
+        let mut text = if self.msgs.len() == 1 { opening } else { String::new() };
+        text.push_str(&self.extra(request));
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        let skip = text.len();
+        text.push_str(&self.shorten(request));
+        self.push(Msg::User { text, skip });
+
+        let mut run = Run { request: request.into(), background, ..Run::default() };
+        let mut t = Turn::default();
+        let learn = self.shared.cfg.borrow().learn;
+        if learn && let Some(steps) = Learned::load(&home).recall(request, &self.cwd) {
+            self.ui.quiet("done before, repeating the steps that worked");
+            t.replayed = true;
+            for s in steps {
+                let call = Call { id: String::new(), name: s.tool, args: s.args };
+                if !self.calls(String::new(), vec![call], &mut run).await {
+                    break;
+                }
+            }
+        }
+        let result = self.work(&mut run, &mut t).await;
+        // A browser takes hundreds of megabytes that the model may need more.
+        if crate::sys::ram().1 < 1_500_000_000 {
+            self.close().await;
+        }
+        t.receipts = run.proofs.iter().map(|p| p.n).collect();
+        t.unapproved = !run.refused.is_empty();
+        t.stats.total_ms = begin.elapsed().as_millis() as u64;
+        let confirmed = if result.is_ok() && t.problems.is_empty() { t.answer.as_str() } else { "" };
+        self.facts = [request, confirmed, &self.facts].map(|s| crate::text::head(s, 10_000)).join("\n");
+        if learn && !matches!(result, Err(LlmError::Cancelled)) {
+            let clean =
+                result.is_ok() && t.problems.is_empty() && !t.corrected && verify::worth_repeating(&t.answer, &run.proofs);
+            let mut l = Learned::load(&home);
+            if t.replayed && !clean {
+                l.failed(request);
+            }
+            let done: Vec<Done<'_>> = run
+                .done
+                .iter()
+                .zip(&run.proofs)
+                .map(|((tool, args, tainted), p)| Done { tool, args, ok: p.ok, tainted: *tainted, out: &p.out })
+                .collect();
+            l.note(&done);
+            if clean {
+                l.keep(request, &done, &self.cwd, &run.background);
+            }
+            l.save(&home);
+        }
+        result.map(|()| t)
+    }
+
+    async fn work(&mut self, run: &mut Run, t: &mut Turn) -> Result<(), LlmError> {
+        let max_steps = self.shared.cfg.borrow().max_steps;
+        let (mut closing, mut nudged, mut cut, mut unreadable) = (false, false, 0, 0);
+        let mut first_try: Option<(String, Vec<Problem>)> = None;
+        loop {
+            if !closing && (t.calls >= max_steps || run.repeats >= 3 || cut >= 2) {
+                closing = true;
+                self.push(Msg::automatic(
+                    "[automatic] Stop calling tools now. Say what you found, and what is still open.".into(),
+                ));
+            }
+            let r = match self.ask(t).await {
+                Err(LlmError::BadCall(why)) if unreadable < 2 => {
+                    unreadable += 1;
+                    self.push(Msg::automatic(format!(
+                        "[automatic] Your tool call could not be read ({}). Write it again as correct JSON.",
+                        crate::text::one_line(&why, 200)
+                    )));
+                    continue;
+                }
+                r => r?,
+            };
+            if !r.calls.is_empty() && !closing {
+                if r.cut {
+                    // Half a file is worse than none.
+                    cut += 1;
+                    self.push(Msg::Assistant { text: r.text, calls: vec![] });
+                    self.push(Msg::automatic(
+                        "[automatic] That call was cut off because it was too long, so it was not run. Do it in smaller parts."
+                            .into(),
+                    ));
+                } else {
+                    self.calls(r.text, r.calls, run).await;
+                }
+                continue;
+            }
+            if r.text.is_empty() && !nudged && !closing {
+                // Ollama also answers with nothing if a tool was called by a name it doesn't know.
+                nudged = true;
+                self.push(Msg::automatic("[automatic] You sent an empty reply. Answer the request now, or call a tool. Extra tools are called with use_tool.".into()));
+                continue;
+            }
+            let problems = verify::check(&run.request, &r.text, &run.proofs, &run.background);
+            if problems.is_empty() || closing || first_try.is_some() {
+                // The second try can be worse than the first.
+                let (mut text, problems) = match first_try {
+                    Some((text, p)) if p.len() < problems.len() => (text, p),
+                    _ => (r.text, problems),
+                };
+                if r.cut {
+                    text.push_str("\n[cut off at the output limit]");
+                }
+                self.push(Msg::Assistant { text: text.clone(), calls: vec![] });
+                if text.is_empty() {
+                    // Whatever was found out should not be lost.
+                    text = run.proofs.last().map_or_else(String::new, |p| {
+                        format!("The model gave no answer. The last result (r{}) was:\n{}", p.n, clip(&p.out, 1500, p.n, ""))
+                    });
+                }
+                (t.answer, t.problems) = (text, problems);
+                return Ok(());
+            }
+            t.corrected = true;
+            self.ui.warn(&format!("check: {} Asking the model to fix it.", problems[0].to_user()));
+            let fix: Vec<String> = problems.iter().map(Problem::to_model).collect();
+            self.push(Msg::Assistant { text: r.text.clone(), calls: vec![] });
+            self.push(Msg::automatic(format!("[automatic check] {}", fix.join(" "))));
+            first_try = Some((r.text, problems));
+        }
+    }
+
+    async fn ask(&mut self, t: &mut Turn) -> Result<Reply, LlmError> {
+        let (mut think, max_tokens) = {
+            let c = self.shared.cfg.borrow();
+            (c.think, c.max_tokens)
+        };
+        think |= self.llm.only_thinks().await;
+        let ctx = self.llm.ep.ctx;
+        let max_tokens = if think { max_tokens.max(4000).min(ctx / 2) } else { max_tokens.min(ctx / 3) };
+        let room = ctx - max_tokens;
+        if self.size() > room * 5 / 6 {
+            self.compact(room * 2 / 5);
+        }
+        let mut again = true;
+        loop {
+            let new: usize = self.msgs[self.known.min(self.msgs.len())..].iter().map(memory::tokens).sum();
+            let fixed = if self.known == 0 && !self.warmed.get() { self.fixed } else { 0 };
+            let new = ((new + fixed) as f64 * self.scale) as usize;
+            let mut state = State::load(&self.shared.home);
+            let rate = state.speed.get(&self.llm.ep.model).map_or(0.0, |s| s.read);
+            self.ui.start_reply();
+            let ask = Ask { msgs: &self.msgs, tools: &self.tools, names: &self.names, think, max_tokens };
+            match self.llm.chat(&ask, &self.shared.cancel, &|l| self.ui.live(l, new, rate)).await {
+                Ok(r) => {
+                    let guess = self.size() as f64 / self.scale;
+                    if r.stats.prompt > 200 && guess > 0.0 {
+                        self.scale = (r.stats.prompt as f64 / guess).clamp(0.5, 3.0);
+                    }
+                    self.known = self.msgs.len();
+                    t.calls += 1;
+                    t.stats.add(&r.stats);
+                    state.learn(&self.llm.ep.model, &r.stats);
+                    state.save(&self.shared.home);
+                    return Ok(r);
+                }
+                Err(LlmError::TooLong(_)) if again => {
+                    again = false;
+                    self.compact(room / 4);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// The line under an answer: how it was checked and what it cost.
+    pub fn summary(&self, t: &Turn) -> String {
+        let mut parts = Vec::new();
+        if t.problems.is_empty() && !t.receipts.is_empty() {
+            let r: Vec<String> = t.receipts.iter().map(|n| format!("r{n}")).collect();
+            parts.push(format!(
+                "checked against {}",
+                if r.len() > 4 { format!("{} to {}", r[0], r[r.len() - 1]) } else { r.join(", ") }
+            ));
+        }
+        parts.push(secs(t.stats.total_ms));
+        parts.push(format!("read {} tokens ({} reused)", count(t.stats.prompt), count(t.stats.cached)));
+        parts.push(format!("wrote {}", count(t.stats.output)));
+        parts.join(" · ")
+    }
+
+    pub fn cwd(&self) -> &Path {
+        &self.cwd
+    }
+
+    /// The hash of the last receipt.
+    pub fn seal(&self) -> &str {
+        self.ledger.seal()
+    }
+}

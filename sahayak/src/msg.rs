@@ -1,0 +1,144 @@
+//! Conversation messages, and how each model server wants them written.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Call {
+    pub id: String,
+    pub name: String,
+    pub args: Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "role", rename_all = "lowercase")]
+pub enum Msg {
+    System {
+        text: String,
+    },
+    User {
+        text: String,
+        /// Where the user's own words begin. Before that is what the harness added.
+        #[serde(default)]
+        skip: usize,
+    },
+    Assistant {
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        calls: Vec<Call>,
+    },
+    Tool {
+        id: String,
+        name: String,
+        text: String,
+        /// Number of the receipt that holds the full output.
+        #[serde(default)]
+        receipt: u32,
+    },
+}
+
+impl Msg {
+    /// A message that the harness itself writes, such as a correction.
+    pub fn automatic(text: String) -> Self {
+        Msg::User { skip: text.len(), text }
+    }
+
+    /// The user's own words, if this holds any.
+    pub fn request(&self) -> Option<&str> {
+        match self {
+            Msg::User { text, skip } => text.get(*skip..).filter(|t| !t.is_empty()),
+            _ => None,
+        }
+    }
+
+    pub fn text(&self) -> &str {
+        match self {
+            Msg::System { text } | Msg::User { text, .. } | Msg::Assistant { text, .. } | Msg::Tool { text, .. } => text,
+        }
+    }
+
+    pub fn to_ollama(&self) -> Value {
+        match self {
+            Msg::System { text } => json!({"role": "system", "content": text}),
+            Msg::User { text, .. } => json!({"role": "user", "content": text}),
+            Msg::Assistant { text, calls } if calls.is_empty() => {
+                json!({"role": "assistant", "content": text})
+            }
+            Msg::Assistant { text, calls } => json!({
+                "role": "assistant",
+                "content": text,
+                "tool_calls": calls
+                    .iter()
+                    .map(|c| json!({"function": {"name": c.name, "arguments": c.args}}))
+                    .collect::<Vec<_>>(),
+            }),
+            Msg::Tool { name, text, .. } => {
+                json!({"role": "tool", "tool_name": name, "content": text})
+            }
+        }
+    }
+
+    pub fn to_openai(&self) -> Value {
+        match self {
+            Msg::Assistant { text, calls } if !calls.is_empty() => json!({
+                "role": "assistant",
+                "content": text,
+                "tool_calls": calls
+                    .iter()
+                    .map(|c| json!({
+                        "id": c.id,
+                        "type": "function",
+                        "function": {"name": c.name, "arguments": c.args.to_string()},
+                    }))
+                    .collect::<Vec<_>>(),
+            }),
+            Msg::Tool { id, text, .. } => {
+                json!({"role": "tool", "tool_call_id": id, "content": text})
+            }
+            other => other.to_ollama(),
+        }
+    }
+
+    /// For models without built-in tool support: calls and results become plain text.
+    pub fn to_plain(&self) -> Value {
+        match self {
+            Msg::Assistant { text, calls } if !calls.is_empty() => {
+                let mut out = text.clone();
+                for c in calls {
+                    out.push_str(&format!("\n<tool_call>\n{}\n</tool_call>", json!({"name": c.name, "arguments": c.args})));
+                }
+                json!({"role": "assistant", "content": out.trim()})
+            }
+            Msg::Tool { text, .. } => json!({
+                "role": "user",
+                "content": format!("<tool_response>\n{text}\n</tool_response>"),
+            }),
+            other => other.to_ollama(),
+        }
+    }
+}
+
+/// A tool as the model sees it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ToolDef {
+    pub name: String,
+    pub about: String,
+    pub params: Value,
+}
+
+impl ToolDef {
+    pub fn new(name: &str, about: &str, params: Value) -> Self {
+        Self { name: name.into(), about: about.into(), params }
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "description": self.about,
+                "parameters": self.params,
+            }
+        })
+    }
+}

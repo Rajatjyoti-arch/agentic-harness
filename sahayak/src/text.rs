@@ -1,0 +1,325 @@
+//! Small text helpers shared by everything else.
+
+use std::ops::Range;
+
+/// Rough token count. English averages about 4 characters a token; code, digits and
+/// non-Latin scripts take more. The agent corrects this with real counts from the server.
+pub fn est_tokens(s: &str) -> usize {
+    let (mut plain, mut dense) = (0usize, 0usize);
+    for c in s.chars() {
+        if c.is_ascii_alphabetic() || c == ' ' {
+            plain += 1;
+        } else {
+            dense += 1;
+        }
+    }
+    plain.div_ceil(5) + dense.div_ceil(2)
+}
+
+/// Cuts at a character boundary.
+pub fn head(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Lines, with very long ones cut into pieces, so that every part of a text can be shown.
+fn rows(s: &str) -> impl Iterator<Item = &str> {
+    s.lines().flat_map(|line| {
+        let mut rest = Some(line);
+        std::iter::from_fn(move || {
+            let l = rest?;
+            let first = head(l, 1000);
+            rest = (first.len() < l.len()).then(|| &l[first.len()..]);
+            Some(first)
+        })
+    })
+}
+
+/// Marks and overrides that make text read differently from what it says.
+fn is_trick(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Makes text from models, tools and web pages safe to show in a terminal. Otherwise it could
+/// move the cursor and rewrite what the user is being asked to allow.
+pub fn printable(s: &str) -> String {
+    s.chars().map(|c| if is_trick(c) && !matches!(c, '\n' | '\t') { '\u{fffd}' } else { c }).collect()
+}
+
+/// First line, shortened for display.
+pub fn one_line(s: &str, max: usize) -> String {
+    let flat: String = s.trim().chars().map(|c| if is_trick(c) { ' ' } else { c }).collect();
+    if flat.chars().count() <= max {
+        return flat;
+    }
+    let cut: String = flat.chars().take(max.saturating_sub(1)).collect();
+    format!("{}…", cut.trim_end())
+}
+
+/// Shows where the words of a request are in the part that is hidden from the model, which saves
+/// it from searching or paging there. Words on many lines say nothing about any of them.
+fn hints(all: &[&str], hidden: Range<usize>, asked: &str) -> String {
+    let mut words = keywords(asked);
+    words.sort();
+    words.dedup();
+    let mut found: Vec<_> = words.into_iter().filter(|w| w.len() > 2).map(|w| (w, Vec::new())).collect();
+    for (i, row) in all.iter().enumerate() {
+        let low = row.to_lowercase();
+        found.iter_mut().filter(|(w, _)| low.contains(w.as_str())).for_each(|(_, at)| at.push(i));
+    }
+    found.retain(|(_, at)| at.len() * 10 <= all.len() && at.iter().any(|i| hidden.contains(i)));
+    found.sort_by_key(|(_, at)| at.len());
+    let mut out = String::new();
+    for (word, at) in found.iter().take(3) {
+        out.push_str(&format!("\n[\"{word}\" is on {} of {} lines. Among the hidden ones:", at.len(), all.len()));
+        for i in at.iter().filter(|i| hidden.contains(i)).take(3) {
+            out.push_str(&format!("\n{}: {}", i + 1, one_line(all[*i], 200)));
+        }
+        out.push(']');
+    }
+    out
+}
+
+/// Keeps the start and the end of a long output and says how to get the rest. Errors and
+/// totals usually sit at the end, so the end is worth keeping.
+pub fn clip(s: &str, max: usize, receipt: u32, asked: &str) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let all: Vec<&str> = rows(s).collect();
+    let fit = |rows: &mut dyn Iterator<Item = &&str>, mut room: usize| {
+        let fits = |r: &&&str| {
+            let ok = r.len() < room;
+            room = room.saturating_sub(r.len() + 1);
+            ok
+        };
+        rows.take_while(fits).count().max(1)
+    };
+    let first = fit(&mut all.iter(), max * 3 / 5);
+    let last = fit(&mut all.iter().rev(), max * 2 / 5);
+    if first + last >= all.len() {
+        return s.to_string();
+    }
+    format!(
+        "{}\n[{} of {} lines hidden. To search them: find with path=\"r{receipt}\" and text. To see them: read path=\"r{receipt}\" start={}]{}\n{}",
+        all[..first].join("\n"),
+        all.len() - first - last,
+        all.len(),
+        first + 1,
+        hints(&all, first..all.len() - last, asked),
+        all[all.len() - last..].join("\n")
+    )
+}
+
+/// A part of a text that fits, starting at line `start` (counted from 1). `name` is what the
+/// model calls the whole text.
+pub fn page(text: &str, start: usize, max: usize, name: &str, asked: &str) -> String {
+    let all: Vec<&str> = rows(text).collect();
+    let (total, start) = (all.len(), start.max(1));
+    if total == 0 {
+        return "(empty)".into();
+    }
+    if start > total {
+        return format!("There are only {total} lines.");
+    }
+    let mut out = String::new();
+    let mut last = start - 1;
+    for line in &all[start - 1..] {
+        if !out.is_empty() && out.len() + line.len() > max {
+            break;
+        }
+        out.push_str(line);
+        out.push('\n');
+        last += 1;
+    }
+    out.truncate(out.trim_end().len());
+    if last < total {
+        out.push_str(&format!(
+            "\n[lines {start}-{last} of {total}. To search all of it: find with path=\"{name}\" and text. For more: start={}]",
+            last + 1
+        ));
+        if start == 1 {
+            out.push_str(&hints(&all, last..total, asked));
+        }
+    } else if start > 1 {
+        out.push_str(&format!("\n[lines {start}-{total}, the end]"));
+    }
+    out
+}
+
+pub fn secs(ms: u64) -> String {
+    if ms < 950 {
+        format!("{ms}ms")
+    } else if ms < 100_000 {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    } else {
+        format!("{}m{:02}s", ms / 60_000, ms % 60_000 / 1000)
+    }
+}
+
+pub fn count(n: usize) -> String {
+    if n < 1000 {
+        n.to_string()
+    } else if n < 100_000 {
+        format!("{:.1}k", n as f64 / 1000.0)
+    } else {
+        format!("{}k", n / 1000)
+    }
+}
+
+const STOP: &[&str] = &[
+    "a", "an", "the", "of", "in", "on", "to", "for", "and", "or", "is", "are", "was", "it", "its", "this", "that", "these",
+    "those", "with", "from", "by", "at", "as", "be", "me", "my", "i", "you", "your", "we", "please", "can", "could", "would",
+    "will", "do", "does", "what", "which", "there", "their", "them", "have", "has", "all", "any", "some", "just", "then", "now",
+    "use", "using", "want", "need", "tell", "give", "if", "how", "into", "about", "said",
+];
+
+fn stem(w: &str) -> String {
+    // These are the endings of English words.
+    if !w.is_ascii() {
+        return w.to_string();
+    }
+    let n = w.len();
+    for (end, min) in [("ing", 6), ("ies", 5), ("ed", 5), ("es", 5), ("s", 4)] {
+        if n >= min
+            && let Some(base) = w.strip_suffix(end)
+        {
+            if end == "s" && (base.ends_with('s') || base.ends_with('u')) {
+                return w.to_string();
+            }
+            if end == "es" && !(base.ends_with("ch") || base.ends_with("sh") || base.ends_with('x')) {
+                return format!("{base}e");
+            }
+            return match end {
+                "ies" => format!("{base}y"),
+                // "scanning" -> "scan", "stopped" -> "stop"
+                _ => {
+                    let b = base.as_bytes();
+                    if b.len() > 3 && b[b.len() - 1] == b[b.len() - 2] && b[b.len() - 1] != b'l' {
+                        base[..base.len() - 1].to_string()
+                    } else {
+                        base.to_string()
+                    }
+                }
+            };
+        }
+    }
+    w.to_string()
+}
+
+/// Content words, lower-cased and roughly stemmed, for matching requests to tools and recipes.
+pub fn keywords(s: &str) -> Vec<String> {
+    s.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .filter(|w| !STOP.contains(&w.as_str()))
+        .map(|w| stem(&w))
+        .collect()
+}
+
+/// Matches `*`, `?` and `**` against a path written with forward slashes.
+pub fn glob(pattern: &str, path: &str) -> bool {
+    fn go(p: &[char], s: &[char]) -> bool {
+        match p.first() {
+            None => s.is_empty(),
+            Some('*') if p.get(1) == Some(&'*') => {
+                let rest = if p.get(2) == Some(&'/') { &p[3..] } else { &p[2..] };
+                (0..=s.len()).any(|i| {
+                    let at_boundary = i == 0 || s[i - 1] == '/' || rest.is_empty();
+                    at_boundary && go(rest, &s[i..])
+                })
+            }
+            Some('*') => {
+                let end = s.iter().position(|c| *c == '/').unwrap_or(s.len());
+                (0..=end).any(|i| go(&p[1..], &s[i..]))
+            }
+            Some('?') => s.first().is_some_and(|c| *c != '/') && go(&p[1..], &s[1..]),
+            Some(c) => s.first().is_some_and(|d| c.eq_ignore_ascii_case(d)) && go(&p[1..], &s[1..]),
+        }
+    }
+    let p: Vec<char> = pattern.chars().collect();
+    let s: Vec<char> = path.chars().collect();
+    go(&p, &s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clip_keeps_both_ends_and_says_where_the_rest_is() {
+        let long: String = (1..=500).map(|i| format!("line {i}\n")).collect();
+        let out = clip(&long, 400, 7, "");
+        assert!(out.starts_with("line 1\n"));
+        assert!(out.trim_end().ends_with("line 500"));
+        assert!(out.contains("read path=\"r7\" start="));
+        assert!(out.len() < 640);
+        assert_eq!(clip("short", 400, 7, ""), "short");
+    }
+
+    #[test]
+    fn clip_never_splits_a_character() {
+        let s = "₹₹₹₹₹₹₹₹₹₹".repeat(500);
+        assert!(clip(&s, 101, 1, "₹").contains("lines hidden"));
+        let _ = head(&s, 100);
+        for w in ["ééing", "naïves", "ññed", "स्कैनing"] {
+            let _ = keywords(w);
+        }
+    }
+
+    #[test]
+    fn pages_reach_every_part() {
+        let body: String = (1..=100).map(|i| format!("row {i}\n")).collect();
+        let p = page(&body, 1, 60, "a.txt", "");
+        assert!(p.starts_with("row 1\n") && p.contains("For more: start="), "{p}");
+        assert!(page(&body, 99, 600, "a.txt", "").contains("the end"));
+        // One line of 5,000 characters, as in packed JavaScript.
+        let long = "abcdefghij".repeat(500);
+        assert!(page(&long, 1, 1500, "a.js", "").ends_with("For more: start=2]"));
+        assert!(clip(&long, 2500, 3, "").contains("start=2]"));
+    }
+
+    #[test]
+    fn hidden_lines_that_fit_the_request_are_shown() {
+        let log: String = (1..=500)
+            .map(|i| if i == 300 { "FATAL E77 disk\n".to_string() } else { format!("INFO request {i} served\n") })
+            .collect();
+        let asked = "Which request ended in a fatal error?";
+        let want = "[\"fatal\" is on 1 of 500 lines. Among the hidden ones:\n300: FATAL E77 disk]";
+        assert!(page(&log, 1, 400, "app.log", asked).ends_with(want));
+        assert!(clip(&log, 400, 1, asked).contains(want));
+        assert!(!clip(&log, 400, 1, "Which requests were served?").contains("hidden ones"), "they are on every line");
+        assert!(!page(&log, 200, 400, "app.log", asked).contains("hidden ones"), "said once is enough");
+    }
+
+    #[test]
+    fn shown_text_cannot_rewrite_the_screen() {
+        assert_eq!(printable("ls\r\u{1b}[2Krm -rf \u{202e}x\tok\n"), "ls\u{fffd}\u{fffd}[2Krm -rf \u{fffd}x\tok\n");
+        assert_eq!(printable("क्\u{200d}ष ₹"), "क्\u{200d}ष ₹", "Hindi needs its joiners");
+    }
+
+    #[test]
+    fn keywords_line_up_across_word_forms() {
+        assert_eq!(keywords("Scanning the open ports"), keywords("scan open port"));
+        assert_eq!(keywords("list files"), keywords("list file"));
+        assert_eq!(keywords("searches"), keywords("search"));
+        assert_eq!(keywords("status"), vec!["status"]);
+    }
+
+    #[test]
+    fn globs() {
+        assert!(glob("*.txt", "a.txt"));
+        assert!(!glob("*.txt", "d/a.txt"));
+        assert!(glob("**/*.txt", "d/e/a.txt"));
+        assert!(glob("**/*.txt", "a.txt"));
+        assert!(glob("docs/*.md", "docs/x.md"));
+        assert!(glob("r?port.csv", "Report.csv"));
+        assert!(!glob("*.txt", "a.txt.bak"));
+    }
+}
