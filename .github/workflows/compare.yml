@@ -29,6 +29,11 @@ jobs:
         # drawn by lot, and Sahayak was not tried on them before it was finished. The rest are the
         # jobs that are built into Sahayak.
         jobs:
+          - count,edit,sum,json,rename,log
+          - ports,page,no-file,dead-site,no-program
+          - intercode 1-35 1-10 3-45 3-35 2-25 2-43 1-31 3-37
+          - intercode 3-34 3-18 3-49 3-51 1-48 2-45 1-36 3-4
+          - intercode 3-27 3-59 2-13 1-28 3-21 1-33 2-6
           - exercism sum-of-multiples hello-world flatten-array scrabble-score phone-number ocr-numbers
           - exercism grains reverse-string leap yacht roman-numerals connect
         minutes: [30]
