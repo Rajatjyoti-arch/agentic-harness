@@ -2,6 +2,7 @@ use sahayak::agent::{self, Agent, Shared, Turn};
 use sahayak::bench::{self, Harness, Options};
 use sahayak::cancel::Cancel;
 use sahayak::config::{self, Config, State};
+use sahayak::files::Undo;
 use sahayak::learn::Learned;
 use sahayak::llm::{Api, Endpoint, Llm, Thoughts};
 use sahayak::mcp::Mcp;
@@ -28,6 +29,7 @@ sahayak -p \"do something\"      do it, print the answer and stop (for scripts)
 sahayak -c                     go on with the last conversation in this folder
 
 sahayak swarm \"summarise {}\" *.md   one agent for each item
+sahayak undo                   take back the last change to files, also what a command deleted
 sahayak receipts               what the last conversation ran, and whether the record is intact
 sahayak learned                what it has learned; add \"forget\" to clear it
 sahayak status                 model, memory, sandbox, browser and MCP servers
@@ -53,6 +55,8 @@ something was left undone because it needed a yes.
 While talking: /undo  /mode ask  /new  /help  /quit, and Ctrl-C to stop a task.
 Start a message with \"remember\" to have something noted for all later conversations.
 Settings, MCP servers (\"mcpServers\") and more models (\"workers\") are in ~/.sahayak/config.json";
+
+const NOTHING_TO_UNDO: &str = "no file change to undo";
 
 /// Like println, but a reader that has gone away, as in `sahayak status | head -1`, is no crash.
 macro_rules! say {
@@ -162,6 +166,11 @@ async fn run(a: Args) -> Result<ExitCode, String> {
     match word(0) {
         "receipts" => return show_receipts(&home, &cwd),
         "learned" => return Ok(show_learned(&home, word(1) == "forget")),
+        "undo" if a.words.len() == 1 => {
+            let s = Session::last(&home, &cwd).ok_or("there is no conversation in this folder yet")?;
+            say!("{}", Undo::new(s.dir.join("undo")).pop().as_deref().unwrap_or(NOTHING_TO_UNDO));
+            return Ok(ExitCode::SUCCESS);
+        }
         "meter" => return measure(&a, &cfg).await,
         _ => {}
     }
@@ -265,7 +274,7 @@ async fn run(a: Args) -> Result<ExitCode, String> {
         if a.json {
             say!("{}", as_json(&agent, &t));
         } else {
-            show(&agent, &t);
+            show(&agent, &t, "sahayak undo");
         }
         return Ok(match t.problems.is_empty() {
             false => ExitCode::from(3),
@@ -320,7 +329,8 @@ async fn endpoint(a: &Args, cfg: &Config) -> Result<Endpoint, String> {
     Ok(ep)
 }
 
-fn show(agent: &Agent, t: &Turn) {
+/// `undo` is what to type to undo it.
+fn show(agent: &Agent, t: &Turn, undo: &str) {
     agent.ui.answer(&t.answer);
     for p in &t.problems {
         agent.ui.warn(&p.to_user());
@@ -328,7 +338,8 @@ fn show(agent: &Agent, t: &Turn) {
     if t.unapproved {
         agent.ui.warn("Something was left out, because it needed a yes and nobody was here. See --mode.");
     }
-    agent.ui.quiet(&agent.summary(t));
+    let changed = if t.changed { format!(" · {undo} takes the last change back") } else { String::new() };
+    agent.ui.quiet(&(agent.summary(t) + &changed));
 }
 
 async fn talk(mut agent: Agent, shared: &Rc<Shared>, llm: &Rc<Llm>, ui: &Ui, first: String) {
@@ -373,7 +384,7 @@ async fn talk(mut agent: Agent, shared: &Rc<Shared>, llm: &Rc<Llm>, ui: &Ui, fir
             "" => continue,
             "/quit" | "/exit" | "exit" | "quit" if rest.is_empty() => break,
             "/help" => ui.line(HELP),
-            "/undo" => ui.line(&agent.undo.pop().unwrap_or_else(|| "no file change to undo".into())),
+            "/undo" => ui.line(&agent.undo.pop().unwrap_or_else(|| NOTHING_TO_UNDO.into())),
             "/mode" => match Mode::parse(rest.trim()) {
                 Some(m) => shared.cfg.borrow_mut().mode = m,
                 None => ui.warn("use /mode read, ask, auto or full"),
@@ -395,7 +406,7 @@ async fn talk(mut agent: Agent, shared: &Rc<Shared>, llm: &Rc<Llm>, ui: &Ui, fir
             _ => {
                 shared.cancel.reset();
                 match agent.turn(request).await {
-                    Ok(t) => show(&agent, &t),
+                    Ok(t) => show(&agent, &t, "/undo"),
                     Err(e) => ui.warn(&e.to_string()),
                 }
                 shared.cancel.reset();

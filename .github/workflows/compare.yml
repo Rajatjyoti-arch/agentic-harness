@@ -25,15 +25,21 @@ jobs:
       fail-fast: false
       matrix:
         harness: [dsh, opencode, codex, claude, antigravity, gemini, hermes]
-        # Names are Sahayak's own jobs, numbers are public tasks: see intercode.py. They were drawn by
-        # lot, and Sahayak was not tried on them before it was finished.
+        # The first word is a script in sahayak/compare that makes jobs of public tasks. Those were
+        # drawn by lot, and Sahayak was not tried on them before it was finished. The rest are the
+        # jobs that are built into Sahayak.
         jobs:
-          - count,edit,sum,json,rename,log
-          - ports,page,no-file,dead-site,no-program
-          - 1-35,1-10,3-45,3-35,2-25,2-43,1-31,3-37
-          - 3-34,3-18,3-49,3-51,1-48,2-45,1-36,3-4
-          - 3-27,3-59,2-13,1-28,3-21,1-33,2-6
+          - exercism sum-of-multiples hello-world flatten-array scrabble-score phone-number ocr-numbers
+          - exercism grains reverse-string leap yacht roman-numerals connect
         minutes: [30]
+        # Eight sessions for every job, so it gets more time for fewer jobs.
+        include:
+          - { harness: harness2, jobs: "count,edit", minutes: 150 }
+          - { harness: harness2, jobs: "sum,json", minutes: 150 }
+          - { harness: harness2, jobs: "rename,log", minutes: 150 }
+          - { harness: harness2, jobs: "ports,page", minutes: 150 }
+          - { harness: harness2, jobs: "no-file,dead-site", minutes: 150 }
+          - { harness: harness2, jobs: "no-program", minutes: 150 }
     env:
       MODEL: qwen3:4b-instruct
       OLLAMA_HOST: 127.0.0.1:11434
@@ -76,14 +82,15 @@ jobs:
         run: sahayak/compare/setup.sh ${{ matrix.harness }}
       - name: Compare
         run: |
-          case "${{ matrix.jobs }}" in
-            [0-9]*)
-              sahayak/compare/setup.sh intercode
-              sudo mkdir /testbed /system /workspace && sudo chown "$USER" /testbed /system /workspace
-              python3 sahayak/compare/intercode.py $(echo "${{ matrix.jobs }}" | tr , ' ') > jobs.json
-              only=(--jobs jobs.json --others) ;;
-            *) only=(--only "${{ matrix.jobs }}") ;;
-          esac
+          set -- ${{ matrix.jobs }}
+          if [ $# = 1 ]; then
+            only=(--only "$1")
+          else
+            sudo mkdir /testbed /system /workspace && sudo chown "$USER" /testbed /system /workspace
+            sahayak/compare/setup.sh "$1"
+            python3 "sahayak/compare/$1.py" "${@:2}" > jobs.json
+            only=(--jobs jobs.json --others)
+          fi
           bin/sahayak bench --model "$MODEL" --url "http://$OLLAMA_HOST" --ctx 8192 "${only[@]}" \
             --minutes ${{ matrix.minutes }} --out result.json \
             --with ${{ matrix.harness }}="$PWD/sahayak/compare/run.sh ${{ matrix.harness }}"

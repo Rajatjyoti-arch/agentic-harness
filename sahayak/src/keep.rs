@@ -3,14 +3,14 @@
 //!
 //! Before the command, every file gets a second name next to Sahayak's own records: a hard link,
 //! which takes no space and hardly any time. What the command deletes or replaces lives on under
-//! that name, and everything else loses it again. Small files are copied instead, because writing
-//! into a file changes all of its names.
+//! that name, and everything else loses it again. Writing into a file changes all of its names, so
+//! small files and those that the command names are copied instead.
 
-use crate::files::{Undo, Was};
+use crate::files::{Undo, Was, real};
 use std::collections::BTreeMap;
 use std::fs::{self, File, Metadata};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 /// A folder with more than this is left alone. Looking at it takes too long.
 const MANY: usize = 20_000;
@@ -19,6 +19,10 @@ const FEW: usize = 2_000;
 const SMALL: u64 = 256 << 10;
 /// All copies together.
 const ROOM: u64 = 50 << 20;
+/// On a slow disk or a network drive a second name can take long too.
+const LONG: Duration = Duration::from_secs(3);
+/// Whoever deletes more than this may have done it to get room on the disk.
+const BIG: u64 = 500 << 20;
 
 /// The files in a folder before a command.
 pub struct Before {
@@ -37,25 +41,29 @@ type State = (u64, u64, Option<SystemTime>, u32);
 
 fn state(m: &Metadata) -> State {
     #[cfg(unix)]
-    let (number, mode) = {
-        use std::os::unix::fs::MetadataExt;
-        (m.ino(), m.mode())
-    };
+    let number = std::os::unix::fs::MetadataExt::ino(m);
     #[cfg(not(unix))]
-    let (number, mode) = (0, u32::from(m.permissions().readonly()));
-    if m.is_dir() { (0, 0, None, mode) } else { (number, m.len(), m.modified().ok(), mode) }
+    let number = 0;
+    if m.is_dir() { (0, 0, None, mode(m)) } else { (number, m.len(), m.modified().ok(), mode(m)) }
+}
+
+fn mode(m: &Metadata) -> u32 {
+    #[cfg(unix)]
+    return std::os::unix::fs::MetadataExt::mode(m);
+    #[cfg(not(unix))]
+    return u32::from(m.permissions().readonly());
 }
 
 /// Everything in a folder, and whether all of it could be seen. `None` if it is too much.
 fn walk(folder: &Path) -> Option<(BTreeMap<PathBuf, Metadata>, bool)> {
-    let own = crate::sys::home();
+    let (own, begin) = (real(&crate::sys::home()), Instant::now());
     let (mut found, mut complete, mut open) = (BTreeMap::new(), true, vec![folder.to_path_buf()]);
     while let Some(dir) = open.pop() {
         let Ok(list) = fs::read_dir(&dir) else {
             complete = false;
             continue;
         };
-        for entry in list.flatten().filter(|e| e.path() != own) {
+        for entry in list.flatten().filter(|e| Some(e.path()) != own) {
             let Ok(meta) = entry.metadata() else {
                 complete = false;
                 continue;
@@ -64,7 +72,7 @@ fn walk(folder: &Path) -> Option<(BTreeMap<PathBuf, Metadata>, bool)> {
                 open.push(entry.path());
             }
             found.insert(entry.path(), meta);
-            if found.len() > MANY {
+            if found.len() > MANY || begin.elapsed() > LONG {
                 return None;
             }
         }
@@ -73,13 +81,16 @@ fn walk(folder: &Path) -> Option<(BTreeMap<PathBuf, Metadata>, bool)> {
 }
 
 impl Before {
-    pub fn look(folder: &Path, undo: &Undo) -> Option<Self> {
-        let (found, mut complete) = walk(folder)?;
-        let place = undo.place()?;
+    pub fn look(folder: &Path, undo: &Undo, command: &str) -> Option<Self> {
+        let (folder, begin) = (real(folder)?, Instant::now());
+        let (found, complete) = walk(&folder)?;
+        let mut new = Self { folder, place: undo.place()?, all: BTreeMap::new(), complete };
         let (few, mut room) = (found.len() < FEW, ROOM);
-        let mut all = BTreeMap::new();
         for (i, (path, meta)) in found.into_iter().enumerate() {
-            let to = place.join(i.to_string());
+            if begin.elapsed() > LONG {
+                return None;
+            }
+            let to = new.place.join(i.to_string());
             let mut copy = || {
                 let done = meta.is_file() && meta.len() <= room && fs::copy(&path, &to).is_ok();
                 if done {
@@ -89,24 +100,24 @@ impl Before {
                 }
                 done
             };
-            let small = few && meta.len() <= SMALL;
+            let named = path.file_name().is_some_and(|n| command.contains(&*n.to_string_lossy()));
             let was = if meta.is_dir() {
-                Some(Was::Folder(meta.permissions()))
-            } else if small && copy() || fs::hard_link(&path, &to).is_ok() || copy() {
+                Some(Was::Folder(mode(&meta)))
+            } else if (few && meta.len() <= SMALL || named) && copy() || fs::hard_link(&path, &to).is_ok() || copy() {
                 Some(Was::File(to))
             } else {
                 // A socket or a pipe holds nothing.
-                complete &= !meta.is_file() && !meta.is_symlink();
+                new.complete &= !meta.is_file() && !meta.is_symlink();
                 None
             };
-            all.insert(path, (state(&meta), was));
+            new.all.insert(path, (state(&meta), was));
         }
-        Some(Self { folder: folder.to_path_buf(), place, all, complete })
+        Some(new)
     }
 
     /// Says what is different now. All of it can then be undone in one step.
     pub fn after(mut self, undo: &mut Undo) -> String {
-        let (mut removed, mut changed, mut step) = (vec![], vec![], vec![]);
+        let (mut removed, mut changed, mut step, mut size) = (vec![], vec![], vec![], 0);
         let new = walk(&self.folder).map(|(found, _)| found).unwrap_or_default();
         let new: Vec<PathBuf> = new.into_keys().filter(|p| !self.all.contains_key(p)).collect();
         for (path, (before, was)) in std::mem::take(&mut self.all) {
@@ -114,18 +125,27 @@ impl Before {
             if now == Some(before) {
                 continue;
             }
-            if now.is_none() { &mut removed } else { &mut changed }.push(path.clone());
+            if now.is_none() {
+                size += before.1;
+                removed.push(path.clone());
+            } else {
+                changed.push(path.clone());
+            }
             // If the command wrote into the file itself, its second name shows the same.
             let same = |kept: &Path| now.is_some() && fs::symlink_metadata(kept).ok().map(|m| state(&m)) == now;
             if let Some(was) = was.filter(|w| !matches!(w, Was::File(kept) if same(kept))) {
                 step.push((path, was));
             }
         }
-        let said: Vec<String> = [("removed", &removed), ("changed", &changed), ("new", &new)]
+        let mut said: Vec<String> = [("removed", &removed), ("changed", &changed), ("new", &new)]
             .into_iter()
             .filter(|(_, paths)| !paths.is_empty())
             .map(|(what, paths)| self.list(what, paths))
             .collect();
+        if size > BIG {
+            let place = self.place.parent().unwrap_or(&self.place).display();
+            said.push(format!("[kept for undo, so the disk has no more room yet. To free {} MB: rm -r {place}]", size >> 20));
+        }
         step.extend(new.into_iter().map(|p| (p, Was::Nothing)));
         undo.push(step);
         said.join("\n")
@@ -137,6 +157,8 @@ impl Before {
         let mut names: Vec<String> = Vec::new();
         let mut folder: Option<&Path> = None;
         for (i, p) in paths.iter().enumerate() {
+            // What git does in there means nothing to anybody.
+            let p = p.ancestors().find(|a| a.ends_with(".git")).unwrap_or(p);
             if folder.is_some_and(|f| p.starts_with(f)) {
                 continue;
             }
@@ -175,12 +197,12 @@ mod tests {
         }
         fs::write(at("big.bin"), vec![7; SMALL as usize + 1]).unwrap();
 
-        let before = Before::look(&dir, &undo).unwrap();
+        let before = Before::look(&dir, &undo, "").unwrap();
         assert!(before.complete);
         assert_eq!(before.after(&mut undo), "");
         assert!(undo.pop().is_none());
 
-        let before = Before::look(&dir, &undo).unwrap();
+        let before = Before::look(&dir, &undo, "").unwrap();
         fs::remove_dir_all(at("sub")).unwrap();
         fs::remove_file(at("big.bin")).unwrap();
         fs::rename(at("b.txt"), at("e.txt")).unwrap();
@@ -189,6 +211,8 @@ mod tests {
         fs::write(at("out/f.txt"), "f").unwrap();
         let said = before.after(&mut undo);
         assert_eq!(said, "[removed 3: b.txt, big.bin, sub/]\n[changed 1: a.txt]\n[new 2: e.txt, out/]");
+        // Another process can do it too.
+        let mut undo = Undo::new(base.join("undo"));
         let done = undo.pop().unwrap();
         assert!(!done.contains("couldn't"), "{done}");
         for name in ["a.txt", "b.txt", "sub/c.txt", "sub/deep/d.txt"] {
@@ -199,10 +223,52 @@ mod tests {
         assert!(undo.pop().is_none());
 
         // Refused after all: nothing is left over, and nothing is lost.
-        drop(Before::look(&dir, &undo));
+        drop(Before::look(&dir, &undo, ""));
         assert_eq!(text("a.txt").as_deref(), Some("a.txt"));
-        // Only what was there before the undo is still kept: the two new files and the changed one.
-        assert_eq!(fs::read_dir(base.join("undo")).unwrap().count(), 3);
+        // Only what was there before the undo is still kept, the two new files and the changed one,
+        // and the list.
+        assert_eq!(fs::read_dir(base.join("undo")).unwrap().count(), 4);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn a_big_file_that_the_command_names_is_copied() {
+        let base = std::env::temp_dir().join(format!("sahayak-keep-{}", crate::sys::new_id()));
+        let (dir, mut undo) = (base.join("work"), Undo::new(base.join("undo")));
+        fs::create_dir_all(&dir).unwrap();
+        let data = vec![7; SMALL as usize + 1];
+        for name in ["data.csv", "other.csv"] {
+            fs::write(dir.join(name), &data).unwrap();
+        }
+        let before = Before::look(&dir, &undo, "echo > data.csv; ./other").unwrap();
+        for name in ["data.csv", "other.csv"] {
+            // This writes into the file that is there.
+            fs::write(dir.join(name), "\n").unwrap();
+        }
+        assert_eq!(before.after(&mut undo), "[changed 2: data.csv, other.csv]");
+        undo.pop().unwrap();
+        assert!(fs::read(dir.join("data.csv")).unwrap() == data);
+        // shortcut: this one is lost. Copy all if disks get faster.
+        assert_eq!(fs::read(dir.join("other.csv")).unwrap(), b"\n");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn says_what_matters() {
+        let base = std::env::temp_dir().join(format!("sahayak-keep-{}", crate::sys::new_id()));
+        let (dir, mut undo) = (base.join("work"), Undo::new(base.join("undo")));
+        fs::create_dir_all(dir.join(".git/refs")).unwrap();
+        fs::write(dir.join(".git/index"), "1").unwrap();
+        File::create(dir.join("film.iso")).unwrap().set_len(BIG + 1).unwrap();
+        let before = Before::look(&dir, &undo, "").unwrap();
+        for name in [".git/index", ".git/refs/new", "code.rs"] {
+            fs::write(dir.join(name), "22").unwrap();
+        }
+        assert_eq!(before.after(&mut undo), "[changed 1: .git/]\n[new 2: .git/, code.rs]");
+        let before = Before::look(&dir, &undo, "").unwrap();
+        fs::remove_file(dir.join("film.iso")).unwrap();
+        let said = before.after(&mut undo);
+        assert!(said.starts_with("[removed 1: film.iso]\n[kept for undo, so the disk has no more room yet."), "{said}");
         fs::remove_dir_all(base).unwrap();
     }
 
@@ -217,7 +283,7 @@ mod tests {
         fs::write(dir.join("b"), "b").unwrap();
         symlink("b", dir.join("link")).unwrap();
         fs::set_permissions(dir.join("closed"), fs::Permissions::from_mode(0o700)).unwrap();
-        let before = Before::look(&dir, &undo).unwrap();
+        let before = Before::look(&dir, &undo, "").unwrap();
         fs::remove_dir_all(dir.join("closed")).unwrap();
         fs::remove_file(dir.join("link")).unwrap();
         // The old b must not end up in what the new link points to.
@@ -230,6 +296,39 @@ mod tests {
         assert_eq!(fs::read_link(dir.join("link")).unwrap(), Path::new("b"));
         assert!(!dir.join("b").is_symlink());
         assert_eq!(fs::read_to_string(dir.join("link")).unwrap(), "b");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    /// Undo works outside the sandbox, so no command may lead it to other files.
+    #[cfg(unix)]
+    #[test]
+    fn undo_does_not_follow_links() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!("sahayak-keep-{}", crate::sys::new_id()));
+        let (dir, other, mut undo) = (base.join("work"), base.join("other"), Undo::new(base.join("undo")));
+        for d in [&dir.join("a"), &other] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(dir.join("a/key"), "from the command").unwrap();
+        fs::write(other.join("key"), "mine").unwrap();
+        fs::write(other.join("new"), "mine").unwrap();
+        // It puts a link in the place of the folder. That one is seen, and taken back first.
+        let before = Before::look(&dir, &undo, "").unwrap();
+        fs::remove_dir_all(dir.join("a")).unwrap();
+        symlink(&other, dir.join("a")).unwrap();
+        before.after(&mut undo);
+        undo.pop().unwrap();
+        assert_eq!(fs::read_to_string(dir.join("a/key")).unwrap(), "from the command");
+        // A program in the background does it later, when nobody looks.
+        let before = Before::look(&dir, &undo, "").unwrap();
+        fs::remove_file(dir.join("a/key")).unwrap();
+        fs::write(dir.join("a/new"), "1").unwrap();
+        before.after(&mut undo);
+        fs::remove_dir_all(dir.join("a")).unwrap();
+        symlink(&other, dir.join("a")).unwrap();
+        assert_eq!(undo.pop().unwrap().matches("its folder is a link now").count(), 2);
+        assert_eq!(fs::read_to_string(other.join("key")).unwrap(), "mine");
+        assert_eq!(fs::read_to_string(other.join("new")).unwrap(), "mine");
         fs::remove_dir_all(base).unwrap();
     }
 }

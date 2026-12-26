@@ -183,6 +183,8 @@ pub struct Turn {
     pub corrected: bool,
     /// Something was left undone because it needed a yes and nobody was there.
     pub unapproved: bool,
+    /// Files were changed, and that can be undone.
+    pub changed: bool,
 }
 
 /// What happened since the user's last message.
@@ -338,12 +340,12 @@ impl Agent {
         self.push(Msg::User { text, skip });
 
         let mut run = Run { request: request.into(), background, ..Run::default() };
-        let mut t = Turn::default();
+        let (mut t, steps) = (Turn::default(), self.undo.steps());
         let learn = self.shared.cfg.borrow().learn;
-        if learn && let Some(steps) = Learned::load(&home).recall(request, &self.cwd) {
+        if learn && let Some(known) = Learned::load(&home).recall(request, &self.cwd) {
             self.ui.quiet("done before, repeating the steps that worked");
             t.replayed = true;
-            for s in steps {
+            for s in known {
                 let call = Call { id: String::new(), name: s.tool, args: s.args };
                 if !self.calls(String::new(), vec![call], &mut run).await {
                     break;
@@ -357,6 +359,7 @@ impl Agent {
         }
         t.receipts = run.proofs.iter().map(|p| p.n).collect();
         t.unapproved = !run.refused.is_empty();
+        t.changed = self.undo.steps() > steps;
         t.stats.total_ms = begin.elapsed().as_millis() as u64;
         let confirmed = if result.is_ok() && t.problems.is_empty() { t.answer.as_str() } else { "" };
         self.facts = [request, confirmed, &self.facts].map(|s| crate::text::head(s, 10_000)).join("\n");

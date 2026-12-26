@@ -410,7 +410,7 @@ impl Agent {
         let background = policy::in_background(command);
         // Another agent may be at work in the same folder, and a program in the background goes on.
         let keep = risk != Risk::Reads && !self.helper && !background;
-        let look = |me: &Self| keep.then(|| Before::look(&me.cwd, &me.undo)).flatten();
+        let look = |me: &Self| keep.then(|| Before::look(&me.cwd, &me.undo, command)).flatten();
         let mut before = look(self);
         let undoable = before.as_ref().is_some_and(|b| b.complete);
         let asked = match self.allowed(self.rule(boxed, |r| Setting { undoable, ..*r }.command(command)), command).await {

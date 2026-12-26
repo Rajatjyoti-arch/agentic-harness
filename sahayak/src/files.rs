@@ -1,6 +1,7 @@
 //! File tools. Every change keeps the previous version, so it can be undone.
 
 use crate::cancel::Cancel;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
@@ -143,15 +144,17 @@ fn not_found(path: &Path) -> String {
 }
 
 /// What was at a path before something changed it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Was {
     Nothing,
-    Folder(std::fs::Permissions),
+    /// With these permissions.
+    Folder(u32),
     /// Its old version is here now.
     File(PathBuf),
 }
 
-/// Old versions of changed files, step by step, newest last.
+/// Old versions of changed files, step by step, newest last. The list lies next to them, so
+/// everything can still be undone after this process has ended.
 #[derive(Debug)]
 pub struct Undo {
     dir: PathBuf,
@@ -160,14 +163,24 @@ pub struct Undo {
 
 impl Undo {
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir, log: Vec::new() }
+        let log = std::fs::read(dir.join("log.json")).ok().and_then(|t| serde_json::from_slice(&t).ok());
+        Self { dir, log: log.unwrap_or_default() }
+    }
+
+    fn note(&self) {
+        let _ = crate::config::save_json(&self.dir.join("log.json"), &self.log);
+    }
+
+    pub fn steps(&self) -> usize {
+        self.log.len()
     }
 
     fn keep(&mut self, path: &Path) -> Result<(), String> {
         // Behind a link, it is the file it points to that changes.
-        let real = path.canonicalize();
-        let was = real.as_deref().map(|p| self.save(p)).map_or(Ok(Was::Nothing), |kept| kept.map(Was::File))?;
-        self.log.push(vec![(real.unwrap_or_else(|_| path.to_path_buf()), was)]);
+        let real = real(path).unwrap_or_else(|| path.to_path_buf());
+        let was = if real.exists() { Was::File(self.save(&real)?) } else { Was::Nothing };
+        self.log.push(vec![(real, was)]);
+        self.note();
         Ok(())
     }
 
@@ -198,12 +211,14 @@ impl Undo {
         }
         if !step.is_empty() {
             self.log.push(step);
+            self.note();
         }
     }
 
     /// Takes over what a helper changed, so that this can be undone too.
     pub fn adopt(&mut self, helper: Undo) {
         self.log.extend(helper.log);
+        self.note();
     }
 
     /// Takes the last step back. Returns what was done.
@@ -227,14 +242,18 @@ impl Undo {
                 }
             }
         }
+        #[cfg(unix)]
         for (path, was) in &step {
-            if let Was::Folder(p) = was {
-                let _ = std::fs::set_permissions(path, p.clone());
+            use std::os::unix::fs::PermissionsExt;
+            // Only now, or its files could not be put into a folder that is read-only.
+            if let Was::Folder(mode) = was {
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(*mode));
             }
         }
         if !left.is_empty() {
             self.log.push(left);
         }
+        self.note();
         let more = done.len().saturating_sub(10);
         done.truncate(10);
         said.extend(done);
@@ -246,31 +265,37 @@ impl Undo {
 
     fn put_back(&self, path: &Path, was: &Was) -> Result<String, String> {
         let why = |e: std::io::Error| e.to_string();
+        // A command may have put a link in the place of a folder. Behind it are other files.
+        let parent = path.parent().unwrap_or(path);
+        if real(parent).as_deref() != Some(parent) {
+            return Err("its folder is a link now".into());
+        }
         let there = std::fs::symlink_metadata(path).ok();
         let folder = there.as_ref().is_some_and(std::fs::Metadata::is_dir);
-        if let Was::Folder(_) = was {
-            std::fs::create_dir_all(path).map_err(why)?;
-            return Ok(format!("restored {}", path.display()));
-        }
-        if folder {
+        match was {
+            Was::Nothing if there.is_none() => return Ok(format!("already gone: {}", path.display())),
+            Was::Folder(_) if folder => return Ok(format!("restored {}", path.display())),
             // With something in it that came later, it stays.
-            std::fs::remove_dir(path).map_err(why)?;
+            _ if folder => std::fs::remove_dir(path).map_err(why)?,
+            _ => {}
         }
         // The user may have worked on it since, so what is there now is kept too.
         let now = there.filter(|_| !folder).map(|_| self.save(path)).transpose()?;
+        if now.is_some() {
+            std::fs::remove_file(path).map_err(why)?;
+        }
         let done = match was {
+            Was::Nothing => "removed",
+            Was::Folder(_) => {
+                std::fs::create_dir_all(path).map_err(why)?;
+                "restored"
+            }
             Was::File(old) => {
-                std::fs::create_dir_all(path.parent().unwrap_or(path)).map_err(why)?;
+                std::fs::create_dir_all(parent).map_err(why)?;
                 // This brings back everything about it. Another disk needs a copy.
                 std::fs::rename(old, path).or_else(|_| std::fs::copy(old, path).map(|_| ())).map_err(why)?;
                 "restored"
             }
-            _ if now.is_some() => {
-                std::fs::remove_file(path).map_err(why)?;
-                "removed"
-            }
-            _ if folder => "removed",
-            _ => "already gone:",
         };
         let kept = now.map_or_else(String::new, |n| format!(" (what was there is kept in {})", n.display()));
         Ok(format!("{done} {}{kept}", path.display()))

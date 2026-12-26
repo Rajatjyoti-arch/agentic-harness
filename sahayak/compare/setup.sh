@@ -5,6 +5,11 @@ cd "$(dirname "$0")"
 mkdir -p ".rivals/$1"
 cd ".rivals/$1"
 from_npm() { npm install --prefix . --no-audit --no-fund --loglevel=error "$1"; }
+from_github() {
+  [ -d repo ] || git init -q repo
+  git -C repo fetch -q --depth 1 "https://github.com/$1" "$2"
+  git -C repo checkout -q --detach FETCH_HEAD
+}
 case $1 in
   opencode) from_npm @opencode/cli@2.6.7 ;;
   codex) from_npm @openai/codex@0.180.0 ;;
@@ -17,16 +22,11 @@ case $1 in
     python3 -m venv .
     bin/pip install --quiet hermes-agent==0.19.0
     ;;
-  # Not a harness but a public set of tasks, see intercode.py.
-  intercode)
-    [ -d repo ] || git init -q repo
-    git -C repo fetch -q --depth 1 https://github.com/princeton-nlp/intercode c3e46d827cfc9d4c704ec078f7abf9f41e3191d8
-    git -C repo checkout -q --detach FETCH_HEAD
-    ;;
+  # These two are not harnesses but public tasks, see the scripts with the same names.
+  intercode) from_github princeton-nlp/intercode c3e46d827cfc9d4c704ec078f7abf9f41e3191d8 ;;
+  exercism) from_github exercism/python 02d9b405c8a9de33de70fddeac8f3202da5fe801 ;;
   harness2)
-    [ -d repo ] || git init -q repo
-    git -C repo fetch -q --depth 1 https://github.com/google-research/harness2 6868817518876de8fd170c6a8354daca273b6191
-    git -C repo checkout -q --detach FETCH_HEAD
+    from_github google-research/harness2 6868817518876de8fd170c6a8354daca273b6191
     # What harness2-setup does for every benchmark: OpenCode 1.14.18 from source, run by Bun.
     python3 -m venv .
     bin/pip install --quiet -e repo

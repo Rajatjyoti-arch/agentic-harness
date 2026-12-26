@@ -107,7 +107,8 @@ T
     ;;
   harness2)
     opencode_settings
-    clean PROMPT="$PROMPT" HARNESS2_SOLVER_MODEL="ollama/$MODEL" HARNESS2_RUNS_DIR="$home/runs" python "$here/harness2_jobs.py"
+    # Not in its home, because git ignores that, and then its search leaves out all subfolders.
+    clean PROMPT="$PROMPT" HARNESS2_SOLVER_MODEL="ollama/$MODEL" HARNESS2_RUNS_DIR=/tmp/harness2-runs python "$here/harness2_jobs.py"
     ;;
   *) echo "unknown harness: $name" >&2 && exit 1 ;;
 esac

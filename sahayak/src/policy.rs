@@ -712,7 +712,7 @@ impl Setting<'_> {
             Risk::Changes(_) if self.discards_work(cmd) => Risk::Deletes("throws away uncommitted work"),
             r => r,
         };
-        let safe = fenced && self.undoable && matches!(self.mode, Mode::Auto | Mode::Full);
+        let safe = fenced && self.undoable && !self.tainted && matches!(self.mode, Mode::Auto | Mode::Full);
         match risk {
             Risk::Deletes(_) if safe && !self.touches_private(cmd) => Verdict::Allow,
             Risk::Deletes(why) | Risk::Dangerous(why) | Risk::System(why) => match self.mode {
@@ -1251,6 +1251,19 @@ mod tests {
         assert!(asks(auto.change_file(&cwd.join(".git/hooks/pre-commit"))));
         assert!(asks(set(Mode::Full, true, false).read_file(&cwd.join(".env"))));
         assert!(refuses(set(Mode::Full, true, false).change_file(&crate::sys::home().join("config.json"))));
+
+        // Deleting needs no question where all of it can be brought back.
+        let kept = |mode, sandboxed, tainted| Setting { undoable: true, ..set(mode, sandboxed, tainted) };
+        for cmd in ["rm -rf *", "find . -name '*.log' -delete", "git reset --hard", "touch a; git clean -fd; ls"] {
+            assert_eq!(kept(Mode::Auto, true, false).command(cmd), Verdict::Allow, "{cmd}");
+            assert_eq!(kept(Mode::Full, true, false).command(cmd), Verdict::Allow, "{cmd}");
+            assert!(refuses(kept(Mode::Read, true, false).command(cmd)), "{cmd}");
+            let others = [kept(Mode::Ask, true, false), kept(Mode::Auto, false, false), kept(Mode::Auto, true, true)];
+            assert!(others.iter().chain([&auto]).all(|s| asks(s.command(cmd))), "{cmd}");
+        }
+        for cmd in ["rm -rf x && git push --force", "rm -rf x; sudo reboot", "rm -rf .env", "git clean -fd | eval $x"] {
+            assert!(asks(kept(Mode::Full, true, false).command(cmd)), "{cmd}");
+        }
 
         // Started in the home folder, its hidden files are not part of the work.
         let home = crate::sys::user_home();

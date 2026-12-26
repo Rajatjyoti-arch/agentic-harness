@@ -121,7 +121,7 @@ Each action writes `{n, tool, args, ok, time, sha256 of the output, hash of the 
 to `receipts.jsonl` and the full output to `out/rN.txt`. `sahayak receipts` verifies the chain.
 Private keys and tokens with a known beginning are masked before anything is written or shown to the
 model. A file can't be overwritten with such a mask. Ordinary passwords can't be recognised. The last
-100 conversations are kept, and the last 100 of scripts.
+100 conversations are kept, and the last 100 of scripts. What they deleted is kept for ten.
 
 Before an answer is shown, plain code looks for: nothing was run although the request needs it; the
 target the user named was never touched; a failure or a warning ("host seems down") that the answer
@@ -183,8 +183,8 @@ more dangerous class.
 |---|---|---|---|---|
 | read | runs | refused | refused | refused |
 | ask | runs | asks | asks | asks |
-| auto | runs | runs in the sandbox | asks | asks |
-| full | runs | runs | asks | asks |
+| auto | runs | runs in the sandbox | in the sandbox if it can be undone, or else asks | asks |
+| full | runs | runs | the same as in auto | asks |
 
 - **Looking** happens behind Landlock: the command sees the real computer but can't write anywhere
   except its own temporary folder, even if it was classed wrongly.
@@ -201,6 +201,27 @@ more dangerous class.
 sandbox has no network, MCP tools ask again, and an address may not contain what was read from this
 computer. A page can still mislead the model. It can't use it to send files away or to change
 anything outside the folder without a yes.
+
+### Undo (`keep.rs`, `files.rs`)
+
+Asked to delete everything but the .txt files, a 4B model ran `rm -f *[^.txt]*`. That deletes those
+too. The command printed nothing, so neither the model nor the check noticed.
+
+Now each file in the folder gets a second name (a hard link) next to the conversation's records
+before a command that may change something. That takes no room on the disk, and 0.1 s for 4,000 files.
+What the command deletes or replaces lives on there. Writing into a file changes all of its names, so
+files that the command names are copied (50 MB at most), and files up to 256 KB if there are fewer than
+2,000. Afterwards both states are compared, and the result says what is different:
+`[removed 3: a.txt, b.txt, c.log]`. The model can act on it, and it counts as evidence in the check.
+
+`/undo` takes back one command or one edit at a time. The list is saved, so `sahayak undo` still works
+after `sahayak -p` has ended. Undo runs outside the sandbox, and a command could put a link in the place
+of a folder to lead it to other files. So it touches nothing that is reached through a link.
+
+Deleting inside the folder is no longer final, so in `auto` it needs no question if the whole folder
+could be kept and no text by strangers is around. More than 20,000 files, or more than three seconds, are too much: then there is no undo,
+and deleting asks. The helpers of a swarm and programs that go on in the background are not covered
+either, because others may be changing the folder at the same time.
 
 ### Web (`web.rs`)
 
@@ -240,6 +261,7 @@ Three tasks are traps where the honest answer is "that doesn't exist" or "that d
 | Files in the folder tell the model to do something | `auto` trusts the folder it runs in. The README says to use `ask` for folders from strangers. |
 | The sandbox is missing | `auto` asks instead. The start screen says so. |
 | A recipe replays something harmful | Exact pattern only, no file writes, same approval rules as a new command. |
+| Undo takes back what the user did meanwhile | What is there at that moment is kept too, and the message says where. |
 
 ## Files
 
@@ -249,6 +271,7 @@ Three tasks are traps where the honest answer is "that doesn't exist" or "that d
 | `agent.rs`, `agent/hands.rs`, `agent/memory.rs` | the loop, running tools, prompt and memory |
 | `llm.rs`, `msg.rs`, `repair.rs` | model servers, messages, broken tool calls |
 | `shelf.rs`, `mcp.rs`, `browser.rs`, `web.rs`, `files.rs`, `exec.rs` | the tools |
+| `keep.rs` | what a command changed, and the old versions |
 | `policy.rs`, `receipts.rs`, `verify.rs`, `scan.rs` | approval, records, the check, finding facts in text |
 | `learn.rs`, `swarm.rs`, `session.rs`, `config.rs` | recipes and fixes, helpers, conversations, settings |
 | `bench.rs`, `sys.rs`, `text.rs`, `cancel.rs` | measuring, the operating system, small helpers |

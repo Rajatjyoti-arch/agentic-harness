@@ -61,6 +61,10 @@ same error comes up. Neither costs model time. `sahayak learned` shows what it k
 **Looking is safe.** Commands that only look run at once, and Linux itself stops them from changing
 anything. Commands that change files run in a sandbox that covers only the folder you are in.
 
+**What it deletes comes back.** Small models get a pattern wrong now and then, and `rm` says nothing.
+So Sahayak keeps whatever a command deletes or replaces in the folder, tells the model what really
+changed ("removed 3: a.txt, b.txt, c.log"), and `/undo` brings it back.
+
 **It can measure itself against others.** See [Compare harnesses](#compare-harnesses).
 
 ## Use it
@@ -71,11 +75,12 @@ sahayak -c                       # go on with the last conversation here
 sahayak -p "how big is this folder?"          # one answer, for scripts and cron
 sahayak -p "fix the failing test" --mode auto --json
 sahayak swarm "summarise {} in one sentence" notes/*.md
+sahayak undo                     # take back the last change to files, also after -p
 sahayak receipts                 # what the last conversation ran
 sahayak status                   # model, speed, memory, sandbox, browser, MCP servers
 ```
 
-While talking: `/undo` puts the last changed file back, `/mode auto` changes how much it may do,
+While talking: `/undo` takes back the last change to files, `/mode auto` changes how much it may do,
 `/new` starts over, Ctrl-C stops a task. Start a message with "remember" to have something noted for
 all later conversations. A file `AGENTS.md` in a folder is read when you start there.
 
@@ -85,8 +90,12 @@ all later conversations. A file `AGENTS.md` in a folder is read when you start t
 |---|---|---|---|---|
 | `read` | runs | refused | refused | refused |
 | `ask` (normal) | runs | asks | asks | asks |
-| `auto` | runs | runs in the sandbox | asks | asks |
-| `full` | runs | runs without sandbox | asks | asks |
+| `auto` | runs | runs in the sandbox | runs in the sandbox if it can be undone, or else asks | asks |
+| `full` | runs | runs without sandbox | the same as in `auto` | asks |
+
+It can be undone in folders with up to 20,000 files, and for the last ten conversations. Two things
+can't: what a program wrote into a big file that the command doesn't name, and what a program does
+later in the background.
 
 Folders with keys, browser profiles and mail are never read without a yes, in any mode. With `-p`
 nobody can be asked, so what needs a yes is left out, and the exit code is 4. Exit code 3 means that

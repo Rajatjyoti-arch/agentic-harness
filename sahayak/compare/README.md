@@ -29,12 +29,18 @@ there are any. All of them may do everything without asking, which Sahayak may n
 - **Harness²** improves another agent instead of being one. `harness2_jobs.py` connects it through its
   own adapter interface, in its smallest setting: eight sessions of OpenCode for every job.
 
-Eleven small jobs are built in. `intercode.py` adds tasks that other people wrote: it takes them from
-the public benchmark [InterCode](https://github.com/princeton-nlp/intercode) and checks the files and
-the answer afterwards. It empties the three folders that the tasks are about, so better use a
-computer that you can throw away.
+Eleven small jobs are built in. Two scripts add tasks that other people wrote:
+
+- `intercode.py`: work with files in the shell, from the benchmark
+  [InterCode](https://github.com/princeton-nlp/intercode). The files and the answer are checked
+  afterwards. It empties the three folders that these tasks are about, so better use a computer that
+  you can throw away.
+- `exercism.py`: programming exercises from [Exercism](https://github.com/exercism/python). One is
+  solved if its own tests pass.
 
 ```bash
+./setup.sh exercism
+python3 exercism.py leap bob > jobs.json       # or a number: all up to that level
 ./setup.sh intercode
 sudo mkdir /testbed /system /workspace && sudo chown $USER /testbed /system /workspace
 python3 intercode.py 1-20 3-17 > jobs.json     # or "1 2 3" for all that can be checked

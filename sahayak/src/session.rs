@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 /// Older conversations are removed, so the disk never fills up. Those of scripts are counted by
 /// themselves, or a job that runs every few minutes would push out the others.
 const KEEP: usize = 100;
+/// So many conversations can still be undone.
+const KEEP_DELETED: usize = 10;
 
 pub struct Session {
     pub dir: PathBuf,
@@ -28,6 +30,10 @@ impl Session {
         // Starting without saying anything must not push out real conversations either.
         let real = |d: &PathBuf| d.join("chat.jsonl").exists() && meta(d)["script"] != json!(true);
         let (talks, others): (Vec<_>, Vec<_>) = list(home).into_iter().partition(real);
+        // What was deleted would otherwise fill the disk for months.
+        for old in talks.iter().skip(KEEP_DELETED).chain(others.iter().skip(KEEP_DELETED)) {
+            let _ = std::fs::remove_dir_all(old.join("undo"));
+        }
         for old in talks.into_iter().skip(KEEP).chain(others.into_iter().skip(KEEP)) {
             let _ = std::fs::remove_dir_all(old);
         }

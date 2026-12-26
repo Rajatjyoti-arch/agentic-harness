@@ -52,7 +52,7 @@ impl Problem {
         match self {
             Problem::NoAnswer => "You sent an empty reply. Answer the request now.".into(),
             Problem::NothingRan => "You answered without using a tool, so nothing was actually done or checked. Call the right tool now. If no tool can do it, say so plainly.".into(),
-            Problem::Refused => "You can do this with your tools. It is the user's own computer, and they are asked before anything dangerous happens. Call the right tool now.".into(),
+            Problem::Refused => "You can do this with your tools. It is the user's own computer and they have asked for exactly this, so they agree. Where a command needs a separate yes, they are asked for it when you run it. Call the right tool now.".into(),
             Problem::OnlyAnnounced(s) => format!("You wrote \"{s}\" but did not do it. Call the tool now."),
             Problem::WrongTarget(t) => format!("The user asked about {t}, but no tool was used on it. Do that now."),
             Problem::HidFailure(l) => format!("A tool reported a problem: \"{l}\". Its result can't be trusted. Call it again with corrected arguments. Only if that is impossible, tell the user what went wrong."),
