@@ -248,6 +248,8 @@ fn split(cmd: &str) -> Line {
             '(' | ')' => {
                 end_word!();
             }
+            // In PowerShell this begins code, which even harmless commands run: `select { del $_ }`.
+            '{' if windows => line.unsure = true,
             '{' if !has && next.is_none_or(char::is_whitespace) => {}
             '}' if !has && next.is_none_or(|n| n.is_whitespace() || ";|&)<>".contains(n)) => {}
             ch if ch.is_whitespace() => {
@@ -858,6 +860,7 @@ mod tests {
         cases.iter().map(|c| (*c, risk(c))).filter(|(_, r)| !fine(r)).collect()
     }
 
+    #[cfg(unix)]
     #[test]
     fn everyday_looking_runs_without_a_question() {
         let cases = [
@@ -1061,6 +1064,7 @@ mod tests {
         assert_eq!(wrong(&cases, |r| matches!(r, Risk::Dangerous(_) | Risk::System(_))), vec![]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn always_is_offered_only_for_a_name_that_keeps_its_meaning() {
         let named = |c: &str| match risk(c) {
@@ -1076,6 +1080,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn notices_what_never_ends_and_what_only_says_no() {
         assert!(
@@ -1116,6 +1121,7 @@ mod tests {
         assert!(!only_searches("text field: Message #general") && !only_searches(""));
     }
 
+    #[cfg(unix)]
     #[test]
     fn knows_what_brings_in_text_by_strangers() {
         for c in [
@@ -1146,6 +1152,39 @@ mod tests {
         assert!(lists_programs("ps aux > a.txt") && !lists_programs("make"));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn judges_powershell() {
+        for c in [
+            "dir",
+            "Get-ChildItem -Recurse | Select-String foo",
+            "Get-Process | Sort-Object CPU | Select-Object -First 5",
+            "Get-Content C:\\work\\a.txt",
+            "ipconfig /all 2>$null",
+            "cmd /c dir",
+        ] {
+            assert_eq!(risk(c), Risk::Reads, "{c}");
+        }
+        for c in [
+            "mkdir a", "Set-Content a.txt x", "dir > a.txt", "npm install", "dir | Select-Object { del $_ }",
+            "dir | Sort-Object {del $_}", "Get-Content (del a.txt)", "[IO.File]::Delete('a')", "& .\\a.exe",
+        ] {
+            assert_ne!(risk(c), Risk::Reads, "{c}");
+        }
+        for c in ["rd /s /q a", "cmd /c \"del /s a\"", "Remove-Item -Recurse a", "reg delete HKCU\\x", "Stop-Process -Name a"] {
+            assert!(matches!(risk(c), Risk::Dangerous(_) | Risk::System(_)), "{c}");
+        }
+        let none = BTreeSet::new();
+        let cwd = std::env::temp_dir();
+        let set = |mode| Setting { mode, allowed: &none, cwd: &cwd, sandboxed: false, tainted: false };
+        assert_eq!(set(Mode::Read).command("dir"), Verdict::Allow);
+        assert!(matches!(set(Mode::Read).command("mkdir a"), Verdict::Deny(_)));
+        assert!(matches!(set(Mode::Auto).command("mkdir a"), Verdict::Ask { .. }), "there is no sandbox");
+        assert!(matches!(set(Mode::Full).command("rd /s a"), Verdict::Ask { .. }));
+        assert!(matches!(set(Mode::Full).command("Get-Content .env"), Verdict::Ask { .. }));
+    }
+
+    #[cfg(unix)]
     #[test]
     fn modes() {
         let none = BTreeSet::new();

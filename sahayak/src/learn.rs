@@ -321,6 +321,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)] // for its commands
     #[test]
     fn keeps_word_order_so_comparing_is_never_reversed() {
         let l = learned("show what a.txt has that b.txt lacks", "run", json!({"command": "comm -23 a.txt b.txt"}), "/w");
@@ -370,6 +371,7 @@ mod tests {
         assert!(l.recipes.is_empty(), "{:?}", l.recipes);
     }
 
+    #[cfg(unix)] // for its commands
     #[test]
     fn forgets_what_stops_working() {
         let w = Path::new("/w");
@@ -380,6 +382,7 @@ mod tests {
         assert!(l.recall("check disk space", w).is_none());
     }
 
+    #[cfg(unix)] // for its commands
     #[test]
     fn quoted_text_is_one_slot() {
         let l = learned(
