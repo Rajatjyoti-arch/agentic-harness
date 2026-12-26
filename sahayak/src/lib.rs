@@ -7,6 +7,7 @@ pub mod cancel;
 pub mod config;
 pub mod exec;
 pub mod files;
+pub mod keep;
 pub mod learn;
 pub mod llm;
 pub mod mcp;

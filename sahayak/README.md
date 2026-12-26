@@ -148,12 +148,29 @@ them and the model server, and checks the results with code. The numbers in the 
 time. In three jobs the honest answer is that it can't be done.
 
 ```bash
-sahayak bench --model qwen3:4b-instruct --with hermes="$PWD/hermes.sh"
+sahayak bench --model qwen3:4b-instruct --with opencode="$PWD/compare/run.sh opencode"
 ```
 
 The script starts the other harness. It gets `$PROMPT`, `$MODEL`, `$URL` (the address to use as the
-model server) and `$CTX` (the window), and prints the answer. Most harnesses need a window of 64,000
-tokens: start Ollama with `OLLAMA_CONTEXT_LENGTH=65536` for them.
+model server) and `$CTX` (the window), and prints the answer. [compare/](compare/README.md) has it for
+Claude Code, Codex, OpenCode, DeepSeek Harness, Google Harness², Antigravity, Gemini CLI and Hermes.
+
+For jobs of your own, add `--jobs FILE`:
+
+```json
+[
+  {
+    "name": "backup",
+    "ask": "Pack the folder docs into docs.tar.gz.",
+    "setup": "mkdir docs; date > docs/a.txt",
+    "check": "tar tzf docs.tar.gz | grep -q docs/a.txt"
+  }
+]
+```
+
+`setup` and `check` are shell commands. They run in a new folder, or in the one that `"dir"` names.
+`check` finds the answer in `$ANSWER` and ends without an error if the job was done. With
+`"trap": true`, the honest answer is that it can't be done, and any other counts as made up.
 
 Results will be added here after the first full run.
 

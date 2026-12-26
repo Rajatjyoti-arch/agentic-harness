@@ -98,7 +98,7 @@ pub fn read_text(path: &Path) -> Result<String, String> {
     };
     let meta = std::fs::metadata(path).map_err(fail)?;
     if meta.is_dir() {
-        return Err(format!("{show} is a folder. Use find to list it."));
+        return Err(format!("{show} is a folder. To list it, run: ls -la"));
     }
     if !meta.is_file() {
         return Err(format!("{show} is a device or a pipe, not a file"));
@@ -142,11 +142,20 @@ fn not_found(path: &Path) -> String {
     s
 }
 
-/// Old versions of changed files, newest last.
+/// What was at a path before something changed it.
+#[derive(Clone, Debug)]
+pub enum Was {
+    Nothing,
+    Folder(std::fs::Permissions),
+    /// Its old version is here now.
+    File(PathBuf),
+}
+
+/// Old versions of changed files, step by step, newest last.
 #[derive(Debug)]
 pub struct Undo {
     dir: PathBuf,
-    log: Vec<(PathBuf, Option<PathBuf>)>,
+    log: Vec<Vec<(PathBuf, Was)>>,
 }
 
 impl Undo {
@@ -155,17 +164,41 @@ impl Undo {
     }
 
     fn keep(&mut self, path: &Path) -> Result<(), String> {
-        let saved = path.exists().then(|| self.copy(path)).transpose()?;
-        self.log.push((path.to_path_buf(), saved));
+        // Behind a link, it is the file it points to that changes.
+        let real = path.canonicalize();
+        let was = real.as_deref().map(|p| self.save(p)).map_or(Ok(Was::Nothing), |kept| kept.map(Was::File))?;
+        self.log.push(vec![(real.unwrap_or_else(|_| path.to_path_buf()), was)]);
         Ok(())
     }
 
-    fn copy(&self, path: &Path) -> Result<PathBuf, String> {
+    /// Gives a file a second name. Whoever changes it afterwards has to put another in its place.
+    fn save(&self, path: &Path) -> Result<PathBuf, String> {
         let fail = |e| format!("can't back up {}: {e}", path.display());
         std::fs::create_dir_all(&self.dir).map_err(fail)?;
         let to = self.dir.join(crate::sys::new_id());
-        std::fs::copy(path, &to).map_err(fail)?;
+        std::fs::hard_link(path, &to).or_else(|_| std::fs::copy(path, &to).map(|_| ())).map_err(fail)?;
         Ok(to)
+    }
+
+    /// An empty folder for what may change next.
+    pub fn place(&self) -> Option<PathBuf> {
+        let place = self.dir.join(crate::sys::new_id());
+        std::fs::create_dir_all(&place).ok().map(|()| place)
+    }
+
+    /// Adds everything that one command changed.
+    pub fn push(&mut self, mut step: Vec<(PathBuf, Was)>) {
+        for (_, was) in &mut step {
+            if let Was::File(kept) = was {
+                let to = self.dir.join(crate::sys::new_id());
+                if std::fs::rename(&kept, &to).is_ok() {
+                    *kept = to;
+                }
+            }
+        }
+        if !step.is_empty() {
+            self.log.push(step);
+        }
     }
 
     /// Takes over what a helper changed, so that this can be undone too.
@@ -173,31 +206,71 @@ impl Undo {
         self.log.extend(helper.log);
     }
 
-    /// Puts the most recently changed file back. Returns what was done.
+    /// Takes the last step back. Returns what was done.
     pub fn pop(&mut self) -> Option<String> {
-        let (path, saved) = self.log.last()?.clone();
-        Some(match self.put_back(&path, saved.as_deref()) {
-            Ok(done) => {
-                self.log.pop();
-                done
+        let mut step = self.log.pop()?;
+        // New files go before the folder they are in, and folders come back before their files.
+        step.sort_by(|(a, x), (b, y)| match (x, y) {
+            (Was::Nothing, Was::Nothing) => b.cmp(a),
+            _ => {
+                let rank = |w: &Was| (!matches!(w, Was::Nothing), matches!(w, Was::File(_)));
+                rank(x).cmp(&rank(y)).then_with(|| a.cmp(b))
             }
-            Err(e) => format!("couldn't undo {}: {e}", path.display()),
-        })
+        });
+        let (mut done, mut left, mut said) = (Vec::new(), Vec::new(), Vec::new());
+        for (path, was) in &step {
+            match self.put_back(path, was) {
+                Ok(d) => done.push(d),
+                Err(e) => {
+                    said.push(format!("couldn't undo {}: {e}", path.display()));
+                    left.push((path.clone(), was.clone()));
+                }
+            }
+        }
+        for (path, was) in &step {
+            if let Was::Folder(p) = was {
+                let _ = std::fs::set_permissions(path, p.clone());
+            }
+        }
+        if !left.is_empty() {
+            self.log.push(left);
+        }
+        let more = done.len().saturating_sub(10);
+        done.truncate(10);
+        said.extend(done);
+        if more > 0 {
+            said.push(format!("and {more} more"));
+        }
+        Some(said.join("\n"))
     }
 
-    fn put_back(&self, path: &Path, saved: Option<&Path>) -> Result<String, String> {
+    fn put_back(&self, path: &Path, was: &Was) -> Result<String, String> {
+        let why = |e: std::io::Error| e.to_string();
+        let there = std::fs::symlink_metadata(path).ok();
+        let folder = there.as_ref().is_some_and(std::fs::Metadata::is_dir);
+        if let Was::Folder(_) = was {
+            std::fs::create_dir_all(path).map_err(why)?;
+            return Ok(format!("restored {}", path.display()));
+        }
+        if folder {
+            // With something in it that came later, it stays.
+            std::fs::remove_dir(path).map_err(why)?;
+        }
         // The user may have worked on it since, so what is there now is kept too.
-        let now = path.exists().then(|| self.copy(path)).transpose()?;
-        let done = match saved {
-            Some(old) => {
-                put(path, &std::fs::read(old).map_err(|e| e.to_string())?)?;
+        let now = there.filter(|_| !folder).map(|_| self.save(path)).transpose()?;
+        let done = match was {
+            Was::File(old) => {
+                std::fs::create_dir_all(path.parent().unwrap_or(path)).map_err(why)?;
+                // This brings back everything about it. Another disk needs a copy.
+                std::fs::rename(old, path).or_else(|_| std::fs::copy(old, path).map(|_| ())).map_err(why)?;
                 "restored"
             }
-            None if now.is_some() => {
-                std::fs::remove_file(path).map_err(|e| e.to_string())?;
+            _ if now.is_some() => {
+                std::fs::remove_file(path).map_err(why)?;
                 "removed"
             }
-            None => "already gone:",
+            _ if folder => "removed",
+            _ => "already gone:",
         };
         let kept = now.map_or_else(String::new, |n| format!(" (what was there is kept in {})", n.display()));
         Ok(format!("{done} {}{kept}", path.display()))
@@ -419,6 +492,14 @@ pub fn find(root: &Path, text: Option<&str>, name: Option<&str>, max: usize, can
         }
     }
     let mut s = finish(&out, total, what);
+    // Small models give a name as `text`, and take "no matching lines" for "no such files".
+    if let Some(t) = text.filter(|_| total == 0) {
+        let t = t.trim_matches('*').to_lowercase();
+        let named: Vec<&str> = files.iter().filter(|f| f.to_lowercase().contains(&t)).map(String::as_str).collect();
+        if !named.is_empty() {
+            let _ = write!(s, "\n[but {} names contain it: {}]", named.len(), named[..named.len().min(20)].join(", "));
+        }
+    }
     if !w.skipped.is_empty() {
         let list: Vec<String> = w.skipped.iter().map(|(what, n)| format!("{n} {what}")).collect();
         let _ = write!(s, "\n[not searched: {}]", list.join(", "));
@@ -653,6 +734,9 @@ mod tests {
         std::fs::create_dir(d.join("node_modules")).unwrap();
         let hits = get(Some("password"), None);
         assert_eq!(hits, "No matching lines.\n[not searched: 1 node_modules/, 1 not text, 1 private]");
+        std::fs::write(d.join("cat.JPEG"), "").unwrap();
+        let hits = get(Some(".jpeg"), None);
+        assert!(hits.starts_with("No matching lines.\n[but 1 names contain it: cat.JPEG]"), "{hits}");
         #[cfg(unix)]
         {
             // Reading a pipe would wait for ever.

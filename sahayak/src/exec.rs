@@ -127,6 +127,41 @@ pub fn needs_outside(output: &str) -> bool {
     .any(|w| output.contains(w))
 }
 
+/// Programs that do the same job, the usual one first. Models often know only one of them, and Arch
+/// for example comes without `netstat` and `ifconfig`.
+const ALIKE: &[&[&str]] = &[
+    &["ss", "nmap", "lsof", "nc", "netstat"],
+    &["ip", "ifconfig", "route", "arp"],
+    &["curl", "wget"],
+    &["python3", "python"],
+    &["pip3", "pip", "pipx", "uv"],
+    &["node", "nodejs", "bun", "deno"],
+    &["dig", "drill", "nslookup", "host", "resolvectl", "getent"],
+    &["traceroute", "tracepath", "mtr"],
+    &["pacman", "apt", "apt-get", "dnf", "yum", "zypper", "apk"],
+    &["bsdtar", "unzip", "zip", "7z", "unrar", "tar"],
+    &["find", "fd", "locate", "tree"],
+    &["grep", "rg", "ag", "ack"],
+    &["python3", "awk", "bc", "jq"],
+    &["xxd", "hexdump", "od"],
+    &["magick", "convert", "ffmpeg"],
+    &["podman", "docker"],
+    &["systemctl", "service"],
+    &["pkill", "killall"],
+    &["ps", "top", "htop"],
+];
+
+/// If a command was not found: what to use instead, out of what is installed.
+pub fn instead(output: &str) -> Option<String> {
+    let missing = output.lines().find_map(|l| {
+        let (before, _) = l.split_once(": command not found").or_else(|| l.split_once(": not found"))?;
+        before.rsplit([' ', ':']).next()
+    })?;
+    let alike = ALIKE.iter().filter(|g| g.contains(&missing)).flat_map(|g| g.iter());
+    let there: Vec<&str> = alike.copied().filter(|p| *p != missing && crate::sys::which(p).is_some()).collect();
+    (!there.is_empty()).then(|| format!("{missing} is not installed here. These are: {}", there.join(", ")))
+}
+
 /// Whether a failure is about reaching other computers.
 pub fn needs_network(output: &str) -> bool {
     [
@@ -577,6 +612,16 @@ mod tests {
         std::fs::create_dir_all(&work).unwrap();
         std::fs::create_dir_all(&tmp).unwrap();
         (base, work, tmp)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn knows_what_to_use_instead() {
+        let hint = instead("a.txt\n/bin/bash: line 1: fd: command not found").unwrap();
+        assert!(hint.starts_with("fd is not installed here. These are: find"), "{hint}");
+        assert!(instead("sh: 1: rg: not found").unwrap().contains("grep"));
+        assert_eq!(instead("bash: line 1: frobnicate: command not found"), None);
+        assert_eq!(instead("404: not found"), None);
     }
 
     #[tokio::test]

@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::exec::{End, Fence, Job};
+use crate::keep::Before;
 use crate::policy::{self, Mode, Risk, Setting, Verdict};
 use crate::receipts::hide_secrets;
 use crate::text::{one_line, page};
@@ -150,6 +151,11 @@ impl Agent {
         if let Some(w) = verify::warning(&proof.out).filter(|_| did.ok && !did.content) {
             text.push_str(&format!("\n(This reports a problem: {w} Check the arguments before you rely on it.)"));
         }
+        if name == "run"
+            && let Some(hint) = crate::exec::instead(&proof.out)
+        {
+            text.push_str(&format!("\n({hint}.)"));
+        }
         if !did.ok
             && self.shared.cfg.borrow().learn
             && let Some(fix) = crate::learn::Learned::load(&self.shared.home).fix(name, &proof.out)
@@ -230,6 +236,10 @@ impl Agent {
             "read" => {
                 let start = args["start"].as_u64().unwrap_or(1) as usize;
                 let text = self.text_of(&s("path"), detail).await;
+                let only = s("text");
+                if !only.is_empty() {
+                    return text.map(|t| files::find_in(&t, &only, 200)).into();
+                }
                 text.map(|t| page(&t, start, self.budget(), &s("path"), asked)).into()
             }
             "table" => self.text_of(&s("path"), detail).await.and_then(|t| crate::table::ask(&t, args)).into(),
@@ -331,7 +341,8 @@ impl Agent {
 
     fn rule(&self, sandboxed: bool, ask: impl FnOnce(&Setting<'_>) -> Verdict) -> Verdict {
         let c = self.shared.cfg.borrow();
-        ask(&Setting { mode: c.mode, allowed: &c.allow, cwd: &self.cwd, sandboxed, tainted: self.tainted })
+        let (cwd, tainted) = (&*self.cwd, self.tainted);
+        ask(&Setting { mode: c.mode, allowed: &c.allow, cwd, sandboxed, tainted, undoable: false })
     }
 
     /// Turns a verdict into a yes or a reason why not. True if the user was asked.
@@ -391,24 +402,36 @@ impl Agent {
             let c = self.shared.cfg.borrow();
             // The user has said "always" to these programs outside the sandbox.
             let trusted = !outside.is_empty() && outside.iter().all(|k| c.allow.contains(k)) && !self.tainted;
-            (c.command_minutes, c.sandbox_network, c.sandbox && c.mode != Mode::Full, trusted)
+            // Inside the sandbox a command can delete only what is kept.
+            let fenced = c.sandbox && (c.mode != Mode::Full || matches!(risk, Risk::Deletes(_)));
+            (c.command_minutes, c.sandbox_network, fenced, trusted)
         };
         let boxed = fenced && exec::sandbox_available();
-        let asked = match self.allowed(self.rule(boxed, |r| r.command(command)), command).await {
+        let background = policy::in_background(command);
+        // Another agent may be at work in the same folder, and a program in the background goes on.
+        let keep = risk != Risk::Reads && !self.helper && !background;
+        let look = |me: &Self| keep.then(|| Before::look(&me.cwd, &me.undo)).flatten();
+        let mut before = look(self);
+        let undoable = before.as_ref().is_some_and(|b| b.complete);
+        let asked = match self.allowed(self.rule(boxed, |r| Setting { undoable, ..*r }.command(command)), command).await {
             Ok(asked) => asked,
             Err(e) => return failed(e),
         };
+        if asked {
+            // The user may have changed something while thinking about it.
+            before = look(self);
+        }
         let tmp = self.session.dir.join("tmp");
         let fence = match &risk {
             // Asked about reading, the user has allowed to show what the fence would hide.
             Risk::Reads if fenced && !asked => Fence::Look { tmp },
             // Without network after reading web text: it may have asked to send something out.
-            Risk::Changes(_) | Risk::Dangerous(_) if boxed && !trusted => {
+            Risk::Changes(_) | Risk::Deletes(_) | Risk::Dangerous(_) if boxed && !trusted => {
                 Fence::Folder { tmp, network: network && (asked || !self.tainted) }
             }
             _ => Fence::None,
         };
-        let log = policy::in_background(command).then(|| {
+        let log = background.then(|| {
             self.logs += 1;
             format!("log{}", self.logs)
         });
@@ -450,6 +473,12 @@ impl Agent {
             End::Cancelled => (false, "\n[stopped by the user]".into()),
         };
         let mut text = out.text + &note;
+        if let Some(changes) = before.map(|b| b.after(&mut self.undo)) {
+            // "No output" alone would tell the model nothing about a pattern that fits no file.
+            let nothing = ok && text.trim().is_empty() && changes.is_empty();
+            text = [text.trim_end(), if nothing { "(no output, and no file here has changed)" } else { &changes }].join("\n");
+            text = text.trim().to_string();
+        }
         if alone {
             text.push_str("\n[the sandbox hides all other programs. To see them, list them in a command that does nothing else]");
         }

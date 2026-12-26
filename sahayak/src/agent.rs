@@ -46,7 +46,7 @@ pub fn core_tools() -> Vec<ToolDef> {
         tool(
             "read",
             "Read a text file, or a saved result such as r3",
-            json!({"path": s(), "start": {"type": "integer", "description": "first line"}}),
+            json!({"path": s(), "start": {"type": "integer", "description": "first line"}, "text": {"type": "string", "description": "only lines with this"}}),
             &["path"],
         ),
         tool("write", "Create or replace a file", json!({"path": s(), "content": s()}), &["path", "content"]),
@@ -55,12 +55,6 @@ pub fn core_tools() -> Vec<ToolDef> {
             "Replace one exact piece of text in a file",
             json!({"path": s(), "old": s(), "new": s(), "line": {"type": "integer", "description": "only if old occurs more than once"}}),
             &["path", "old", "new"],
-        ),
-        tool(
-            "find",
-            "List files, or find lines containing text",
-            json!({"path": s(), "name": {"type": "string", "description": "such as *.txt"}, "text": s()}),
-            &[],
         ),
         tool(
             "web",
@@ -425,9 +419,15 @@ impl Agent {
                 continue;
             }
             if r.text.is_empty() && !nudged && !closing {
-                // Ollama also answers with nothing if a tool was called by a name it doesn't know.
                 nudged = true;
-                self.push(Msg::automatic("[automatic] You sent an empty reply. Answer the request now, or call a tool. Extra tools are called with use_tool.".into()));
+                // Ollama leaves out a call that was cut off, or that names a tool it doesn't know.
+                let why = match r.cut {
+                    true => "Your call was cut off because it was too long, so it was not run. Write a shorter one.",
+                    false => {
+                        "You sent an empty reply. Answer the request now, or call a tool. Extra tools are called with use_tool."
+                    }
+                };
+                self.push(Msg::automatic(format!("[automatic] {why}")));
                 continue;
             }
             let problems = verify::check(&run.request, &r.text, &run.proofs, &run.background);

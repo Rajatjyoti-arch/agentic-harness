@@ -59,6 +59,8 @@ pub struct Setting<'a> {
     pub sandboxed: bool,
     /// Text written by strangers has entered the conversation and may contain instructions.
     pub tainted: bool,
+    /// Everything in the folder is kept, so whatever a command deletes there can be brought back.
+    pub undoable: bool,
 }
 
 /// How much harm a command could do.
@@ -68,7 +70,9 @@ pub enum Risk {
     Reads,
     /// The programs it runs, for "always allow". Empty if that can't be told for sure.
     Changes(Vec<String>),
-    /// Destroys work, but can still be kept inside the folder.
+    /// Deletes files, and does nothing worse.
+    Deletes(&'static str),
+    /// Does harm that can't be undone, but can still be kept inside the folder.
     Dangerous(&'static str),
     /// Is about the computer itself, so a sandbox would only make it fail.
     System(&'static str),
@@ -512,12 +516,16 @@ fn dangerous(name: &str, args: &[String]) -> Option<Risk> {
     let short =
         |letters: &str| args.iter().any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains(|c| letters.contains(c)));
     let verb = args.iter().find(|a| !a.starts_with('-')).map_or("", String::as_str);
-    let danger = |why| Some(Risk::Dangerous(why));
+    let deletes = |why| Some(Risk::Deletes(why));
     let system = |why| Some(Risk::System(why));
     match name {
-        "rm" if short("rR") || args.iter().any(|a| a.starts_with("--r")) => danger("deletes folders"),
-        "find" if has(&["-delete"]) => danger("deletes everything it finds"),
-        "rsync" if args.iter().any(|a| a.starts_with("--del")) => danger("deletes files"),
+        "rm" if short("rR") || args.iter().any(|a| a.starts_with("--r")) => deletes("deletes folders"),
+        "find" if has(&["-delete"]) => deletes("deletes everything it finds"),
+        "rsync" if args.iter().any(|a| a.starts_with("--del")) => {
+            // On another computer it can't be undone.
+            let far = args.iter().any(|a| !a.starts_with('-') && a.contains(':'));
+            Some(if far { Risk::Dangerous("deletes files") } else { Risk::Deletes("deletes files") })
+        }
         "git" => match verb {
             "push"
                 if short("f")
@@ -525,15 +533,15 @@ fn dangerous(name: &str, args: &[String]) -> Option<Risk> {
                         .iter()
                         .any(|a| a.starts_with("--force") || a.starts_with('+') || a == "--delete" || a == "--mirror") =>
             {
-                danger("overwrites or deletes work on the server")
+                Some(Risk::Dangerous("overwrites or deletes work on the server"))
             }
-            "reset" if has(&["--hard"]) => danger("throws away uncommitted work"),
-            "clean" if short("f") || has(&["--force"]) => danger("throws away uncommitted work"),
-            "restore" => danger("throws away uncommitted work"),
-            "checkout" if has(&["--", ".", "--force"]) || short("f") => danger("throws away uncommitted work"),
-            "switch" if has(&["--discard-changes", "--force"]) || short("f") => danger("throws away uncommitted work"),
-            "stash" if has(&["drop", "clear"]) => danger("throws away uncommitted work"),
-            "branch" if short("D") => danger("deletes work that may not be merged"),
+            "reset" if has(&["--hard"]) => deletes("throws away uncommitted work"),
+            "clean" if short("f") || has(&["--force"]) => deletes("throws away uncommitted work"),
+            "restore" => deletes("throws away uncommitted work"),
+            "checkout" if has(&["--", ".", "--force"]) || short("f") => deletes("throws away uncommitted work"),
+            "switch" if has(&["--discard-changes", "--force"]) || short("f") => deletes("throws away uncommitted work"),
+            "stash" if has(&["drop", "clear"]) => deletes("throws away uncommitted work"),
+            "branch" if short("D") => deletes("deletes work that may not be merged"),
             _ => None,
         },
         "shred" | "wipefs" | "fdisk" | "sfdisk" | "parted" | "gdisk" | "cryptsetup" | "diskpart" | "format-volume"
@@ -547,10 +555,12 @@ fn dangerous(name: &str, args: &[String]) -> Option<Risk> {
         "sudo" | "su" | "doas" | "pkexec" | "run0" | "runas" => system("runs with administrator rights"),
         "kill" | "pkill" | "killall" | "taskkill" | "stop-process" => system("stops running programs"),
         "crontab" if !has(&["-l"]) => system("changes scheduled jobs"),
-        "remove-item" | "ri" if args.iter().any(|a| a.to_lowercase().starts_with("-rec")) => danger("deletes folders"),
-        "del" | "erase" | "rd" if cfg!(windows) && args.iter().any(|a| a.eq_ignore_ascii_case("/s")) => danger("deletes folders"),
+        "remove-item" | "ri" if args.iter().any(|a| a.to_lowercase().starts_with("-rec")) => deletes("deletes folders"),
+        "del" | "erase" | "rd" if cfg!(windows) && args.iter().any(|a| a.eq_ignore_ascii_case("/s")) => {
+            deletes("deletes folders")
+        }
         "reg" | "bcdedit" | "vssadmin" | "takeown" | "icacls" if cfg!(windows) => system("changes Windows system settings"),
-        "eval" | "iex" | "invoke-expression" => danger("runs text as a program"),
+        "eval" | "iex" | "invoke-expression" => Some(Risk::Dangerous("runs text as a program")),
         _ => None,
     }
 }
@@ -579,7 +589,7 @@ pub fn risk(cmd: &str) -> Risk {
     }
     // The shell connects to these by itself, and looks up the name before anything can stop it.
     let connects = low.contains("/dev/tcp/") || low.contains("/dev/udp/");
-    let (mut changes, mut unsure) = (Vec::new(), line.unsure || connects);
+    let (mut changes, mut unsure, mut deletes) = (Vec::new(), line.unsure || connects, None);
     for part in &line.parts {
         let Some(p) = program(part) else { continue };
         // These run another command, so that is what has to be judged.
@@ -612,10 +622,12 @@ pub fn risk(cmd: &str) -> Risk {
                 unsure |= more.is_empty();
                 changes.extend(more);
             }
+            // Something worse may follow.
+            r @ Risk::Deletes(_) => deletes = Some(r),
             worse => return worse,
         }
     }
-    if !unsure && changes.is_empty() {
+    if !unsure && changes.is_empty() && deletes.is_none() {
         return Risk::Reads;
     }
     // The worst commands can also sit inside "$(...)", a loop, or behind another program.
@@ -628,10 +640,15 @@ pub fn risk(cmd: &str) -> Risk {
         for (i, w) in words.iter().enumerate() {
             let name = w.rsplit('/').next().unwrap_or(w);
             let grave = matches!(name, "rm" | "sudo" | "doas" | "pkexec" | "dd" | "shred" | "wipefs") || name.starts_with("mkfs");
-            if grave && let Some(r) = dangerous(name, &words[i + 1..]) {
-                return r;
+            match dangerous(name, &words[i + 1..]).filter(|_| grave) {
+                None => {}
+                r @ Some(Risk::Deletes(_)) => deletes = r,
+                Some(worse) => return worse,
             }
         }
+    }
+    if let Some(r) = deletes {
+        return r;
     }
     changes.sort();
     changes.dedup();
@@ -692,11 +709,13 @@ impl Setting<'_> {
         // the shell read when they start, because those are in this same folder.
         let fenced = self.sandboxed && !crate::sys::user_home().starts_with(self.cwd);
         let risk = match risk(cmd) {
-            Risk::Changes(_) if self.discards_work(cmd) => Risk::Dangerous("throws away uncommitted work"),
+            Risk::Changes(_) if self.discards_work(cmd) => Risk::Deletes("throws away uncommitted work"),
             r => r,
         };
+        let safe = fenced && self.undoable && matches!(self.mode, Mode::Auto | Mode::Full);
         match risk {
-            Risk::Dangerous(why) | Risk::System(why) => match self.mode {
+            Risk::Deletes(_) if safe && !self.touches_private(cmd) => Verdict::Allow,
+            Risk::Deletes(why) | Risk::Dangerous(why) | Risk::System(why) => match self.mode {
                 Mode::Read => Verdict::Deny(format!("read-only mode, and this {why}")),
                 _ => Verdict::Ask { why: format!("this {why}"), keys: vec![] },
             },
@@ -1063,7 +1082,7 @@ mod tests {
             "docker run -v /:/h alpine rm x", "function f { rm -rf x; }; f", "echo x | crontab -", "crontab jobs.txt",
             "git switch --discard-changes main", "git checkout --force main",
         ];
-        assert_eq!(wrong(&cases, |r| matches!(r, Risk::Dangerous(_) | Risk::System(_))), vec![]);
+        assert_eq!(wrong(&cases, |r| matches!(r, Risk::Deletes(_) | Risk::Dangerous(_) | Risk::System(_))), vec![]);
     }
 
     #[cfg(unix)]
@@ -1177,11 +1196,11 @@ mod tests {
             assert_ne!(risk(c), Risk::Reads, "{c}");
         }
         for c in ["rd /s /q a", "cmd /c \"del /s a\"", "Remove-Item -Recurse a", "reg delete HKCU\\x", "Stop-Process -Name a"] {
-            assert!(matches!(risk(c), Risk::Dangerous(_) | Risk::System(_)), "{c}");
+            assert!(matches!(risk(c), Risk::Deletes(_) | Risk::Dangerous(_) | Risk::System(_)), "{c}");
         }
         let none = BTreeSet::new();
         let cwd = std::env::temp_dir();
-        let set = |mode| Setting { mode, allowed: &none, cwd: &cwd, sandboxed: false, tainted: false };
+        let set = |mode| Setting { mode, allowed: &none, cwd: &cwd, sandboxed: false, tainted: false, undoable: false };
         assert_eq!(set(Mode::Read).command("dir"), Verdict::Allow);
         assert!(matches!(set(Mode::Read).command("mkdir a"), Verdict::Deny(_)));
         assert!(matches!(set(Mode::Auto).command("mkdir a"), Verdict::Ask { .. }), "there is no sandbox");
@@ -1194,7 +1213,7 @@ mod tests {
     fn modes() {
         let none = BTreeSet::new();
         let cwd = std::env::temp_dir();
-        let set = |mode, sandboxed, tainted| Setting { mode, allowed: &none, cwd: &cwd, sandboxed, tainted };
+        let set = |mode, sandboxed, tainted| Setting { mode, allowed: &none, cwd: &cwd, sandboxed, tainted, undoable: false };
         let asks = |v: Verdict| matches!(v, Verdict::Ask { .. });
         let refuses = |v: Verdict| matches!(v, Verdict::Deny(_));
 
@@ -1235,12 +1254,12 @@ mod tests {
 
         // Started in the home folder, its hidden files are not part of the work.
         let home = crate::sys::user_home();
-        let at_home = Setting { mode: Mode::Auto, allowed: &none, cwd: &home, sandboxed: true, tainted: false };
+        let at_home = Setting { mode: Mode::Auto, allowed: &none, cwd: &home, sandboxed: true, tainted: false, undoable: true };
         assert!(asks(at_home.command("make")) && asks(at_home.change_file(&home.join(".bashrc"))));
         assert_eq!(at_home.change_file(&home.join("notes.txt")), Verdict::Allow);
 
         let yes: BTreeSet<String> = ["run:nmap", "mcp:a/b", "mcp:whole"].map(String::from).into();
-        let s = |sandboxed, tainted| Setting { mode: Mode::Ask, allowed: &yes, cwd: &cwd, sandboxed, tainted };
+        let s = |sandboxed, tainted| Setting { mode: Mode::Ask, allowed: &yes, cwd: &cwd, sandboxed, tainted, undoable: false };
         assert_eq!(s(false, false).command("nmap -sV 10.0.0.1"), Verdict::Allow);
         assert!(asks(s(false, true).command("nmap -sV 10.0.0.1")), "a page may have asked for it");
         assert!(asks(s(false, false).command("nmap x && make")), "only the remembered program passes");

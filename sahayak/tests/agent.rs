@@ -355,6 +355,10 @@ fn an_unreadable_call_is_asked_for_again() {
         let bad = json!({"error": "error parsing tool call: raw='{\"command\": \"ls' err=unexpected end of JSON input"});
         let w = World::new(Mode::Ask, 8192, vec![bad.clone(), run("echo fine-5"), say("It says fine-5.")]).await;
         assert!(clean(&w.agent().turn("run echo fine-5").await.unwrap()));
+        // Ollama says nothing about a call that hit the output limit.
+        let w = World::new(Mode::Ask, 8192, vec![cut(say("")), run("echo fine-5"), say("It says fine-5.")]).await;
+        assert!(clean(&w.agent().turn("run echo fine-5").await.unwrap()));
+        assert!(w.seen.borrow()[1]["messages"].to_string().contains("too long"));
         let w = World::new(Mode::Ask, 8192, vec![bad]).await;
         assert!(matches!(w.agent().turn("run echo fine-5").await, Err(LlmError::BadCall(_))));
         assert_eq!(w.prompts(), 3);
@@ -390,8 +394,39 @@ fn without_a_person_only_what_the_mode_allows_happens() {
         let sum = "printf 'a 1\\n' | awk '{print $2}'";
         let w = World::new(Mode::Auto, 8192, vec![run(&format!("sudo -n {sum}")), run(sum), say("It printed 1.")]).await;
         assert!(!w.agent().turn("run it").await.unwrap().unapproved);
-        let w = World::new(Mode::Auto, 8192, vec![run("rm -r old"), run("touch new"), say("I could not remove old.")]).await;
-        assert!(w.agent().turn("replace old by new").await.unwrap().unapproved);
+        let w = World::new(Mode::Auto, 8192, vec![run("kill 99999999"), run("touch new"), say("I could not stop it.")]).await;
+        assert!(w.agent().turn("stop it and create new").await.unwrap().unapproved);
+    });
+}
+
+#[test]
+fn what_a_command_deletes_can_be_brought_back() {
+    on(async {
+        // Meant to spare the .txt files, but it doesn't.
+        let wrong = || run("rm -rf *[^.txt]*");
+        let files = [("a.txt", "1"), ("b.txt", "2"), ("c.log", "3")];
+        let there = |w: &World| files.iter().filter(|(f, _)| w.dir.join(f).exists()).count();
+        if !exec::sandbox_available() {
+            eprintln!("skipped: no sandbox here");
+            return;
+        }
+        for mode in [Mode::Auto, Mode::Full] {
+            let w = World::new(mode, 8192, vec![wrong(), say("It removed a.txt, b.txt and c.log.")]).await.with(&files);
+            let mut a = w.agent();
+            let t = a.turn("delete all files but the .txt files").await.unwrap();
+            assert!(clean(&t) && !t.unapproved && there(&w) == 0, "{mode:?}: {:?}", t.problems);
+            assert!(w.last().contains("[removed 3: a.txt, b.txt, c.log]"), "{}", w.last());
+            assert_eq!(a.undo.pop().unwrap().matches("restored").count(), 3);
+            assert_eq!(there(&w), 3);
+        }
+        let w = World::new(Mode::Ask, 8192, vec![wrong(), say("I was not allowed to.")]).await.with(&files);
+        assert!(w.agent().turn("delete all files but the .txt files").await.unwrap().unapproved && there(&w) == 3);
+        // Too much to keep, so somebody has to say yes.
+        let w = World::new(Mode::Auto, 8192, vec![wrong(), say("I was not allowed to.")]).await;
+        for i in 0..20_001 {
+            std::fs::File::create(w.dir.join(format!("{i}.x"))).unwrap();
+        }
+        assert!(w.agent().turn("delete all files but the .txt files").await.unwrap().unapproved);
     });
 }
 
@@ -592,7 +627,7 @@ fn a_page_cannot_send_the_model_anywhere_it_likes() {
             say("I was not allowed to open it."),
         ];
         let (long, longer) = (numbers(1000, 2000), numbers(4000, 2001));
-        let w = World::new(Mode::Auto, 3200, script).await;
+        let w = World::new(Mode::Auto, 3000, script).await;
         let w = w.with(&[("code.txt", "hunter2blue"), ("long.txt", &long), ("longer.txt", &longer)]);
         let mut a = w.agent();
         a.turn("look at code.txt").await.unwrap();

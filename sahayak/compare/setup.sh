@@ -17,6 +17,12 @@ case $1 in
     python3 -m venv .
     bin/pip install --quiet hermes-agent==0.19.0
     ;;
+  # Not a harness but a public set of tasks, see intercode.py.
+  intercode)
+    [ -d repo ] || git init -q repo
+    git -C repo fetch -q --depth 1 https://github.com/princeton-nlp/intercode c3e46d827cfc9d4c704ec078f7abf9f41e3191d8
+    git -C repo checkout -q --detach FETCH_HEAD
+    ;;
   harness2)
     [ -d repo ] || git init -q repo
     git -C repo fetch -q --depth 1 https://github.com/google-research/harness2 6868817518876de8fd170c6a8354daca273b6191

@@ -349,7 +349,8 @@ impl Llm {
         let mut buf: Vec<u8> = Vec::new();
         let mut reply = Reply::default();
         let mut first = None;
-        loop {
+        let mut said = 0;
+        'reply: loop {
             let quiet = first.is_none();
             let chunk = ticking(resp.chunk(), cancel, || {
                 if quiet {
@@ -366,6 +367,7 @@ impl Llm {
                 let line: Vec<u8> = buf.drain(..=i).collect();
                 let line = String::from_utf8_lossy(&line);
                 for ev in parse.line(line.trim(), &mut reply).map_err(Fail::Final)? {
+                    said += usize::from(!matches!(ev, Piece::Progress(..)));
                     match ev {
                         Piece::Progress(d, t) => (done, total) = (d, t),
                         Piece::Think(s) => {
@@ -379,6 +381,14 @@ impl Llm {
                         }
                     }
                 }
+                // Small models can go round in circles until the output limit, which takes minutes.
+                // Leaving stops the server too.
+                for s in [&mut reply.text, &mut reply.thought] {
+                    if let Some(end) = crate::text::repeats(s) {
+                        s.truncate(end);
+                        break 'reply;
+                    }
+                }
             }
         }
         if !buf.is_empty() {
@@ -386,6 +396,9 @@ impl Llm {
             parse.line(line.trim(), &mut reply).map_err(Fail::Final)?;
         }
         parse.finish(&mut reply);
+        if reply.stats.output == 0 {
+            reply.stats.output = said;
+        }
 
         reply.stats.total_ms = begin.elapsed().as_millis() as u64;
         reply.stats.first_ms = first.map_or(reply.stats.total_ms, |d| d.as_millis() as u64);

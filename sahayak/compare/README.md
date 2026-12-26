@@ -29,5 +29,17 @@ there are any. All of them may do everything without asking, which Sahayak may n
 - **Harness²** improves another agent instead of being one. `harness2_jobs.py` connects it through its
   own adapter interface, in its smallest setting: eight sessions of OpenCode for every job.
 
+Eleven small jobs are built in. `intercode.py` adds tasks that other people wrote: it takes them from
+the public benchmark [InterCode](https://github.com/princeton-nlp/intercode) and checks the files and
+the answer afterwards. It empties the three folders that the tasks are about, so better use a
+computer that you can throw away.
+
+```bash
+./setup.sh intercode
+sudo mkdir /testbed /system /workspace && sudo chown $USER /testbed /system /workspace
+python3 intercode.py 1-20 3-17 > jobs.json     # or "1 2 3" for all that can be checked
+sahayak bench --model qwen3:4b-instruct --minutes 30 --jobs jobs.json --with opencode="$PWD/run.sh opencode"
+```
+
 The workflow [`compare.yml`](../../.github/workflows/compare.yml) does all of this on GitHub's
 computers. It starts by hand, or when that file changes.

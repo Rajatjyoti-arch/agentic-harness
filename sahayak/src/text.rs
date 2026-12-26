@@ -107,7 +107,7 @@ pub fn clip(s: &str, max: usize, receipt: u32, asked: &str) -> String {
         return s.to_string();
     }
     format!(
-        "{}\n[{} of {} lines hidden. To search them: find with path=\"r{receipt}\" and text. To see them: read path=\"r{receipt}\" start={}]{}\n{}",
+        "{}\n[{} of {} lines hidden. To search them: read path=\"r{receipt}\" text=\"...\". To see them: read path=\"r{receipt}\" start={}]{}\n{}",
         all[..first].join("\n"),
         all.len() - first - last,
         all.len(),
@@ -141,7 +141,7 @@ pub fn page(text: &str, start: usize, max: usize, name: &str, asked: &str) -> St
     out.truncate(out.trim_end().len());
     if last < total {
         out.push_str(&format!(
-            "\n[lines {start}-{last} of {total}. To search all of it: find with path=\"{name}\" and text. For more: start={}]",
+            "\n[lines {start}-{last} of {total}. To search all of it: read path=\"{name}\" text=\"...\". For more: start={}]",
             last + 1
         ));
         if start == 1 {
@@ -151,6 +151,20 @@ pub fn page(text: &str, start: usize, max: usize, name: &str, asked: &str) -> St
         out.push_str(&format!("\n[lines {start}-{total}, the end]"));
     }
     out
+}
+
+/// Where a text begins to repeat itself, if that is all it has done for a while.
+pub fn repeats(text: &str) -> Option<usize> {
+    let all = text.as_bytes();
+    let cut = (1..=600).find_map(|size| {
+        let len = size * (400 / size + 1).max(3);
+        let start = all.len().checked_sub(len)?;
+        let tail = &all[start..];
+        (tail[size..] == tail[..len - size]).then_some(start + size)
+    })?;
+    // Better half a line less than half a sentence more.
+    let kept = &all[..cut];
+    Some(kept.iter().rposition(|b| *b == b'\n').unwrap_or_else(|| (0..=cut).rfind(|i| text.is_char_boundary(*i)).unwrap_or(0)))
 }
 
 pub fn secs(ms: u64) -> String {
@@ -251,6 +265,19 @@ pub fn glob(pattern: &str, path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notices_a_model_that_goes_round_in_circles() {
+        let plan = "I'll count the words.\n\nLet me run a command that counts them.\n\nI will use a shell command for it.\n\n";
+        let answer = format!("There are 11 files.\n\n{}", plan.repeat(5));
+        let end = repeats(&answer).unwrap();
+        assert!(answer[..end].starts_with("There are 11 files.") && end < 300, "{}", &answer[..end]);
+        assert!(repeats(&"é ".repeat(300)).is_some_and(|i| "é ".repeat(300).is_char_boundary(i)));
+        let rows: String = (0..200).map(|i| format!("| file{i}.txt | 12 | ok |\n")).collect();
+        assert_eq!(repeats(&rows), None);
+        assert_eq!(repeats(&plan.repeat(2)), None);
+        assert_eq!(repeats("| a | b |\n|---|---|\n| 1 | 1 |\n| 1 | 1 |\n| 1 | 1 |"), None);
+    }
 
     #[test]
     fn clip_keeps_both_ends_and_says_where_the_rest_is() {

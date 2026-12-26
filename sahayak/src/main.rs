@@ -41,7 +41,9 @@ options
   --think                      let the model reason before it acts: slower, sometimes better
   --json                       with -p or swarm: answers, checks, receipts and cost as JSON
   --with NAME='COMMAND'        bench: another harness; it gets $PROMPT, $MODEL, $URL and $CTX
+  --others                     bench: leave Sahayak out, and measure only those
   --only a,b  --minutes N      bench: some of the jobs, and how long each may take (now: 10)
+  --jobs FILE                  bench: your own jobs, see the README
   --out FILE  --port N         bench: details as JSON; meter: where to listen (now: 11500)
 
 With -p nobody can be asked, so what needs a yes is left out: see --mode. It ends with
@@ -69,7 +71,9 @@ struct Args {
     ctx: Option<usize>,
     think: bool,
     with: Vec<(String, String)>,
+    others: bool,
     only: Vec<String>,
+    jobs: Option<PathBuf>,
     port: Option<u16>,
     out: Option<PathBuf>,
     minutes: Option<u64>,
@@ -107,6 +111,8 @@ fn parse() -> Result<Option<Args>, String> {
             "--port" => a.port = Some(value()?.parse().map_err(|_| "--port needs a number")?),
             "--out" => a.out = Some(value()?.into()),
             "--minutes" => a.minutes = Some(value()?.parse().map_err(|_| "--minutes needs a number")?),
+            "--jobs" => a.jobs = Some(value()?.into()),
+            "--others" => a.others = true,
             "--only" => a.only.extend(value()?.split(',').map(str::to_string)),
             "--with" => {
                 let v = value()?;
@@ -555,12 +561,16 @@ async fn compare(a: &Args, ep: &Endpoint) -> Result<ExitCode, String> {
             ep.ctx
         ),
     }];
+    if a.others {
+        harnesses.clear();
+    }
     harnesses.extend(a.with.iter().map(|(n, c)| Harness { name: n.clone(), command: c.clone() }));
     let o = Options {
         harnesses,
         model: ep.model.clone(),
         server: ep.url.clone(),
         only: a.only.clone(),
+        jobs: a.jobs.clone(),
         ctx: ep.ctx,
         limit: Duration::from_secs(60 * a.minutes.unwrap_or(10)),
     };

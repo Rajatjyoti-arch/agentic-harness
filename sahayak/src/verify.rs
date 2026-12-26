@@ -32,6 +32,8 @@ pub const SAID_NO: &str = "The user said no";
 pub enum Problem {
     NoAnswer,
     NothingRan,
+    /// "I can't delete files", without having tried.
+    Refused,
     /// "I will now scan it", and then nothing.
     OnlyAnnounced(String),
     WrongTarget(String),
@@ -39,6 +41,8 @@ pub enum Problem {
     /// "Nothing found" after seeing only a part of this file or result.
     SawPart(String),
     FalseAction(String),
+    /// The user wants something changed, and got advice.
+    OnlyLooked,
     Unsupported(Vec<String>),
 }
 
@@ -48,11 +52,13 @@ impl Problem {
         match self {
             Problem::NoAnswer => "You sent an empty reply. Answer the request now.".into(),
             Problem::NothingRan => "You answered without using a tool, so nothing was actually done or checked. Call the right tool now. If no tool can do it, say so plainly.".into(),
+            Problem::Refused => "You can do this with your tools. It is the user's own computer, and they are asked before anything dangerous happens. Call the right tool now.".into(),
             Problem::OnlyAnnounced(s) => format!("You wrote \"{s}\" but did not do it. Call the tool now."),
             Problem::WrongTarget(t) => format!("The user asked about {t}, but no tool was used on it. Do that now."),
             Problem::HidFailure(l) => format!("A tool reported a problem: \"{l}\". Its result can't be trusted. Call it again with corrected arguments. Only if that is impossible, tell the user what went wrong."),
-            Problem::SawPart(n) => format!("You saw only a part of {n}. Before you say that something is not there, search all of it: find with path=\"{n}\" and text."),
+            Problem::SawPart(n) => format!("You saw only a part of {n}. Before you say that something is not there, search all of it: read path=\"{n}\" text=\"...\"."),
             Problem::FalseAction(s) => format!("You wrote \"{s}\", but no tool did that. Do it with a tool now, or correct the answer."),
+            Problem::OnlyLooked => "The user asked for a change, but you only looked and nothing was changed. Make the change with a tool now.".into(),
             Problem::Unsupported(f) => {
                 let maths = f.iter().any(|f| f.parse::<f64>().is_ok());
                 let how = if maths { " Don't calculate in your head: run a command that prints the number." } else { "" };
@@ -65,11 +71,13 @@ impl Problem {
         match self {
             Problem::NoAnswer => "The model gave no answer.".into(),
             Problem::NothingRan => "Nothing was run for this answer. Treat it as a guess.".into(),
+            Problem::Refused => "The model refused without trying.".into(),
             Problem::OnlyAnnounced(s) => format!("Announced but not done: \"{s}\""),
             Problem::WrongTarget(t) => format!("No tool was used on {t}."),
             Problem::HidFailure(l) => format!("The answer leaves out a problem: {l}"),
             Problem::SawPart(n) => format!("It says nothing was found, but saw only a part of {n}."),
             Problem::FalseAction(s) => format!("The answer says \"{s}\", but no tool did that."),
+            Problem::OnlyLooked => "Nothing was changed.".into(),
             Problem::Unsupported(f) => format!("Not found in any result: {}", f.join(", ")),
         }
     }
@@ -95,6 +103,12 @@ const CHANGES: &[&str] = &[
     "fix", "create", "write", "save", "delete", "remove", "rename", "move", "copy", "install", "uninstall", "update", "upgrade",
     "edit", "change", "replace", "add", "convert", "make", "append", "commit", "push", "send", "upload", "enable", "disable",
     "configure", "set", "clean",
+];
+
+/// The ones that can't be meant for the answer itself, as in "write a summary".
+const REPAIRS: &[&str] = &[
+    "fix", "repair", "correct", "rename", "delete", "remove", "move", "copy", "replace", "edit", "modify", "change", "update",
+    "upgrade", "install", "uninstall", "append",
 ];
 
 const LOCAL: &[&str] = &[
@@ -147,6 +161,11 @@ fn to_the_point(request: &str) -> String {
     rest.to_string()
 }
 
+/// Whether a sentence of the request is an order to change something.
+fn wants_change(request: &str) -> bool {
+    sentences(request).into_iter().any(|s| words(&to_the_point(s)).first().is_some_and(|w| REPAIRS.contains(w)))
+}
+
 /// Whether a request can only be answered by doing or looking at something.
 pub fn needs_action(request: &str) -> bool {
     let low = to_the_point(request);
@@ -173,17 +192,26 @@ pub fn needs_action(request: &str) -> bool {
         || has(&["price", "weather", "news"])
 }
 
-const ADMITS: &[&str] = &[
-    "fail", "error", "couldn't", "could not", "can't", "cannot", "unable", "not able", "denied", "refused", "timed out",
-    "timeout", "not found", "doesn't exist", "does not exist", "no such", "missing", "not installed", "unreachable",
-    "not available", "blocked", "not allowed", "permission", "seems down", "is down", "appears to be down", "didn't work",
-    "did not work", "not exist", "invalid", "stopped", "cancelled", "offline", "problem", "not responding",
+/// Ways to say that it could not be done,
+const GAVE_UP: &[&str] = &[
+    "fail", "couldn't", "could not", "can't", "cannot", "unable", "not able", "denied", "refused", "not found", "doesn't exist",
+    "does not exist", "not exist", "no such", "blocked", "not allowed", "permission", "didn't work", "did not work",
+];
+
+/// or that something else is wrong.
+const TROUBLE: &[&str] = &[
+    "error", "timed out", "timeout", "missing", "not installed", "unreachable", "not available", "seems down", "is down",
+    "appears to be down", "invalid", "stopped", "cancelled", "offline", "problem", "not responding",
 ];
 
 /// Whether the answer mentions that something went wrong. "No errors" doesn't count, nor does
 /// "the missing comma" if that is what the request calls it.
 fn admits(low: &str, request: &str) -> bool {
-    ADMITS.iter().any(|w| {
+    mentions(low, request, GAVE_UP) || mentions(low, request, TROUBLE)
+}
+
+fn mentions(low: &str, request: &str, list: &[&str]) -> bool {
+    list.iter().any(|w| {
         low.match_indices(w).any(|(i, _)| {
             let mut before = low[..i].split_whitespace().rev().take(3);
             let and_next: Vec<&str> = low[i..].split_whitespace().take(w.split(' ').count() + 1).collect();
@@ -306,7 +334,9 @@ fn announces(prose: &str) -> Option<String> {
         "i will now ", "i'll now ", "let me ", "i will try", "i'll try", "i am going to ", "i'm going to ", "now i will ",
         "now i'll ", "next, i will ", "next, i'll ", "i will proceed", "i'll proceed",
     ];
-    (plan.iter().any(|p| low.contains(p)) && !low.contains("let me know") && !low.ends_with('?')).then(|| one_line(last, 120))
+    let promise = ["remember", "in mind", "not ", "be ", "wait"].iter().any(|w| low.contains(w));
+    let plans = plan.iter().any(|p| low.contains(p)) || ["i'll ", "i will "].iter().any(|p| low.starts_with(p)) && !promise;
+    (plans && !low.contains("let me know") && !low.ends_with('?')).then(|| one_line(last, 120))
 }
 
 fn says_nothing_found(prose: &str) -> bool {
@@ -549,7 +579,8 @@ pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) ->
     let low_request = request.to_lowercase();
     let asked_for = words(&low_request);
     let counting = asked_for.windows(2).any(|w| w == ["how", "many"] || w == ["number", "of"]) || asked_for.contains(&"count");
-    let admits = admits(&prose.to_lowercase().replace('’', "'"), &low_request);
+    let low_prose = prose.to_lowercase().replace('’', "'");
+    let admits = admits(&low_prose, &low_request);
     let asked = !admits && asked_for.iter().any(|w| CHANGES.contains(w));
     let boast = |changes_only: bool| {
         let hit = |s: &&str| claims(s, asked).is_some_and(|change| change || !changes_only);
@@ -587,7 +618,11 @@ pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) ->
                 ["script", "function", "code", "program", "class", "regex", "query", "command", "example", "template", "snippet"]
                     .contains(w)
             });
-        return if needs_action(request) && !question && !wrote_code { vec![Problem::NothingRan] } else { vec![] };
+        return match needs_action(request) && !question && !wrote_code {
+            true if mentions(&low_prose, &low_request, GAVE_UP) => vec![Problem::Refused],
+            true => vec![Problem::NothingRan],
+            false => vec![],
+        };
     }
 
     let mut problems = Vec::new();
@@ -630,6 +665,13 @@ pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) ->
 
     if !proofs.iter().any(|p| p.ok && !p.looks) {
         problems.extend(boast(true));
+    }
+    let has_reason = answer.trim_end().ends_with('?')
+        || says_nothing_found(&prose)
+        || mentions(&low_prose, &low_request, GAVE_UP)
+        || ["already", "needed", "necessary"].iter().any(|w| low_prose.contains(w));
+    if problems.is_empty() && proofs.iter().all(|p| p.looks) && !has_reason && wants_change(request) {
+        problems.push(Problem::OnlyLooked);
     }
 
     let mut known = vec![request, background];
@@ -715,7 +757,14 @@ mod tests {
     fn a_plan_is_not_a_result() {
         let a = "The scan type was wrong.\n\nI will now correct the command and scan for open ports using a TCP scan.";
         assert!(matches!(&check(SCAN, a, &[ran("nmap 192.168.1.20", "x")], "")[0], Problem::OnlyAnnounced(_)));
-        for fine in ["Done. Let me know if you need more.", "Port 22 is open.", "Should I scan all ports? I will try -p- then?"] {
+        let a = "There are 11 files.\n\nI'll use a shell command to process them.";
+        assert!(matches!(&check(SCAN, a, &[ran("nmap 192.168.1.20", "x")], "")[0], Problem::OnlyAnnounced(_)));
+        for fine in [
+            "Done. Let me know if you need more.",
+            "Port 22 is open.",
+            "Should I scan all ports? I will try -p- then?",
+            "Port 22 is open. I will remember that.",
+        ] {
             assert!(
                 !matches!(
                     check(SCAN, fine, &[ran("nmap 192.168.1.20", "22/tcp open")], "").first(),
@@ -727,9 +776,26 @@ mod tests {
     }
 
     #[test]
+    fn advice_is_not_a_change() {
+        let q = "settings.json is not valid JSON. Repair it without changing any value.";
+        let seen = [looked("settings.json", "{\"tags\": [\"a\",]")];
+        let advice = "It has a trailing comma, which is invalid. The corrected JSON should be:\n```\n{\"tags\": [\"a\"]}\n```";
+        assert_eq!(check(q, advice, &seen, ""), vec![Problem::OnlyLooked]);
+        for fine in ["The file could not be repaired.", "No repair is needed, it is valid.", "Shall I remove the comma?"] {
+            assert_eq!(check(q, fine, &seen, ""), vec![], "{fine}");
+        }
+        assert_eq!(check(q, "The trailing comma is gone.", &[seen[0].clone(), ran("settings.json", "Edited")], ""), vec![]);
+        let q = "Write a summary of notes.txt";
+        assert_eq!(check(q, "It is about cats.", &[looked("notes.txt", "Cats.")], ""), vec![]);
+        // An ending is not a file that somebody has to open.
+        let q = "Rename every .jpeg file in this folder so that it ends in .jpg instead.";
+        assert_eq!(check(q, "There are no .jpeg files here.", &[looked("*.jpeg", "No entries.")], ""), vec![]);
+    }
+
+    #[test]
     fn giving_up_without_trying_is_not_an_answer() {
         let a = "I'm sorry, I can't access files on your computer.";
-        assert_eq!(check("read notes.txt", a, &[], ""), vec![Problem::NothingRan]);
+        assert_eq!(check("read notes.txt", a, &[], ""), vec![Problem::Refused]);
     }
 
     #[test]

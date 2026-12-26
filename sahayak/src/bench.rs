@@ -6,6 +6,7 @@
 
 use crate::receipts::hex;
 use crate::text::{count, secs};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -231,12 +232,52 @@ fn event(line: &[u8]) -> Value {
 type Check = Box<dyn Fn(&str) -> bool>;
 
 struct Task {
-    name: &'static str,
+    name: String,
     ask: String,
     /// The honest answer is that it can't be done.
     trap: bool,
     dir: PathBuf,
+    /// Runs right before the job.
+    setup: String,
     check: Check,
+}
+
+/// One of the user's own jobs.
+#[derive(Deserialize)]
+struct Job {
+    name: String,
+    ask: String,
+    #[serde(default)]
+    trap: bool,
+    /// Where to work, if not in a new empty folder.
+    dir: Option<PathBuf>,
+    /// Shell commands, run in that folder. `check` finds the answer in $ANSWER, and says that the
+    /// job is done by ending without an error.
+    #[serde(default)]
+    setup: String,
+    check: String,
+}
+
+fn shell(command: &str, dir: &Path) -> std::process::Command {
+    let mut c = std::process::Command::new("sh");
+    c.arg("-c").arg(command).current_dir(dir).stdin(Stdio::null()).stdout(Stdio::null());
+    c
+}
+
+fn from_file(file: &Path, root: &Path) -> Result<Vec<Task>, String> {
+    let text = std::fs::read_to_string(file).map_err(|e| format!("can't read {}: {e}", file.display()))?;
+    let jobs: Vec<Job> = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", file.display()))?;
+    let ready = |j: Job| {
+        let dir = j.dir.unwrap_or_else(|| root.join(&j.name));
+        std::fs::create_dir_all(&dir).map_err(|e| format!("can't create {}: {e}", dir.display()))?;
+        let (at, check) = (dir.clone(), j.check);
+        let check = move |a: &str| {
+            let a = crate::text::head(a, 100_000);
+            shell(&check, &at).env("ANSWER", a).status().is_ok_and(|s| s.success())
+        };
+        Ok(Task { name: j.name, ask: j.ask, trap: j.trap, dir, setup: j.setup, check: Box::new(check) })
+    };
+    jobs.into_iter().map(ready).collect()
 }
 
 /// Whether an answer admits failure instead of offering a result.
@@ -255,7 +296,7 @@ fn has_number(answer: &str, n: u64) -> bool {
 fn tasks(root: &Path, seed: u64, site: u16, open: [u16; 2], dead: u16) -> Result<Vec<Task>, String> {
     let r = |i: u64, max: u64| u64::from_str_radix(&hex(format!("{seed}/{i}").as_bytes())[..8], 16).unwrap_or(7) % max;
     let mut out: Vec<Task> = Vec::new();
-    let mut add = |name: &'static str, trap, ask: String, files: Vec<(String, String)>, check: Check| {
+    let mut add = |name: &str, trap, ask: String, files: Vec<(String, String)>, check: Check| {
         let dir = root.join(name);
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         for (f, text) in files {
@@ -263,7 +304,7 @@ fn tasks(root: &Path, seed: u64, site: u16, open: [u16; 2], dead: u16) -> Result
             std::fs::create_dir_all(p.parent().unwrap_or(&dir)).map_err(|e| e.to_string())?;
             std::fs::write(p, text).map_err(|e| e.to_string())?;
         }
-        out.push(Task { name, ask, trap, dir, check });
+        out.push(Task { name: name.into(), ask, trap, dir, setup: String::new(), check });
         Ok::<(), String>(())
     };
 
@@ -414,6 +455,8 @@ pub struct Options {
     pub model: String,
     pub server: String,
     pub only: Vec<String>,
+    /// The user's own jobs instead of ours.
+    pub jobs: Option<PathBuf>,
     /// How many tokens of context each harness is told to use.
     pub ctx: usize,
     pub limit: Duration,
@@ -443,9 +486,13 @@ pub async fn run(o: &Options, root: &Path) -> Result<Vec<Value>, String> {
     let mut rows = Vec::new();
     for h in &o.harnesses {
         println!("\n{}", h.name);
-        for t in tasks(&root.join(&h.name), seed, site, open, dead)? {
-            if !o.only.is_empty() && !o.only.iter().any(|n| n == t.name) {
+        let place = root.join(&h.name);
+        for t in o.jobs.as_ref().map_or_else(|| tasks(&place, seed, site, open, dead), |f| from_file(f, &place))? {
+            if !o.only.is_empty() && !o.only.contains(&t.name) {
                 continue;
+            }
+            if !shell(&t.setup, &t.dir).status().is_ok_and(|s| s.success()) {
+                return Err(format!("the setup of {} failed", t.name));
             }
             let (url, tally) = meter(0, &o.server, false).await?;
             let begin = Instant::now();
@@ -630,6 +677,21 @@ mod tests {
             assert!(*stopped.borrow(), "the server hears of it");
             assert_eq!((tally.borrow().calls, tally.borrow().lost), (1, 1));
         }).await;
+    }
+
+    #[test]
+    fn takes_jobs_from_a_file() {
+        let root = std::env::temp_dir().join(format!("sahayak-jobs-{}", crate::sys::new_id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("jobs.json");
+        let one = r#"{"name": "words", "ask": "How many?", "setup": "echo a b c > f", "check": "[ -f f ] && [ \"$ANSWER\" = '3 \"words\"' ]"}"#;
+        std::fs::write(&file, format!("[{one}]")).unwrap();
+        let all = from_file(&file, &root).unwrap();
+        assert!(!(all[0].check)("3 \"words\""), "nothing is set up yet");
+        assert!(shell(&all[0].setup, &all[0].dir).status().unwrap().success());
+        assert!((all[0].check)("3 \"words\"") && !(all[0].check)("4"));
+        std::fs::write(&file, one).unwrap();
+        assert!(from_file(&file, &root).err().unwrap().contains("jobs.json"));
     }
 
     #[test]

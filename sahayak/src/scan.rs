@@ -65,7 +65,8 @@ fn is_ip(w: &str) -> bool {
 fn ext(w: &str) -> Option<&str> {
     let name = w.rsplit(['/', '\\']).next()?;
     let (stem, e) = name.rsplit_once('.')?;
-    (!stem.is_empty() || name.starts_with('.')).then_some(e)
+    // ".jpg" is an ending, but ".env" is a file.
+    (!stem.is_empty() || e == "env").then_some(e)
 }
 
 fn is_path(w: &str) -> bool {

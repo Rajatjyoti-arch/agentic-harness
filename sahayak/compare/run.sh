@@ -65,9 +65,16 @@ T
         api: openai-completions
         baseURL: $URL/v1
         displayName: Ollama
+        timeoutMs: 1800000
+        streamIdleTimeoutMs: 1800000
         models: [{id: "$MODEL", name: "$MODEL", contextWindow: $window, input: [text]}]
 T
-    clean OLLAMA_LAUNCH_DSH_API_KEY=ollama \
+    # Whatever its settings say, Node.js gives up after five minutes without this.
+    cat > "$home/patience.cjs" <<T
+const { Agent, setGlobalDispatcher } = require("$rival/node_modules/undici");
+setGlobalDispatcher(new Agent({ headersTimeout: 1800000, bodyTimeout: 1800000 }));
+T
+    clean OLLAMA_LAUNCH_DSH_API_KEY=ollama NODE_OPTIONS="--require $home/patience.cjs" \
       dsh --profile headless --patch "$home/local.yml" --permission-mode danger-full-access "$PROMPT"
     ;;
   hermes)
