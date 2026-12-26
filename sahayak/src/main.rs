@@ -512,8 +512,11 @@ async fn measure(a: &Args, cfg: &Config) -> Result<ExitCode, String> {
 }
 
 async fn compare(a: &Args, ep: &Endpoint) -> Result<ExitCode, String> {
-    let me = std::env::current_exe().map_err(|e| e.to_string())?;
     let root = std::env::temp_dir().join(format!("sahayak-bench-{}", sys::new_id()));
+    // A copy, because memory that it shares with this process would only be counted in part.
+    let me = root.join("bin/sahayak");
+    let copy = std::fs::create_dir_all(root.join("bin")).and_then(|()| std::fs::copy(std::env::current_exe()?, &me));
+    copy.map_err(|e| format!("can't write into {}: {e}", root.display()))?;
     // With an empty home of its own, so nothing learned before gives it a head start.
     let mut harnesses = vec![Harness {
         name: "sahayak".into(),

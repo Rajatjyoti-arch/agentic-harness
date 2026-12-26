@@ -83,12 +83,15 @@ const HARMLESS: &[&str] = &[
     "sleep", "expr", "jq", "sensors", "arch", "comm", "join", "paste", "tty", "lsof", "vmstat", "iostat", "zcat", "eza",
 ];
 
+/// PowerShell knows some Linux names too, and models use them. `sort` is missing because it is
+/// another program in `cmd /c`, one that can write files.
 const HARMLESS_WINDOWS: &[&str] = &[
-    "dir", "ver", "systeminfo", "ipconfig", "tasklist", "where", "findstr", "more", "get-childitem", "get-content",
-    "get-location", "get-process", "get-service", "get-date", "get-item", "get-itemproperty", "get-computerinfo",
-    "get-ciminstance", "get-volume", "get-nettcpconnection", "get-netipaddress", "test-path", "select-string", "select-object",
-    "sort-object", "measure-object", "format-table", "format-list", "out-string", "write-output", "get-filehash", "resolve-path",
-    "get-command",
+    "ls", "cat", "type", "gc", "gci", "pwd", "gl", "echo", "ps", "select", "sls", "measure", "diff", "compare-object", "ft",
+    "fl", "hostname", "whoami", "netstat", "dir", "ver", "systeminfo", "ipconfig", "tasklist", "where", "findstr", "more",
+    "get-childitem", "get-content", "get-location", "get-process", "get-service", "get-date", "get-item", "get-itemproperty",
+    "get-computerinfo", "get-ciminstance", "get-volume", "get-nettcpconnection", "get-netipaddress", "test-path",
+    "select-string", "select-object", "sort-object", "measure-object", "format-table", "format-list", "out-string",
+    "write-output", "get-filehash", "resolve-path", "get-command",
 ];
 
 /// In front of a word that the shell replaces with something else, such as `$x` or `*`.
@@ -1162,12 +1165,15 @@ mod tests {
             "Get-Content C:\\work\\a.txt",
             "ipconfig /all 2>$null",
             "cmd /c dir",
+            "ls *.txt | measure",
+            "cat a.txt",
         ] {
             assert_eq!(risk(c), Risk::Reads, "{c}");
         }
         for c in [
-            "mkdir a", "Set-Content a.txt x", "dir > a.txt", "npm install", "dir | Select-Object { del $_ }",
-            "dir | Sort-Object {del $_}", "Get-Content (del a.txt)", "[IO.File]::Delete('a')", "& .\\a.exe",
+            "cmd /c \"sort /o a b\"", "mkdir a", "Set-Content a.txt x", "dir > a.txt", "npm install",
+            "dir | Select-Object { del $_ }", "dir | Sort-Object {del $_}", "Get-Content (del a.txt)", "[IO.File]::Delete('a')",
+            "& .\\a.exe",
         ] {
             assert_ne!(risk(c), Risk::Reads, "{c}");
         }

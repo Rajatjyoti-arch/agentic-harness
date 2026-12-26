@@ -1,0 +1,33 @@
+# Comparing harnesses
+
+These scripts give the same small jobs to Sahayak and to other harnesses, with the same local model
+on the same computer, and check the results with code. Nothing leaves the computer: the other
+harnesses are told to use the local model server, and each gets a home folder of its own.
+
+```bash
+OLLAMA_CONTEXT_LENGTH=65536 ollama serve &     # most of them need a window of 64k tokens
+./setup.sh opencode
+sahayak bench --model qwen3:4b-instruct --minutes 30 --with opencode="$PWD/run.sh opencode"
+```
+
+| name | what | version |
+|---|---|---|
+| `claude` | [Claude Code](https://code.claude.com) | 2.1.358 |
+| `codex` | [OpenAI Codex](https://github.com/openai/codex) | 0.180.0 |
+| `opencode` | [OpenCode](https://opencode.ai) | 2.6.7 |
+| `dsh` | [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) | 0.3.0-rc.5 |
+| `antigravity` | [Google Antigravity CLI](https://antigravity.google/docs/cli/install) | the newest |
+| `gemini` | [Gemini CLI](https://github.com/google-gemini/gemini-cli) | 0.74.1 |
+| `hermes` | [Hermes Agent](https://github.com/NousResearch/hermes-agent) | 0.19.0 |
+| `harness2` | [Google Harness²](https://github.com/google-research/harness2) | 6868817 |
+
+`run.sh` shows the settings of each. They follow Ollama's own instructions for these harnesses where
+there are any. All of them may do everything without asking, which Sahayak may not: it runs in
+`auto` mode, with its sandbox.
+
+- **Gemini CLI and Antigravity** only speak Google's API. `gemini.py` translates.
+- **Harness²** improves another agent instead of being one. `harness2_jobs.py` connects it through its
+  own adapter interface, in its smallest setting: eight sessions of OpenCode for every job.
+
+The workflow [`compare.yml`](../../.github/workflows/compare.yml) does all of this on GitHub's
+computers: push a tag such as `compare-1`.

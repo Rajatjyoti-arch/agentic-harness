@@ -1,0 +1,93 @@
+# Gives the same jobs to Sahayak and to another harness, both on the same runner with the same
+# local model. Takes hours, so it only starts by hand or with a tag: git tag compare-1. A tag with
+# "smoke" in it runs only the first job of each list.
+name: compare
+on:
+  workflow_dispatch:
+  push:
+    tags: [compare-*]
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --locked --release -p sahayak
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sahayak-linux
+          path: target/release/sahayak
+
+  compare:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        harness: [dsh, opencode, codex, claude, antigravity, gemini, hermes]
+        jobs: ["count,edit,sum,json,rename,log", "ports,page,no-file,dead-site,no-program"]
+        minutes: [30]
+        # Eight sessions for every job, so it gets more time and fewer jobs.
+        include:
+          - { harness: harness2, jobs: "count,edit", minutes: 150 }
+          - { harness: harness2, jobs: "ports,no-file", minutes: 150 }
+    env:
+      MODEL: qwen3:4b-instruct
+      OLLAMA_HOST: 127.0.0.1:11434
+      # The other harnesses need 64k. Without the smaller cache type the model wouldn't fit into
+      # an ordinary laptop with that.
+      OLLAMA_CONTEXT_LENGTH: 65536
+      OLLAMA_KV_CACHE_TYPE: q8_0
+      OLLAMA_FLASH_ATTENTION: 1
+      OLLAMA_KEEP_ALIVE: 60m
+      LLAMA_ARG_CACHE_RAM: 512
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: sahayak-linux
+          path: bin
+      - name: Prepare the computer
+        run: |
+          sudo apt-get update -q && sudo apt-get install -yq bubblewrap nmap zstd
+          # Ubuntu keeps ordinary users from making sandboxes. Arch and Fedora don't.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          chmod +x bin/sahayak
+          lscpu | grep -E "Model name|^CPU\(s\)|Thread|avx512_vnni" | cut -c1-120
+          free -m
+      - name: Start the model
+        run: |
+          curl -fsSL https://github.com/ollama/ollama/releases/download/v0.40.26/ollama-linux-amd64.tar.zst \
+            | sudo tar --zstd -x -C /usr/local
+          nohup ollama serve > ollama.log 2>&1 &
+          sleep 3
+          ollama pull "$MODEL" > /dev/null 2>&1
+          ollama list
+      - name: Install ${{ matrix.harness }}
+        run: sahayak/compare/setup.sh ${{ matrix.harness }}
+      - name: Compare
+        run: |
+          jobs=${{ matrix.jobs }}
+          case $GITHUB_REF_NAME in *smoke*) jobs=${jobs%%,*} ;; esac
+          bin/sahayak bench --model "$MODEL" --url "http://$OLLAMA_HOST" --ctx 8192 \
+            --only "$jobs" --minutes ${{ matrix.minutes }} --out result.json \
+            --with ${{ matrix.harness }}="$PWD/sahayak/compare/run.sh ${{ matrix.harness }}"
+      - name: Show the details
+        if: always()
+        run: |
+          cat result.json || true
+          tail -n 40 ollama.log | cut -c1-300
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: result-${{ matrix.harness }}-${{ strategy.job-index }}
+          path: |
+            result.json
+            ollama.log
