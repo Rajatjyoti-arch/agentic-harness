@@ -97,6 +97,7 @@ impl Stats {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Reply {
+    pub thought: String,
     pub text: String,
     pub calls: Vec<Call>,
     pub stats: Stats,
@@ -141,11 +142,33 @@ struct Without {
     extras: bool,
 }
 
+/// What a model does when it is told not to think first.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Thoughts {
+    None,
+    /// It thinks all the same, but can be interrupted.
+    Short,
+    Long,
+}
+
+/// A request can be made in two parts, so that a thought ends when we want it to.
+enum Part<'a> {
+    All,
+    Thought,
+    Rest(&'a str),
+}
+
+/// How many tokens of thought a model gets that can't do without. On a slow computer every hundred
+/// take 10 to 20 seconds, and `qwen3:4b` would use thousands for "how many files are here?".
+const THOUGHT: usize = 150;
+/// Ends an interrupted thought. Without it the model goes on thinking aloud in its answer.
+const ENOUGH: &str = "… Enough. Now the next tool call, or the short answer.";
+
 pub struct Llm {
     pub ep: Endpoint,
     http: reqwest::Client,
     without: Mutex<Without>,
-    only_thinks: tokio::sync::OnceCell<bool>,
+    thoughts: tokio::sync::OnceCell<Thoughts>,
 }
 
 const RETRIES: u32 = 3;
@@ -160,10 +183,30 @@ impl Llm {
             .user_agent(concat!("sahayak/", env!("CARGO_PKG_VERSION")))
             .build()
             .unwrap_or_default();
-        Self { ep, http, without: Mutex::new(Without::default()), only_thinks: tokio::sync::OnceCell::new() }
+        Self { ep, http, without: Mutex::new(Without::default()), thoughts: tokio::sync::OnceCell::new() }
     }
 
     pub async fn chat(&self, ask: &Ask<'_>, cancel: &Cancel, live: &dyn Fn(Live<'_>)) -> Result<Reply, LlmError> {
+        if ask.think || self.thoughts().await != Thoughts::Short {
+            return self.send(ask, &Part::All, cancel, live).await;
+        }
+        // The thought comes back as a finished one, and the model goes on from there. This costs
+        // next to nothing, because the server still has all of it in its cache.
+        let mut t = self.send(ask, &Part::Thought, cancel, live).await?;
+        if t.cut {
+            t.thought.push_str(ENOUGH);
+        }
+        let mut r = self.send(ask, &Part::Rest(&t.thought), cancel, live).await?;
+        // To everybody else it was one request.
+        let again = r.stats.prompt.saturating_sub(r.stats.cached);
+        let (prompt, first_ms) = (t.stats.prompt, t.stats.first_ms);
+        r.stats.add(&t.stats);
+        (r.stats.prompt, r.stats.first_ms) = (prompt, first_ms);
+        r.stats.cached = t.stats.cached.saturating_sub(again);
+        Ok(r)
+    }
+
+    async fn send(&self, ask: &Ask<'_>, part: &Part<'_>, cancel: &Cancel, live: &dyn Fn(Live<'_>)) -> Result<Reply, LlmError> {
         let mut attempt = 0;
         loop {
             let without = *self.without.lock().unwrap_or_else(|e| e.into_inner());
@@ -174,7 +217,7 @@ impl Llm {
                 }
                 live(l);
             };
-            match self.once(ask, without, cancel, &watch).await {
+            match self.once(ask, part, without, cancel, &watch).await {
                 Err(Fail::Unsupported(change)) => {
                     let mut w = self.without.lock().unwrap_or_else(|e| e.into_inner());
                     change(&mut w);
@@ -195,7 +238,7 @@ impl Llm {
         }
     }
 
-    fn body(&self, ask: &Ask<'_>, without: Without) -> Value {
+    fn body(&self, ask: &Ask<'_>, part: &Part<'_>, without: Without) -> Value {
         let plain = without.tools;
         let mut msgs: Vec<Value> = ask
             .msgs
@@ -216,6 +259,9 @@ impl Llm {
                 s.push_str(&how);
             }
         }
+        if let Part::Rest(thought) = part {
+            msgs.push(json!({"role": "assistant", "content": "", "thinking": format!("\n{thought}\n")}));
+        }
         let mut body = json!({"model": self.ep.model, "messages": msgs, "stream": true});
         if !plain && !ask.tools.is_empty() {
             body["tools"] = ask.tools.iter().map(ToolDef::to_json).collect();
@@ -231,9 +277,13 @@ impl Llm {
                     "num_predict": ask.max_tokens,
                     "temperature": 0.2,
                 });
+                if let Part::Thought = part {
+                    body["options"]["num_predict"] = json!(ask.max_tokens.min(THOUGHT));
+                    body["options"]["stop"] = json!(["</think>"]);
+                }
                 body["keep_alive"] = json!("30m");
                 if !without.think {
-                    body["think"] = json!(ask.think);
+                    body["think"] = json!(ask.think || !matches!(part, Part::All));
                 }
             }
             Api::OpenAi => {
@@ -255,7 +305,14 @@ impl Llm {
         body
     }
 
-    async fn once(&self, ask: &Ask<'_>, without: Without, cancel: &Cancel, live: &dyn Fn(Live<'_>)) -> Result<Reply, Fail> {
+    async fn once(
+        &self,
+        ask: &Ask<'_>,
+        part: &Part<'_>,
+        without: Without,
+        cancel: &Cancel,
+        live: &dyn Fn(Live<'_>),
+    ) -> Result<Reply, Fail> {
         let begin = Instant::now();
         let base = self.ep.url.trim_end_matches('/');
         let url = match self.ep.api {
@@ -265,7 +322,8 @@ impl Llm {
             }
             Api::OpenAi => format!("{base}/v1/chat/completions"),
         };
-        let mut req = self.http.post(&url).header("content-type", "application/json").body(self.body(ask, without).to_string());
+        let mut req =
+            self.http.post(&url).header("content-type", "application/json").body(self.body(ask, part, without).to_string());
         if let Some(var) = &self.ep.key_env {
             match std::env::var(var) {
                 Ok(key) => req = req.bearer_auth(key.trim()),
@@ -313,6 +371,7 @@ impl Llm {
                         Piece::Think(s) => {
                             first.get_or_insert_with(|| begin.elapsed());
                             live(Live::Thinking(&s));
+                            reply.thought.push_str(&s);
                         }
                         Piece::Text(s) => {
                             first.get_or_insert_with(|| begin.elapsed());
@@ -385,21 +444,28 @@ impl Llm {
         }
     }
 
-    /// Whether this model always reasons first, whatever it is told. Ollama's `qwen3:4b` is one.
-    /// Its reasoning then has to be asked for, or it comes back mixed into the answer.
-    pub async fn only_thinks(&self) -> bool {
+    /// Some models always reason first, whatever they are told. Ollama's `qwen3:4b` is one. The
+    /// reasoning then has to be asked for, or it comes back mixed into the answer.
+    pub async fn thoughts(&self) -> Thoughts {
         if self.ep.api != Api::Ollama {
-            return false;
+            return Thoughts::None;
         }
         let look = || async {
             let url = format!("{}/api/show", self.ep.url.trim_end_matches('/'));
             let body = json!({"model": self.ep.model}).to_string();
             let r = self.http.post(url).timeout(Duration::from_secs(10)).body(body).send().await?;
             let v: Value = serde_json::from_str(&r.text().await?).unwrap_or_default();
-            Ok::<_, reqwest::Error>(v["model_info"]["general.finetune"].as_str().is_some_and(|f| f.contains("Thinking")))
+            let always = v["model_info"]["general.finetune"].as_str().is_some_and(|f| f.contains("Thinking"));
+            // Whether its replies start inside a thought and may go on after a given one.
+            let open = v["template"].as_str().is_some_and(|t| t.contains("<think>\n{{") && t.contains("{{ .Thinking }}</think>"));
+            Ok::<_, reqwest::Error>(match (always, open) {
+                (false, _) => Thoughts::None,
+                (true, true) => Thoughts::Short,
+                (true, false) => Thoughts::Long,
+            })
         };
         // Asked again next time if the server didn't answer.
-        self.only_thinks.get_or_try_init(look).await.copied().unwrap_or(false)
+        self.thoughts.get_or_try_init(look).await.copied().unwrap_or(Thoughts::None)
     }
 
     /// Asks Ollama to load the model and the fixed prompt now, so the first question is quick.
@@ -677,6 +743,47 @@ mod tests {
         assert_eq!(r.calls[0].name, "run");
         assert_eq!((r.stats.prompt, r.stats.cached, r.stats.output), (500, 420, 12));
         assert_eq!(r.stats.prompt_ms, 2);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cuts_the_thoughts_of_a_model_that_cannot_do_without() {
+        use crate::bench::{request, respond};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let server = async {
+            let mut seen = Vec::new();
+            while seen.len() < 3 {
+                let (mut s, _) = l.accept().await.unwrap();
+                let r = request(&mut s).await.unwrap();
+                let body: Value = serde_json::from_slice(&r.body).unwrap();
+                let show = json!({"model_info": {"general.finetune": "Thinking"},
+                    "template": "{{ if .Thinking }}<think>{{ .Thinking }}</think>{{ end }}<|im_start|>assistant\n<think>\n{{ end }}"});
+                let end = |why: &str, prompt: u32, cached: u32, out: u32| {
+                    json!({"message": {"content": ""}, "done": true, "done_reason": why,
+                        "prompt_eval_count": prompt, "prompt_eval_cached_count": cached, "eval_count": out})
+                };
+                let reply = match seen.len() {
+                    0 => show.to_string(),
+                    1 => format!("{}\n{}\n", json!({"message": {"thinking": "Let me see"}}), end("length", 500, 400, 150)),
+                    _ => format!("{}\n{}\n", json!({"message": {"content": "Seven."}}), end("stop", 660, 650, 3)),
+                };
+                respond(&mut s, "200 OK", "application/json", &reply).await;
+                seen.push(body);
+            }
+            seen
+        };
+        let llm = Llm::new(Endpoint { url, model: "m".into(), api: Api::Ollama, key_env: None, ctx: 8192, parallel: 1 });
+        let msgs = [Msg::User { text: "How many?".into(), skip: 0 }];
+        let ask = Ask { msgs: &msgs, tools: &[], names: &[], think: false, max_tokens: 900 };
+        let cancel = Cancel::default();
+        let (seen, r) = tokio::join!(server, llm.chat(&ask, &cancel, &|_| {}));
+        let r = r.unwrap();
+        assert_eq!((&seen[1]["options"]["num_predict"], &seen[1]["options"]["stop"]), (&json!(THOUGHT), &json!(["</think>"])));
+        assert_eq!(seen[2]["options"]["num_predict"], 900);
+        let given = seen[2]["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!((&given["role"], &given["thinking"]), (&json!("assistant"), &json!(format!("\nLet me see{ENOUGH}\n"))));
+        // It read 100 and 10 new tokens, and looks like one request.
+        assert_eq!((r.text.as_str(), r.stats.prompt, r.stats.cached, r.stats.output), ("Seven.", 500, 390, 153));
     }
 
     #[test]

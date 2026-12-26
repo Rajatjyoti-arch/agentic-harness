@@ -9,7 +9,7 @@ use crate::config::{Config, State};
 use crate::exec;
 use crate::files::Undo;
 use crate::learn::{Done, Learned};
-use crate::llm::{Ask, Llm, LlmError, Reply, Stats};
+use crate::llm::{Ask, Llm, LlmError, Reply, Stats, Thoughts};
 use crate::mcp::Mcp;
 use crate::msg::{Call, Msg, ToolDef};
 use crate::receipts::Ledger;
@@ -464,7 +464,7 @@ impl Agent {
             let c = self.shared.cfg.borrow();
             (c.think, c.max_tokens)
         };
-        think |= self.llm.only_thinks().await;
+        think |= self.llm.thoughts().await == Thoughts::Long;
         let ctx = self.llm.ep.ctx;
         let max_tokens = if think { max_tokens.max(4000).min(ctx / 2) } else { max_tokens.min(ctx / 3) };
         let room = ctx - max_tokens;

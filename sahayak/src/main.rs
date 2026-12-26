@@ -3,7 +3,7 @@ use sahayak::bench::{self, Harness, Options};
 use sahayak::cancel::Cancel;
 use sahayak::config::{self, Config, State};
 use sahayak::learn::Learned;
-use sahayak::llm::{Api, Endpoint, Llm};
+use sahayak::llm::{Api, Endpoint, Llm, Thoughts};
 use sahayak::mcp::Mcp;
 use sahayak::policy::Mode;
 use sahayak::session::{self, Session};
@@ -12,10 +12,14 @@ use sahayak::ui::{self, Input, Ui};
 use sahayak::{browser, exec, receipts, swarm, sys, text, web};
 use serde_json::json;
 use std::cell::RefCell;
+#[cfg(unix)]
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::time::Duration;
+#[cfg(unix)]
+use tokio::signal::unix::{SignalKind, signal};
 
 const HELP: &str = "\
 sahayak                        talk to it in this folder
@@ -178,6 +182,22 @@ async fn run(a: Args) -> Result<ExitCode, String> {
         cfg: RefCell::new(cfg),
         home: home.clone(),
     });
+    // A closed window or a plain `kill`: what was started here ends too. A hang-up without a
+    // keyboard is `nohup`, which means to go on.
+    #[cfg(unix)]
+    for kind in [SignalKind::terminate(), SignalKind::hangup()] {
+        if kind == SignalKind::hangup() && !std::io::stdin().is_terminal() {
+            continue;
+        }
+        let Ok(mut sent) = signal(kind) else { continue };
+        let cancel = shared.cancel.clone();
+        tokio::task::spawn_local(async move {
+            sent.recv().await;
+            cancel.cancel();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            std::process::exit(128 + kind.as_raw_value());
+        });
+    }
     let cancel = shared.cancel.clone();
     tokio::task::spawn_local(async move {
         while tokio::signal::ctrl_c().await.is_ok() {
@@ -311,8 +331,8 @@ async fn talk(mut agent: Agent, shared: &Rc<Shared>, llm: &Rc<Llm>, ui: &Ui, fir
     if exec::Shell::here() == exec::Shell::Sh && !exec::sandbox_available() {
         ui.warn("commands are not sandboxed. Install bubblewrap: sudo pacman -S bubblewrap");
     }
-    if llm.only_thinks().await {
-        ui.warn(&format!("{} reasons at length before every step. {}", llm.ep.model, faster(&llm.ep.model)));
+    if let Some(s) = slowed(llm).await {
+        ui.warn(&s);
     }
     let (extra, free) = (config::ollama_extra(&llm.ep.url).await, sys::ram().1);
     if extra > SPARE && free < 3_000_000_000 {
@@ -386,14 +406,22 @@ fn gb(bytes: u64) -> String {
     format!("{:.1} GB", bytes as f64 / 1e9)
 }
 
-/// Ollama has the same model without the long reasoning under another name.
-fn faster(model: &str) -> String {
+/// What to know about a model that can't do without thinking first.
+async fn slowed(llm: &Llm) -> Option<String> {
+    let model = &llm.ep.model;
+    let how = match llm.thoughts().await {
+        Thoughts::None => return None,
+        Thoughts::Short => "thinks before every step, if only for a moment",
+        Thoughts::Long => "thinks at length before every step",
+    };
+    // Ollama has the same model without that under another name.
     let base = model.split('-').next().unwrap_or(model);
-    if base.starts_with("qwen3:") {
+    let other = if base.starts_with("qwen3:") {
         format!("The same size without that: ollama pull {base}-instruct")
     } else {
         "An \"instruct\" version answers sooner.".into()
-    }
+    };
+    Some(format!("{model} {how}. {other}"))
 }
 
 fn as_json(agent: &Agent, t: &Turn) -> serde_json::Value {
@@ -462,8 +490,8 @@ async fn status(shared: &Shared, llm: &Llm, cwd: &Path) -> Result<ExitCode, Stri
     if speed.read > 0.0 {
         say!("speed      reads {:.0} and writes {:.1} tokens a second", speed.read, speed.write);
     }
-    if llm.only_thinks().await {
-        say!("           it always reasons at length first. {}", faster(&llm.ep.model));
+    if let Some(s) = slowed(llm).await {
+        say!("           {s}");
     }
     say!("memory     {} free of {}; sahayak uses {} MB", gb(free), gb(total), sys::own_peak() / 1_048_576);
     let extra = config::ollama_extra(&llm.ep.url).await;

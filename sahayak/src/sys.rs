@@ -118,6 +118,22 @@ pub fn tree_mem(root: u32) -> u64 {
     }
 }
 
+/// Ends a helper when Sahayak ends, however that happens. A forgotten browser would keep hundreds
+/// of megabytes.
+/// shortcut: Linux only, and not what the helper itself started. Windows has job objects for this.
+pub fn ends_with_us(cmd: &mut tokio::process::Command) {
+    #[cfg(target_os = "linux")]
+    // SAFETY: between fork and exec this makes one system call and nothing else.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            Ok(())
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cmd;
+}
+
 pub fn cpu() -> String {
     #[cfg(target_os = "linux")]
     {

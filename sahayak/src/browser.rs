@@ -84,6 +84,7 @@ impl Browser {
                 cmd.arg("--no-sandbox");
             }
         }
+        crate::sys::ends_with_us(&mut cmd);
         let mut child = cmd.arg("about:blank").spawn().map_err(|e| format!("can't start the browser: {e}"))?;
 
         let mut address = None;

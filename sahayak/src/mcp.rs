@@ -332,6 +332,7 @@ fn start(cmd: &str, spec: &ServerSpec) -> Result<Stdio_, String> {
     }
     #[cfg(unix)]
     c.process_group(0); // Ctrl-C stops our task, not the server
+    crate::sys::ends_with_us(&mut c);
     let mut child = c.spawn().map_err(|e| format!("can't start \"{cmd}\": {e}"))?;
     let (Some(input), Some(out), Some(err)) = (child.stdin.take(), child.stdout.take(), child.stderr.take()) else {
         return Err("can't talk to the server".into());

@@ -83,15 +83,14 @@ const HARMLESS: &[&str] = &[
     "sleep", "expr", "jq", "sensors", "arch", "comm", "join", "paste", "tty", "lsof", "vmstat", "iostat", "zcat", "eza",
 ];
 
-/// PowerShell knows some Linux names too, and models use them. `sort` is missing because it is
-/// another program in `cmd /c`, one that can write files.
+/// PowerShell knows some Linux names too, and models use them.
 const HARMLESS_WINDOWS: &[&str] = &[
-    "ls", "cat", "type", "gc", "gci", "pwd", "gl", "echo", "ps", "select", "sls", "measure", "diff", "compare-object", "ft",
-    "fl", "hostname", "whoami", "netstat", "dir", "ver", "systeminfo", "ipconfig", "tasklist", "where", "findstr", "more",
-    "get-childitem", "get-content", "get-location", "get-process", "get-service", "get-date", "get-item", "get-itemproperty",
-    "get-computerinfo", "get-ciminstance", "get-volume", "get-nettcpconnection", "get-netipaddress", "test-path",
-    "select-string", "select-object", "sort-object", "measure-object", "format-table", "format-list", "out-string",
-    "write-output", "get-filehash", "resolve-path", "get-command",
+    "ls", "cat", "type", "gc", "gci", "pwd", "gl", "echo", "select", "sls", "measure", "diff", "compare-object", "ft", "fl",
+    "whoami", "netstat", "dir", "ver", "systeminfo", "ipconfig", "tasklist", "where", "findstr", "more", "get-childitem",
+    "get-content", "get-location", "get-process", "get-service", "get-date", "get-item", "get-itemproperty", "get-computerinfo",
+    "get-ciminstance", "get-volume", "get-nettcpconnection", "get-netipaddress", "test-path", "select-string", "select-object",
+    "sort-object", "measure-object", "format-table", "format-list", "out-string", "write-output", "get-filehash", "resolve-path",
+    "get-command",
 ];
 
 /// In front of a word that the shell replaces with something else, such as `$x` or `*`.
@@ -432,7 +431,7 @@ fn only_looks(name: &str, args: &[String]) -> bool {
             !args.iter().any(|a| ["system", "getline", "|", ">", "@"].iter().any(|w| a.contains(w)))
                 && args.iter().filter(|a| a.starts_with('-')).all(|a| a.starts_with("-F") || a == "-v")
         }
-        "sort" => !short("oT") && !starts(&["--o", "--co", "--te"]),
+        "sort" => !short("oT") && !starts(&["--o", "--co", "--te"]) && !(cfg!(windows) && starts(&["/"])),
         "tree" => !short("oR") && !starts(&["--ou"]),
         "uniq" | "xxd" => files <= 1 && !args.iter().any(|a| a.contains(['*', '?', '[', '{', '$'])),
         "file" => !short("Cm") && !starts(&["--compile", "--magic"]),

@@ -4,6 +4,7 @@ gemini.py COMMAND... starts a translator for the server at $URL and runs the com
 pointing to the translator. It needs about 20 MB, which count as RAM of the harness.
 """
 
+import concurrent.futures
 import http.server
 import json
 import os
@@ -101,15 +102,29 @@ class Translator(http.server.BaseHTTPRequestHandler):
             return self.reply(200, {"totalTokens": len(raw) // 4})
         ask = json.dumps(to_openai(json.loads(raw or b"{}"))).encode()
         request = urllib.request.Request(URL + "/v1/chat/completions", ask, {"content-type": "application/json"})
-        try:
-            up = urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=7200)
-        except urllib.error.HTTPError as e:
-            why = e.read().decode("utf-8", "replace")[:800]
-            return self.reply(e.code, {"error": {"code": e.code, "message": why, "status": "INVALID_ARGUMENT"}})
-        self.answer(up, stream="stream" in self.path)
+        with concurrent.futures.ThreadPoolExecutor(1) as other:
+            coming = other.submit(urllib.request.build_opener(urllib.request.ProxyHandler({})).open, request, timeout=7200)
+            stream, started = "stream" in self.path, False
+            while concurrent.futures.wait([coming], timeout=30).not_done:
+                # A model that is still reading. Google's servers never take that long to begin, so
+                # the harness would give up without a sign of life.
+                if stream and not started:
+                    self.start(200, "text/event-stream")
+                    started = True
+                if stream:
+                    empty = {"candidates": [{"index": 0, "content": {"role": "model", "parts": [{"text": ""}]}}]}
+                    self.wfile.write(b"data: " + json.dumps(empty).encode() + b"\r\n\r\n")
+                    self.wfile.flush()
+            try:
+                up = coming.result()
+            except urllib.error.HTTPError as e:
+                why = e.read().decode("utf-8", "replace")[:800]
+                return self.reply(e.code, {"error": {"code": e.code, "message": why, "status": "INVALID_ARGUMENT"}})
+        if not started:
+            self.start(200, "text/event-stream" if stream else "application/json")
+        self.answer(up, stream)
 
     def answer(self, up, stream):
-        self.start(200, "text/event-stream" if stream else "application/json")
         said, calls, use, why = [], {}, {}, "STOP"
 
         def send(parts, last=False):

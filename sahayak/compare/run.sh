@@ -3,7 +3,9 @@
 # $PROMPT, $MODEL and $URL come from there, the current folder is the job's, the answer goes to
 # stdout. Every harness may do everything without asking, has a home of its own and sees nothing
 # else of this computer's settings. Unless a comment says otherwise, it is set up as described on
-# https://docs.ollama.com/integrations, which also asks for a window of 64k tokens.
+# https://docs.ollama.com/integrations, which also asks for a window of 64k tokens. On top of that
+# come settings for more patience: a slow computer can need more than their usual one to five
+# minutes for the first word, and giving up means that it starts all over.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 name=$1
@@ -19,7 +21,7 @@ opencode_settings() {
   mkdir -p "$home/.config/opencode"
   cat > "$home/.config/opencode/opencode.json" <<T
 {"\$schema": "https://opencode.ai/config.json", "autoupdate": false, "share": "disabled",
- "provider": {"ollama": {"npm": "@ai-sdk/openai-compatible", "name": "Ollama", "options": {"baseURL": "$URL/v1"},
+ "provider": {"ollama": {"npm": "@ai-sdk/openai-compatible", "name": "Ollama", "options": {"baseURL": "$URL/v1", "timeout": 1800000, "headerTimeout": 1800000, "chunkTimeout": 1800000},
   "models": {"$MODEL": {"name": "$MODEL", "limit": {"context": $window, "output": 8192}}}}}}
 T
 }
@@ -39,6 +41,7 @@ web_search = "disabled"
 name = "Ollama"
 base_url = "$URL/v1/"
 wire_api = "responses"
+stream_idle_timeout_ms = 1800000
 T
     clean codex exec --skip-git-repo-check --dangerously-bypass-approvals-and-sandbox "$PROMPT"
     ;;
@@ -46,6 +49,7 @@ T
     # It takes unknown models for ones with a million tokens unless it is told otherwise.
     clean ANTHROPIC_BASE_URL="$URL" ANTHROPIC_AUTH_TOKEN=ollama ANTHROPIC_API_KEY= IS_SANDBOX=1 \
       CLAUDE_CODE_MAX_CONTEXT_TOKENS=$window CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
+      API_TIMEOUT_MS=1800000 API_FORCE_IDLE_TIMEOUT=0 CLAUDE_ENABLE_STREAM_WATCHDOG=0 CLAUDE_ENABLE_BYTE_WATCHDOG=0 \
       claude -p "$PROMPT" --model "$MODEL" --dangerously-skip-permissions
     ;;
   dsh)
@@ -77,7 +81,7 @@ model:
   context_length: $window
   ollama_num_ctx: $window
 T
-    clean HERMES_HOME="$home/.hermes" HERMES_YOLO_MODE=1 hermes -z "$PROMPT"
+    clean HERMES_HOME="$home/.hermes" HERMES_YOLO_MODE=1 HERMES_LOCAL_STREAM_STALE_TIMEOUT=1800 hermes -z "$PROMPT"
     ;;
   # These two only speak Google's API, so gemini.py translates between them and the model server.
   gemini | antigravity)
@@ -85,7 +89,7 @@ T
     if [ "$name" = gemini ]; then
       mkdir -p "$home/.gemini"
       echo '{"security": {"auth": {"selectedType": "gemini-api-key"}}, "privacy": {"usageStatisticsEnabled": false},
-             "general": {"disableAutoUpdate": true}}' > "$home/.gemini/settings.json"
+             "general": {"disableAutoUpdate": true}, "model": {"requestTimeoutMs": 1800000}}' > "$home/.gemini/settings.json"
       clean GEMINI_API_KEY=local GOOGLE_GEMINI_BASE_URL="$URL" GEMINI_TELEMETRY_ENABLED=false \
         gemini -m "$MODEL" --yolo --skip-trust -p "$PROMPT"
     fi

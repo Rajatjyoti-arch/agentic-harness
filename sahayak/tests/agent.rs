@@ -510,6 +510,43 @@ fn stopping_stops_the_command_too() {
     });
 }
 
+/// As when the window is closed in the middle of something.
+#[test]
+#[cfg(target_os = "linux")]
+fn nothing_goes_on_after_a_kill() {
+    on(async {
+        // Without a chance to clean up, only what it started itself ends.
+        for (signal, ends) in [(libc::SIGTERM, 2), (libc::SIGKILL, 1)] {
+            let w = World::new(Mode::Full, 8192, vec![run("sleep 9 & echo $$ $! > pids; wait; touch late")]).await;
+            let cfg = Config { model: Some(w.llm.ep.clone()), ..Config::default() };
+            sahayak::config::save_json(&w.home.join("config.json"), &cfg).unwrap();
+            let mut p = tokio::process::Command::new(env!("CARGO_BIN_EXE_sahayak"))
+                .args(["-p", "wait", "--mode", "full"])
+                .env("SAHAYAK_HOME", &w.home)
+                .current_dir(&w.dir)
+                .spawn()
+                .unwrap();
+            let begin = Instant::now();
+            let pids = loop {
+                let text = std::fs::read_to_string(w.dir.join("pids")).unwrap_or_default();
+                if text.ends_with('\n') {
+                    break text;
+                }
+                assert!(begin.elapsed() < Duration::from_secs(5), "the command starts");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+            // SAFETY: a plain signal to our own child, which is not waited for yet.
+            unsafe { libc::kill(p.id().unwrap() as i32, signal) };
+            p.wait().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            for pid in pids.split_whitespace().take(ends) {
+                let state = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+                assert!(state.is_empty() || state.contains(") Z "), "goes on after signal {signal}: {state}");
+            }
+        }
+    });
+}
+
 /// A page can tell the model to send away what it knows, or to press buttons on the router.
 #[test]
 fn a_page_cannot_send_the_model_anywhere_it_likes() {

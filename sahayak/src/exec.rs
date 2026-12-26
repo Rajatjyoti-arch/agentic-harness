@@ -274,6 +274,7 @@ fn build(job: &Job<'_>) -> Command {
     if !job.attached {
         cmd.process_group(0); // so a timeout can stop the whole family
     }
+    crate::sys::ends_with_us(&mut cmd);
     cmd
 }
 

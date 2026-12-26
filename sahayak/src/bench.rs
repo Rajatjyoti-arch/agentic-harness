@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 pub struct Request {
@@ -50,7 +50,7 @@ pub async fn request(s: &mut TcpStream) -> Option<Request> {
     Some(Request { method, path, headers, body })
 }
 
-pub async fn respond(s: &mut TcpStream, status: &str, kind: &str, body: &str) {
+pub async fn respond(s: &mut (impl AsyncWrite + Unpin), status: &str, kind: &str, body: &str) {
     let head =
         format!("HTTP/1.1 {status}\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
     let _ = s.write_all(head.as_bytes()).await;
@@ -61,12 +61,17 @@ pub async fn respond(s: &mut TcpStream, status: &str, kind: &str, body: &str) {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Tally {
     pub calls: usize,
+    /// Calls without a full reply, mostly because the harness lost patience. The server says
+    /// nothing about them, so what it read for them is missing below.
+    pub lost: usize,
     pub prompt: usize,
     pub cached: usize,
     pub output: usize,
     /// Waiting time until each reply began, added up.
     pub first_ms: u64,
+    /// The first with tools in it. Some start with a small one that only asks for a title.
     pub first_prompt: usize,
+    tools_seen: bool,
 }
 
 /// Finds token counts anywhere in a reply: read, of those cached, written. The names differ
@@ -116,13 +121,12 @@ async fn pass(mut s: TcpStream, http: reqwest::Client, to: String, tally: Rc<Ref
         && ["/chat", "/generate", "/completions", "/messages", "/responses"]
             .iter()
             .any(|p| r.path.split('?').next().unwrap_or("").ends_with(p));
+    let mut v: Value = if chat { serde_json::from_slice(&r.body).unwrap_or_default() } else { Value::Null };
+    let tools = v["tools"].as_array().is_some_and(|t| !t.is_empty());
     // OpenAI-style streams leave the token counts out unless asked. Ask, and take our extra
     // event out again so the harness sees what it would have seen without the meter.
     let mut added = false;
-    if r.path.ends_with("/chat/completions")
-        && let Ok(mut v) = serde_json::from_slice::<Value>(&r.body)
-        && v["stream"] == json!(true)
-        && v["stream_options"]["include_usage"] != json!(true)
+    if r.path.ends_with("/chat/completions") && v["stream"] == json!(true) && v["stream_options"]["include_usage"] != json!(true)
     {
         v["stream_options"] = json!({"include_usage": true});
         r.body = v.to_string().into_bytes();
@@ -136,52 +140,70 @@ async fn pass(mut s: TcpStream, http: reqwest::Client, to: String, tally: Rc<Ref
             out = out.header(k, v);
         }
     }
-    let mut resp = match out.body(r.body).send().await {
-        Ok(resp) => resp,
-        Err(e) => return respond(&mut s, "502 Bad Gateway", "text/plain", &e.to_string()).await,
+    let (mut from, mut s) = s.split();
+    let (mut first, mut t) = (None, [0; 3]);
+    let answer = async {
+        let mut resp = match out.body(r.body).send().await {
+            Ok(resp) => resp,
+            Err(e) => return respond(&mut s, "502 Bad Gateway", "text/plain", &e.to_string()).await,
+        };
+        let mut head = format!("HTTP/1.1 {}\r\nconnection: close\r\n", resp.status());
+        for (k, v) in resp.headers() {
+            if !matches!(k.as_str(), "transfer-encoding" | "content-length" | "connection") {
+                head.push_str(&format!("{k}: {}\r\n", v.to_str().unwrap_or("")));
+            }
+        }
+        head.push_str("\r\n");
+        if s.write_all(head.as_bytes()).await.is_err() {
+            return;
+        }
+        let mut line = Vec::new();
+        while let Ok(Some(chunk)) = resp.chunk().await {
+            // llama.cpp reports how far it has read before there is a word.
+            if !chunk.windows(15).any(|w| w == b"prompt_progress") {
+                first.get_or_insert_with(|| begin.elapsed().as_millis() as u64);
+            }
+            if !chat {
+                if s.write_all(&chunk).await.is_err() {
+                    return;
+                }
+                continue;
+            }
+            line.extend_from_slice(&chunk);
+            while let Some(i) = line.iter().position(|b| *b == b'\n') {
+                let l: Vec<u8> = line.drain(..=i).collect();
+                let v = event(&l);
+                usage(&v, &mut t);
+                let ours = added && v["choices"].as_array().is_some_and(Vec::is_empty) && v["usage"].is_object();
+                if !ours && s.write_all(&l).await.is_err() {
+                    return;
+                }
+            }
+        }
+        usage(&event(&line), &mut t);
+        let _ = s.write_all(&line).await;
     };
-    let mut head = format!("HTTP/1.1 {}\r\nconnection: close\r\n", resp.status());
-    for (k, v) in resp.headers() {
-        if !matches!(k.as_str(), "transfer-encoding" | "content-length" | "connection") {
-            head.push_str(&format!("{k}: {}\r\n", v.to_str().unwrap_or("")));
-        }
+    let hung_up = async { while from.read(&mut [0; 64]).await.is_ok_and(|n| n > 0) {} };
+    // Dropping the answer tells the server, which would hear of it at once without us in between.
+    tokio::select! {
+        () = answer => {}
+        () = hung_up => {}
     }
-    head.push_str("\r\n");
-    if s.write_all(head.as_bytes()).await.is_err() {
-        return;
-    }
-    let (mut first, mut line, mut t) = (None, Vec::new(), [0; 3]);
-    while let Ok(Some(chunk)) = resp.chunk().await {
-        // llama.cpp reports how far it has read before there is a word.
-        if !chunk.windows(15).any(|w| w == b"prompt_progress") {
-            first.get_or_insert_with(|| begin.elapsed().as_millis() as u64);
-        }
-        if !chat {
-            if s.write_all(&chunk).await.is_err() {
-                return;
-            }
-            continue;
-        }
-        line.extend_from_slice(&chunk);
-        while let Some(i) = line.iter().position(|b| *b == b'\n') {
-            let l: Vec<u8> = line.drain(..=i).collect();
-            let v = event(&l);
-            usage(&v, &mut t);
-            let ours = added && v["choices"].as_array().is_some_and(Vec::is_empty) && v["usage"].is_object();
-            if !ours && s.write_all(&l).await.is_err() {
-                return; // the harness hung up, and dropping `resp` tells the server
-            }
-        }
-    }
-    usage(&event(&line), &mut t);
-    let _ = s.write_all(&line).await;
     if !chat {
         return;
     }
     let first = first.unwrap_or(0);
     let mut a = tally.borrow_mut();
-    if a.calls == 0 {
+    if t == [0; 3] {
+        a.lost += 1;
+        if log {
+            println!("call without a full reply after {}", secs(begin.elapsed().as_millis() as u64));
+        }
+        return;
+    }
+    if a.calls == 0 || tools && !a.tools_seen {
         a.first_prompt = t[0];
+        a.tools_seen = tools;
     }
     a.calls += 1;
     a.prompt += t[0];
@@ -433,7 +455,7 @@ pub async fn run(o: &Options, root: &Path) -> Result<Vec<Value>, String> {
             let m = tally.borrow().clone();
             let (model, window) = crate::config::ollama_loaded(&o.server, &o.model).await;
             println!(
-                "  {:<11} {:<9} {:>7}  {:>2} calls  read {:>6} new + {:>6} cached  wrote {:>5}  first word {:>6}  {:>4} MB",
+                "  {:<11} {:<9} {:>7}  {:>2} calls{}  read {:>6} new + {:>6} cached  wrote {:>5}  first word {:>6}  {:>4} MB",
                 t.name,
                 if ok {
                     "ok"
@@ -448,6 +470,7 @@ pub async fn run(o: &Options, root: &Path) -> Result<Vec<Value>, String> {
                 },
                 secs(ms),
                 m.calls,
+                if m.lost > 0 { format!(" and {} lost", m.lost) } else { String::new() },
                 count(m.prompt - m.cached),
                 count(m.cached),
                 count(m.output),
@@ -456,7 +479,7 @@ pub async fn run(o: &Options, root: &Path) -> Result<Vec<Value>, String> {
             );
             rows.push(json!({
                 "harness": h.name, "task": t.name, "trap": t.trap, "ok": ok, "finished": ended, "ms": ms,
-                "calls": m.calls, "prompt": m.prompt, "cached": m.cached, "output": m.output,
+                "calls": m.calls, "lost": m.lost, "prompt": m.prompt, "cached": m.cached, "output": m.output,
                 "first_prompt": m.first_prompt, "first_ms": m.first_ms, "peak_bytes": peak,
                 "model_bytes": model, "window": window,
                 "answer": crate::text::head(&answer, 4000), "errors": crate::text::head(&errors, 2000),
@@ -579,10 +602,16 @@ mod tests {
         tokio::task::LocalSet::new().run_until(async {
             let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let server = format!("http://{}", l.local_addr().unwrap());
+            let stopped: Rc<RefCell<bool>> = Rc::default();
+            let noticed = stopped.clone();
             tokio::task::spawn_local(async move {
                 while let Ok((mut s, _)) = l.accept().await {
                     let r = request(&mut s).await.unwrap();
                     assert!(String::from_utf8_lossy(&r.body).contains("include_usage"));
+                    if String::from_utf8_lossy(&r.body).contains("slow") {
+                        *noticed.borrow_mut() = s.read(&mut [0; 9]).await.is_ok_and(|n| n == 0);
+                        continue;
+                    }
                     let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"hé\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":3}}\n\ndata: [DONE]\n\n";
                     respond(&mut s, "200 OK", "text/event-stream", sse).await;
                 }
@@ -593,6 +622,13 @@ mod tests {
             assert!(text.contains("hé") && text.contains("[DONE]") && !text.contains("usage"), "{text}");
             let t = tally.borrow().clone();
             assert_eq!((t.calls, t.prompt, t.output, t.first_prompt), (1, 50, 3, 50));
+
+            let impatient = reqwest::Client::builder().timeout(Duration::from_millis(200)).build().unwrap();
+            let body = r#"{"stream":true,"messages":["slow"]}"#;
+            assert!(impatient.post(format!("{url}/v1/chat/completions")).body(body).send().await.is_err());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(*stopped.borrow(), "the server hears of it");
+            assert_eq!((tally.borrow().calls, tally.borrow().lost), (1, 1));
         }).await;
     }
 
