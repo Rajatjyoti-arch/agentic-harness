@@ -30,4 +30,4 @@ there are any. All of them may do everything without asking, which Sahayak may n
   own adapter interface, in its smallest setting: eight sessions of OpenCode for every job.
 
 The workflow [`compare.yml`](../../.github/workflows/compare.yml) does all of this on GitHub's
-computers: push a tag such as `compare-1`.
+computers. It starts by hand, or when that file changes.

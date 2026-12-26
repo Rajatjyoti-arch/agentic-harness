@@ -1,11 +1,10 @@
 # Gives the same jobs to Sahayak and to another harness, both on the same runner with the same
-# local model. Takes hours, so it only starts by hand or with a tag: git tag compare-1. A tag with
-# "smoke" in it runs only the first job of each list.
+# local model. Takes hours, so it only starts by hand or when this file changes.
 name: compare
 on:
   workflow_dispatch:
   push:
-    tags: [compare-*]
+    paths: [.github/workflows/compare.yml]
 
 jobs:
   build:
@@ -26,12 +25,11 @@ jobs:
       fail-fast: false
       matrix:
         harness: [dsh, opencode, codex, claude, antigravity, gemini, hermes]
-        jobs: ["count,edit,sum,json,rename,log", "ports,page,no-file,dead-site,no-program"]
+        jobs: ["count", "ports"]
         minutes: [30]
         # Eight sessions for every job, so it gets more time and fewer jobs.
         include:
-          - { harness: harness2, jobs: "count,edit", minutes: 150 }
-          - { harness: harness2, jobs: "ports,no-file", minutes: 150 }
+          - { harness: harness2, jobs: "count", minutes: 150 }
     env:
       MODEL: qwen3:4b-instruct
       OLLAMA_HOST: 127.0.0.1:11434
@@ -74,10 +72,8 @@ jobs:
         run: sahayak/compare/setup.sh ${{ matrix.harness }}
       - name: Compare
         run: |
-          jobs=${{ matrix.jobs }}
-          case $GITHUB_REF_NAME in *smoke*) jobs=${jobs%%,*} ;; esac
           bin/sahayak bench --model "$MODEL" --url "http://$OLLAMA_HOST" --ctx 8192 \
-            --only "$jobs" --minutes ${{ matrix.minutes }} --out result.json \
+            --only "${{ matrix.jobs }}" --minutes ${{ matrix.minutes }} --out result.json \
             --with ${{ matrix.harness }}="$PWD/sahayak/compare/run.sh ${{ matrix.harness }}"
       - name: Show the details
         if: always()
