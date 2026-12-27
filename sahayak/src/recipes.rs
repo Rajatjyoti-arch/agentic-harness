@@ -73,7 +73,11 @@ fn quoted(s: &str) -> Option<&str> {
 }
 
 /// Those that fit a request, and the folder it is about.
+/// shortcut: none for PowerShell; write them once small models are measured on Windows.
 pub fn fit(request: &str, folder: Option<&str>) -> String {
+    if cfg!(windows) {
+        return String::new();
+    }
     let words: Vec<&str> = request.split_whitespace().map(bare).collect();
     let said = format!(" {} ", words.join(" ").to_lowercase());
     let pattern = words.iter().find(|w| w.starts_with('*') && w.len() > 2 && !w.contains(['/', '\'']));

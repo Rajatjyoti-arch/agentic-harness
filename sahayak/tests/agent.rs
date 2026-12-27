@@ -40,8 +40,8 @@ fn cut(mut reply: Value) -> Value {
     reply
 }
 
-/// The name of a model that has learned to write its calls as text.
-const WRITES_CALLS: &str = "writes-calls";
+/// The name of a model that the server gives no tools.
+const NO_TOOLS: &str = "without-tools";
 
 struct World {
     home: PathBuf,
@@ -79,13 +79,15 @@ impl World {
                     continue;
                 }
                 if r.path != "/api/chat" {
-                    // What the real models that can do this have in their template.
-                    let writes = String::from_utf8_lossy(&r.body).contains(WRITES_CALLS);
-                    let about = if writes { json!({"template": "\"arguments\": <args-json-object>"}) } else { json!({}) };
-                    respond(&mut s, "200 OK", "application/json", &about.to_string()).await;
+                    respond(&mut s, "200 OK", "application/json", "{}").await;
                     continue;
                 }
                 let body: Value = serde_json::from_slice(&r.body).unwrap();
+                if body["model"] == NO_TOOLS && !body["tools"].is_null() {
+                    let why = json!({"error": format!("{NO_TOOLS} does not support tools")}).to_string();
+                    respond(&mut s, "400 Bad Request", "application/json", &why).await;
+                    continue;
+                }
                 let tokens = r.body.len() / 4;
                 let n = log.borrow().len();
                 log.borrow_mut().push(body);
@@ -201,7 +203,7 @@ fn does_a_task_and_only_ever_adds_to_the_prompt() {
         let mut a = w.agent();
         let t = a.turn(COUNT).await.unwrap();
         assert!(clean(&t), "{:?}", t.problems);
-        assert_eq!((t.answer.as_str(), t.receipts.len(), t.calls), ("There are 3 .txt files.", 1, 2));
+        assert_eq!((t.answer.as_str(), t.receipts.len(), t.calls), ("There are 3 .txt files.", 2, 2));
         // An answer from what is already known needs no new run.
         assert!(clean(&a.turn("which ones?").await.unwrap()));
         for n in 1..w.prompts() {
@@ -217,19 +219,41 @@ fn does_a_task_and_only_ever_adds_to_the_prompt() {
 #[test]
 fn an_answer_without_evidence_is_sent_back_once() {
     on(async {
-        let w = World::new(Mode::Ask, 8192, vec![say("There are 12 .txt files."), run("ls *.txt"), say("There is 1 .txt file.")])
-            .await;
-        let w = w.with(&[("a.txt", "1")]);
-        let t = w.agent().turn(COUNT).await.unwrap();
+        let script = vec![say("There are 12 processes running."), run("echo 240"), say("There are 240 processes running.")];
+        let w = World::new(Mode::Ask, 8192, script).await;
+        let t = w.agent().turn("how many processes are running?").await.unwrap();
         assert!(clean(&t) && t.corrected, "{:?}", t.problems);
         assert!(w.msgs(1).last().unwrap()["content"].as_str().unwrap().contains("without using a tool"));
 
-        let w = World::new(Mode::Ask, 8192, vec![say("There are 12 .txt files.")]).await;
+        let w = World::new(Mode::Ask, 8192, vec![say("There are 12 processes running.")]).await;
         let mut a = w.agent();
-        let t = a.turn(COUNT).await.unwrap();
+        let t = a.turn("how many processes are running?").await.unwrap();
         assert_eq!((t.problems, t.calls), (vec![Problem::NothingRan], 2), "once, and then the user is told");
         // What was made up here must not count as known afterwards.
-        assert_eq!(a.turn("how many .txt files did you find in this folder?").await.unwrap().problems, vec![Problem::NothingRan]);
+        assert_eq!(a.turn("how many processes did you find?").await.unwrap().problems, vec![Problem::NothingRan]);
+    });
+}
+
+#[test]
+fn a_small_folder_is_listed_before_the_model_asks() {
+    on(async {
+        let day = sys::today()[8..].to_string();
+        let script = vec![say(&format!("There are {day} .txt files.")), say("There are 2 .txt files.")];
+        let w = World::new(Mode::Ask, 8192, script.clone()).await.with(&[("a.txt", ""), ("sub/b.txt", ""), (".git/HEAD", "")]);
+        let t = w.agent().turn(COUNT).await.unwrap();
+        assert!(clean(&t) && t.calls == 2 && t.corrected, "today's date is no evidence: {:?}", t.problems);
+        let told = w.msgs(0).last().unwrap()["content"].as_str().unwrap().to_string();
+        assert!(told.contains("b.txt") && !told.contains("HEAD"), "{told}");
+        // Not what needs a yes, and not much.
+        let w = World::new(Mode::Ask, 8192, script).await.with(&[(".ssh/id_rsa", "")]);
+        w.agent().turn("how many files are in .ssh?").await.unwrap();
+        assert!(w.msgs(0).last().unwrap()["role"] == "user" && !w.last().contains("id_rsa"), "{}", w.last());
+        let many: Vec<(String, &str)> = (0..40).map(|n| (format!("sub/{n}.txt"), "")).collect();
+        let w = World::new(Mode::Ask, 8192, vec![say("There are 40.")]).await;
+        let w = w.with(&many.iter().map(|(f, t)| (f.as_str(), *t)).collect::<Vec<_>>());
+        w.agent().turn(COUNT).await.unwrap();
+        let told = w.msgs(0).last().unwrap()["content"].as_str().unwrap().to_string();
+        assert!(told.contains("This folder has 40 more files inside sub/ (40).\n"), "{told}");
     });
 }
 
@@ -296,9 +320,15 @@ fn a_comma_that_became_a_bar_is_put_right() {
         assert_eq!(sum(&w), "a, b = line.split(\",\")\nt += float(b)\n");
         assert!(!w.msgs(1)[2].to_string().contains('|'), "it would copy that");
         let write = call("write", json!({"path": "sum.py", "content": "a, b = line.split(\"|\")"}));
-        let w = World::new(Mode::Auto, 8192, vec![write, say("It splits at | now.")]).await.with(&files);
-        w.agent().turn("split at | in sum.py").await.unwrap();
-        assert_eq!(sum(&w), "a, b = line.split(\"|\")\n");
+        for (script, request) in [
+            (vec![write.clone(), say("It splits at | now.")], "split at | in sum.py"),
+            // Or the file that it has to read is like that.
+            (vec![run("echo 'tea|20'"), write, say("sum.py reads it now.")], "sum.py can't read prices.txt, change it"),
+        ] {
+            let w = World::new(Mode::Auto, 8192, script).await.with(&files);
+            w.agent().turn(request).await.unwrap();
+            assert_eq!(sum(&w), "a, b = line.split(\"|\")\n");
+        }
     });
 }
 
@@ -450,12 +480,8 @@ fn copies_stay_out_of_the_conversation() {
     });
 }
 
-/// What Ollama would only pass on when it is complete, and not at all if it is wrong.
 #[test]
-fn calls_can_be_read_while_they_are_written() {
-    if !std::env::var("SAHAYAK_TRY").is_ok_and(|e| e.contains("text")) {
-        return;
-    }
+fn a_model_without_tools_writes_its_calls_as_text() {
     on(async {
         let call = |name: &str, args: &str| format!("<tool_call>\n{{\"name\": \"{name}\", \"arguments\": {args}}}\n</tool_call>");
         let endless =
@@ -467,7 +493,7 @@ fn calls_can_be_read_while_they_are_written() {
             say("a.txt says hi."),
         ];
         let mut w = World::new(Mode::Auto, 8192, script).await;
-        w.llm = Rc::new(Llm::new(Endpoint { model: WRITES_CALLS.into(), ..w.llm.ep.clone() }));
+        w.llm = Rc::new(Llm::new(Endpoint { model: NO_TOOLS.into(), ..w.llm.ep.clone() }));
         let t = w.agent().turn("Put hi into a.txt and show it").await.unwrap();
         assert!(clean(&t) && w.prompts() == 4, "{} {:?}", w.prompts(), t.problems);
         assert_eq!(std::fs::read_to_string(w.dir.join("a.txt")).unwrap(), "hi\n");
@@ -960,7 +986,7 @@ fn what_does_not_work_is_tried_first_and_after_each_change() {
 #[test]
 fn starts_over_when_the_tests_keep_failing() {
     on(async {
-        if sys::which("python3").is_none() || !exec::sandbox_available() || std::env::var("SAHAYAK_TRY").is_err() {
+        if sys::which("python3").is_none() || !exec::sandbox_available() {
             eprintln!("skipped: no Python or no sandbox here");
             return;
         }
@@ -997,7 +1023,7 @@ fn what_worked_is_repeated_without_the_model_and_with_fresh_results() {
         std::fs::write(w.dir.join("b.txt"), "").unwrap();
         let t = w.agent().turn("How many .txt files are in this folder").await.unwrap();
         assert!(clean(&t) && t.replayed, "{:?}", t.problems);
-        assert_eq!((t.calls, t.receipts.len(), w.last().contains("b.txt")), (1, 1, true), "{}", w.last());
+        assert_eq!((t.calls, t.receipts.len(), w.last().contains("b.txt")), (1, 2, true), "{}", w.last());
         // A complaint makes it forget.
         let mut a = w.agent();
         a.turn(COUNT).await.unwrap();

@@ -48,6 +48,18 @@ fn limited(command: String) -> String {
     if cfg!(target_os = "linux") && !verify::is_test(&command, None) { LIMIT.to_string() + &command } else { command }
 }
 
+/// A command that shows all there is in a folder, unless that is much. A slow computer reads a line
+/// of it in half a second, and needs ten to ask for it.
+fn list_all(name: &str, folder: &Path) -> Option<String> {
+    let (all, _) = files::walk(folder, 20_000, Duration::from_millis(300))?;
+    let (git, rest): (Vec<_>, Vec<_>) = all.keys().partition(|p| p.components().any(|c| c.as_os_str() == ".git"));
+    (1..=30).contains(&rest.len()).then(|| match (cfg!(windows), git.is_empty()) {
+        (true, _) => format!("Get-ChildItem -Recurse -Name {name}"),
+        (_, true) => format!("find {name}"),
+        _ => format!("find {name} -not -path '*/.git/*'"),
+    })
+}
+
 fn failed(why: impl Into<String>) -> Did {
     Did { ok: false, looks: true, content: false, out: why.into(), ms: 0 }
 }
@@ -62,22 +74,31 @@ impl From<Result<String, String>> for Did {
 }
 
 impl Agent {
-    /// What doesn't work is tried first, so that the model sees how it fails.
-    /// Otherwise: what there is in the folder that a request is about, if that isn't much. Small models
-    /// look into a folder with `ls` and forget what is below it, and they go on with the command they see.
-    pub(super) fn first_steps(&self, request: &str, broken: Option<String>) -> Vec<Call> {
-        let experiment = std::env::var("SAHAYAK_TRY").unwrap_or_default();
+    /// What the model doesn't have to find out by itself: a command that comes first, and a hint.
+    pub(super) fn begin(&self, request: &str, broken: Option<String>) -> (Option<Call>, String) {
+        let step = |command: String| Call { id: String::new(), name: "run".into(), args: json!({"command": command}) };
+        // It has to see how it fails.
         if let Some(command) = broken.map(limited).filter(|c| self.may_run_alone(c)) {
-            return vec![Call { id: String::new(), name: "run".into(), args: json!({"command": command}) }];
+            return (Some(step(command)), String::new());
         }
-        let folder = self.about(request).filter(|_| experiment.contains("tree") && !verify::wants_tests(request));
-        let small = |f: &&str| files::walk(&files::resolve(&self.cwd, f), 60, Duration::from_millis(300)).is_some();
-        let list = |f: &str| Call { id: String::new(), name: "run".into(), args: json!({"command": format!("find {f}")}) };
-        folder.filter(small).map(list).into_iter().collect()
+        // Small models look into a folder with `ls` and forget what is below it, and they go on with
+        // the command that they see.
+        let Some(name) = self.about(request).filter(|f| self.may_run_alone(&format!("ls {f}"))) else {
+            return (None, String::new());
+        };
+        let folder = files::resolve(&self.cwd, name);
+        if let Some(command) = list_all(name, &folder) {
+            return (Some(step(command)), String::new());
+        }
+        let place = if name == "." { "This folder" } else { name };
+        (None, files::deeper(&folder).map_or(String::new(), |more| format!("{place} has {more}.\n")))
     }
 
-    /// The folder that a request is about, as it is named there.
-    fn about<'a>(&self, request: &'a str) -> Option<&'a str> {
+    /// The folder that a request is about, as it is named there. With tests it is about those.
+    pub(super) fn about<'a>(&self, request: &'a str) -> Option<&'a str> {
+        if verify::wants_tests(request) {
+            return None;
+        }
         let words: Vec<&str> = request.split_whitespace().map(bare).collect();
         let about = ["file", "files", "folder", "folders", "directory", "directories"];
         // "docs" may be a word like any other, but "in docs" and "the docs folder" name it.
@@ -95,22 +116,6 @@ impl Agent {
             [] if words.iter().any(|w| about.contains(&w.to_lowercase().as_str())) => Some("."),
             _ => None,
         }
-    }
-
-    /// Small models look into a folder with `ls` and forget what is below it.
-    pub(super) fn where_files_are(&self, request: &str) -> String {
-        let experiment = std::env::var("SAHAYAK_TRY").unwrap_or_default();
-        let mut told = String::new();
-        if experiment.contains("where")
-            && let Some(folder) = self.about(request)
-            && let Some(more) = files::deeper(&files::resolve(&self.cwd, folder))
-        {
-            told = format!("{} has {more}.\n", if folder == "." { "This folder" } else { folder });
-        }
-        if experiment.contains("recipes") && cfg!(unix) && !verify::wants_tests(request) {
-            told += &crate::recipes::fit(request, self.about(request));
-        }
-        told
     }
 
     /// Whether these calls make no difference: they have been made before and nothing has changed
@@ -177,7 +182,7 @@ impl Agent {
         if run.start.is_none() && run.changes > changes && run.failed > failed {
             (run.start, run.failed) = (start, 1);
         }
-        if run.failed > 2 && run.fresh < 3 && std::env::var("SAHAYAK_TRY").is_ok_and(|e| e.contains("fresh")) {
+        if run.failed > 2 && run.fresh < 3 {
             self.start_over(run);
         }
         all_ok
@@ -215,12 +220,7 @@ impl Agent {
         if begin.elapsed() > Duration::from_secs(20) {
             run.slow = true;
         }
-        let hint = if run.failed > 0 && std::env::var("SAHAYAK_TRY").is_ok_and(|e| e.contains("edit")) {
-            "\nChange only the lines that are wrong, with edit."
-        } else {
-            ""
-        };
-        format!("\n\nThen `{command}` ran by itself:\n{text}{hint}")
+        format!("\n\nThen `{command}` ran by itself:\n{text}")
     }
 
     /// Whether a command needs no yes. Asking for one after every change would be a nuisance.
@@ -385,9 +385,13 @@ impl Agent {
         {
             args["content"] = lines.into();
         }
+        // Where a bar has come up, it may be meant.
+        let heard = |m: &Msg| match m {
+            Msg::Tool { text, .. } => text.replace("||", "").contains('|'),
+            m => m.request().is_some_and(|r| r.contains('|') || r.contains("pipe")),
+        };
         if matches!(def.name.as_str(), "write" | "edit")
-            // Then the user may want just that.
-            && !self.last_request.contains('|') && !self.last_request.contains("pipe")
+            && !self.msgs.iter().any(heard)
             && let Some(file) = args["path"].as_str().and_then(|p| std::fs::read_to_string(files::resolve(&self.cwd, p)).ok())
         {
             for part in ["content", "old", "new"] {

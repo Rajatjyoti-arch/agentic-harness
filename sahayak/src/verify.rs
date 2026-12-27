@@ -805,7 +805,8 @@ fn day(date: &str) -> Option<i64> {
 }
 
 impl Evidence {
-    fn new(parts: &[&str], outs: &[&str], request: &str) -> Self {
+    /// Lines with `no_number` don't count for numbers.
+    fn new(parts: &[&str], outs: &[&str], request: &str, no_number: &dyn Fn(&str) -> bool) -> Self {
         let (mut low, mut asked) = (String::new(), 0);
         for p in parts.iter().chain(outs) {
             low.push_str(&p.to_lowercase().replace("\\\\", "/").replace('\\', "/"));
@@ -814,7 +815,7 @@ impl Evidence {
                 asked = low.len();
             }
         }
-        let nums = scan::numbers(&low);
+        let nums = scan::numbers(&low.lines().filter(|l| !no_number(l)).collect::<Vec<_>>().join("\n"));
         let wanted = keywords(request);
         let (mut counts, mut sums) = (HashSet::new(), Vec::new());
         for o in outs {
@@ -1035,6 +1036,9 @@ pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) ->
     let (prose, blocks) = split_code(answer);
     let low_request = request.to_lowercase();
     let asked_for = words(&low_request);
+    let about_date = asked_for.iter().any(|w| ["date", "day", "today", "month", "year"].contains(w));
+    // The 12 of today's date, or of a folder called "unit-12", shows no number.
+    let no_number = |l: &str| l.starts_with("folder: ") || l.starts_with("date: ") && !about_date;
     let changing = |words: &[&str]| words.iter().any(|w| CHANGES.contains(w) || REPAIRS.contains(w));
     // Who only asks what is wrong with a file doesn't want it changed yet.
     let asks = request.trim_end().ends_with('?') && !changing(&asked_for);
@@ -1054,18 +1058,14 @@ pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) ->
     if proofs.is_empty() {
         let facts: Vec<_> = scan::facts(&prose).into_iter().filter(|f| f.kind != Kind::Quoted).collect();
         let all_in = |known: &[&str]| {
-            let ev = Evidence::new(known, &[], "");
+            let ev = Evidence::new(known, &[], "", &no_number);
             facts.iter().all(|f| if f.kind == Kind::Num { ev.has_number(&f.text, "", false) } else { ev.has(f.kind, &f.text) })
         };
         // Something an earlier run showed needs no new run, unless the user wants it done or
-        // counted now. The 12 of today's date, or of a folder called "unit-12", shows nothing.
+        // counted now.
         let point = to_the_point(request);
         let order = words(&point).first().is_some_and(|w| ORDERS.contains(w) || CHANGES.contains(w));
-        let about_date = asked_for.iter().any(|w| ["date", "day", "today", "month", "year"].contains(w));
-        let number = facts.iter().any(|f| f.kind == Kind::Num);
-        let tells = |l: &&str| !(l.starts_with("Date: ") && !about_date || l.starts_with("Folder: ") && number);
-        let earlier = background.lines().filter(tells).collect::<Vec<_>>().join("\n");
-        if !order && !counting && !earlier.is_empty() && !facts.is_empty() && all_in(&[&earlier]) {
+        if !order && !counting && !background.is_empty() && !facts.is_empty() && all_in(&[background]) {
             return vec![];
         }
         if let Some(p) = boast(false) {
@@ -1093,7 +1093,7 @@ pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) ->
     let mut problems: Vec<Problem> = tests(request, proofs).into_iter().collect();
     if !admits {
         let used: Vec<String> = proofs.iter().map(|p| format!("{}\n{}", p.args, p.out)).collect();
-        let touched = Evidence::new(&used.iter().map(String::as_str).collect::<Vec<_>>(), &[], "");
+        let touched = Evidence::new(&used.iter().map(String::as_str).collect::<Vec<_>>(), &[], "", &no_number);
         // "Don't touch b.txt" and "names like a-1.txt" are not targets.
         let excluded = [
             "don't", "dont", "not", "never", "except", "leave", "without", "ignore", "skip", "excluding", "avoid", "like",
@@ -1152,7 +1152,7 @@ pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) ->
     let mut known = vec![request, background];
     known.extend(proofs.iter().map(|p| p.args.as_str()));
     let outs: Vec<&str> = proofs.iter().map(|p| p.out.as_str()).collect();
-    let ev = Evidence::new(&known, &outs, request);
+    let ev = Evidence::new(&known, &outs, request, &no_number);
     let mut missing: Vec<String> = Vec::new();
     for s in sentences(&prose) {
         let l = s.to_lowercase();

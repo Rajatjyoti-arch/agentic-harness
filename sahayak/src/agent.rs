@@ -381,17 +381,22 @@ impl Agent {
         self.hear(request);
         self.steps.clear();
 
+        let broken = verify::failing_command(request, |f| crate::files::resolve(&self.cwd, f).is_file());
+        let tests = verify::test_command(request).or(broken.clone());
+        let (first, hint) = self.begin(request, broken);
         // What the model itself said proves nothing. Neither do corrections and summaries of
         // earlier exchanges, which quote it.
-        let (opening, files) = (self.opening(), self.where_files_are(request));
+        let opening = self.opening();
         let heard = self.msgs[1..].iter().filter_map(|m| match m {
             Msg::Tool { receipt: 1.., text, .. } => Some(text.as_str()),
             m => m.request(),
         });
-        let background = heard.chain([self.facts.as_str(), &opening, &files]).collect::<Vec<_>>().join("\n");
+        let background = heard.chain([self.facts.as_str(), &opening, &hint]).collect::<Vec<_>>().join("\n");
         let mut text = if self.msgs.len() == 1 { opening } else { String::new() };
         text.push_str(&self.extra(request));
-        text.push_str(&files);
+        text.push_str(&hint);
+        // The numbers and names in them are examples, so they are no evidence.
+        text.push_str(&crate::recipes::fit(request, self.about(request)));
         if !text.is_empty() {
             text.push('\n');
         }
@@ -399,8 +404,6 @@ impl Agent {
         text.push_str(&self.shorten(request));
         self.push(Msg::User { text, skip });
 
-        let broken = verify::failing_command(request, |f| crate::files::resolve(&self.cwd, f).is_file());
-        let tests = verify::test_command(request).or(broken.clone());
         let mut run = Run { background, tests, ..Run::default() };
         let (mut t, steps) = (Turn::default(), self.undo.steps());
         let learn = self.shared.cfg.borrow().learn;
@@ -414,7 +417,7 @@ impl Agent {
                 }
             }
         }
-        for step in if t.replayed { vec![] } else { self.first_steps(request, broken) } {
+        if let Some(step) = first.filter(|_| !t.replayed) {
             self.calls(String::new(), vec![step], &mut run).await;
         }
         let result = self.work(&mut run, &mut t).await;

@@ -156,17 +156,8 @@ pub enum Thoughts {
     Long,
 }
 
-/// What `/api/show` tells about a model.
-#[derive(Clone, Copy)]
-struct Kind {
-    thoughts: Thoughts,
-    /// It has learned to write tool calls the way Qwen and Hermes models do. Ollama reads those too,
-    /// but passes them on only when they are complete, and gives up on the whole reply if one is not.
-    /// Read here, a file can be watched while it is written, and stopped if it goes round in circles.
-    writes_calls: bool,
-}
-
-/// What those models have learned about tools, before and after the list. Others understand it too.
+/// What Qwen and Hermes models have learned about tools, before and after the list, for servers that
+/// don't tell them. Others understand it too.
 const TOOLS: [&str; 2] = [
     "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function \
      signatures within <tools></tools> XML tags:\n<tools>\n",
@@ -193,7 +184,7 @@ pub struct Llm {
     pub ep: Endpoint,
     http: reqwest::Client,
     without: Mutex<Without>,
-    kind: tokio::sync::OnceCell<Kind>,
+    thoughts: tokio::sync::OnceCell<Thoughts>,
 }
 
 const RETRIES: u32 = 3;
@@ -208,11 +199,11 @@ impl Llm {
             .user_agent(concat!("sahayak/", env!("CARGO_PKG_VERSION")))
             .build()
             .unwrap_or_default();
-        Self { ep, http, without: Mutex::new(Without::default()), kind: tokio::sync::OnceCell::new() }
+        Self { ep, http, without: Mutex::new(Without::default()), thoughts: tokio::sync::OnceCell::new() }
     }
 
     pub async fn chat(&self, ask: &Ask<'_>, cancel: &Cancel, live: &dyn Fn(Live<'_>)) -> Result<Reply, LlmError> {
-        if self.kind().await.thoughts != Thoughts::Short || ask.think {
+        if ask.think || self.thoughts().await != Thoughts::Short {
             return self.send(ask, &Part::All, cancel, live).await;
         }
         // The thought comes back as a finished one, and the model goes on from there. This costs
@@ -264,7 +255,7 @@ impl Llm {
     }
 
     fn body(&self, ask: &Ask<'_>, part: &Part<'_>, without: Without) -> Value {
-        let plain = without.tools || self.kind.get().is_some_and(|k| k.writes_calls);
+        let plain = without.tools;
         let mut msgs: Vec<Value> = ask
             .msgs
             .iter()
@@ -500,13 +491,8 @@ impl Llm {
     /// Some models always reason first, whatever they are told. Ollama's `qwen3:4b` is one. The
     /// reasoning then has to be asked for, or it comes back mixed into the answer.
     pub async fn thoughts(&self) -> Thoughts {
-        self.kind().await.thoughts
-    }
-
-    async fn kind(&self) -> Kind {
-        let unknown = Kind { thoughts: Thoughts::None, writes_calls: false };
         if self.ep.api != Api::Ollama {
-            return unknown;
+            return Thoughts::None;
         }
         let look = || async {
             let url = format!("{}/api/show", self.ep.url.trim_end_matches('/'));
@@ -517,16 +503,14 @@ impl Llm {
             let template = v["template"].as_str().unwrap_or("");
             // Whether its replies start inside a thought and may go on after a given one.
             let open = template.contains("<think>\n{{") && template.contains("{{ .Thinking }}</think>");
-            let thoughts = match (always, open) {
+            Ok::<_, reqwest::Error>(match (always, open) {
                 (false, _) => Thoughts::None,
                 (true, true) => Thoughts::Short,
                 (true, false) => Thoughts::Long,
-            };
-            let text = std::env::var("SAHAYAK_TRY").is_ok_and(|e| e.contains("text"));
-            Ok::<_, reqwest::Error>(Kind { thoughts, writes_calls: text && template.contains("<args-json-object>") })
+            })
         };
         // Asked again next time if the server didn't answer.
-        self.kind.get_or_try_init(look).await.copied().unwrap_or(unknown)
+        self.thoughts.get_or_try_init(look).await.copied().unwrap_or(Thoughts::None)
     }
 
     /// Asks Ollama to load the model and the fixed prompt now, so the first question is quick.
