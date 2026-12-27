@@ -887,6 +887,20 @@ fn says_when_cd_has_put_a_file_elsewhere() {
 #[test]
 fn explains_what_a_result_does_not_show() {
     on(async {
+        let files = [("a.txt", "Foo"), ("b.log", "x"), ("c.tmp", "x")];
+        let one = World::new(Mode::Auto, 8192, vec![run("find . -name '*.log' -o -name '*.tmp' -delete"), say("?")]);
+        let w = one.await.with(&files);
+        w.agent().turn("delete the logs").await.unwrap();
+        let all = "This takes all of them: find . \\( -name '*.log' -o -name '*.tmp' \\) -delete]";
+        assert!(w.last().contains(all), "{}", w.last());
+        // A text in quotes is meant exactly like that.
+        for (request, hint) in [("is there a file with foo?", true), ("is there a file with \"foo\"?", false)] {
+            let w = World::new(Mode::Ask, 8192, vec![run("grep -r foo ."), say("?")]).await.with(&files);
+            w.agent().turn(request).await.unwrap();
+            assert_eq!(w.last().contains("grep minds capital letters"), hint, "{}", w.last());
+        }
+    });
+    on(async {
         let long = "ab ".repeat(1000);
         let files = [("a.log", "Error: disk\nok"), ("sub/b.log", "ok"), ("long.txt", &long), ("a blank", "")];
         for (command, hint) in [
@@ -957,6 +971,20 @@ fn only_does_what_the_user_wants() {
         let w = World::new(Mode::Auto, 8192, vec![edit, say("The typo in nightly.py is fixed.")]).await.with(&nightly);
         let t = w.agent().turn("I run python3 nightly.py every evening. Fix the typo in it.").await.unwrap();
         assert!(clean(&t) && t.calls == 2 && !w.dir.join("ran").exists(), "{} {:?}", t.calls, t.problems);
+    });
+}
+
+#[test]
+fn a_list_says_how_long_it_is_if_the_user_wants_to_know() {
+    on(async {
+        let files = [("a.txt", ""), ("b/c.txt", ""), ("b/d.txt", ""), ("b/e.png", "")];
+        let w = World::new(Mode::Ask, 8192, vec![say("There are 3 .txt files.")]).await.with(&files);
+        let t = w.agent().turn("How many .txt files are in this folder, with subfolders?").await.unwrap();
+        assert!(clean(&t) && t.calls == 1, "{:?}", t.problems);
+        assert!(w.last().ends_with("[4 files and 1 folder. 3 of the files fit *.txt]"), "{}", w.last());
+        let w = World::new(Mode::Ask, 8192, vec![say("a.txt, b/c.txt, b/d.txt and b/e.png.")]).await.with(&files);
+        w.agent().turn("Which files are in this folder?").await.unwrap();
+        assert!(!w.last().contains("4 files"), "{}", w.last());
     });
 }
 

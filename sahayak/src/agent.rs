@@ -219,6 +219,7 @@ struct Run {
     slow: bool,
     /// Files that were written, and whether they were broken before.
     wrote: BTreeMap<PathBuf, bool>,
+    first: bool,
     /// What failed when tests last ran.
     failures: Option<String>,
     /// How it was before the first change.
@@ -397,7 +398,23 @@ impl Agent {
 
         let broken = verify::failing_command(request, |f| crate::files::resolve(&self.cwd, f).is_file());
         let tests = verify::test_command(request).or(broken.clone());
-        let (first, hint) = self.begin(request, broken);
+        let about = self.about(request);
+        let git = about.is_some_and(|f| crate::files::has_repo(&crate::files::resolve(&self.cwd, f)));
+        let sheet = crate::cheatsheet::fit(request, about, git);
+        let fails = broken.is_some();
+        let (mut first, hint) = self.begin(request, broken);
+        // Two things to measure.
+        let trying = std::env::var("SAHAYAK_TRY").unwrap_or_default();
+        let mut from_sheet = false;
+        if !fails && trying == "nolist" && !sheet.is_empty() {
+            first = None;
+        }
+        if !fails
+            && trying == "first"
+            && let Some(step) = self.from_sheet(&sheet, about.unwrap_or("."))
+        {
+            (first, from_sheet) = (Some(step), true);
+        }
         // What the model itself said proves nothing. Neither do corrections and summaries of
         // earlier exchanges, which quote it.
         let opening = self.opening();
@@ -416,9 +433,7 @@ impl Agent {
         }
         text.push_str(&hint);
         // The numbers and names in them are examples, so they are no evidence.
-        let about = self.about(request);
-        let git = about.is_some_and(|f| crate::files::has_repo(&crate::files::resolve(&self.cwd, f)));
-        text.push_str(&crate::cheatsheet::fit(request, about, git));
+        text.push_str(&sheet);
         if !text.is_empty() {
             text.push('\n');
         }
@@ -441,9 +456,11 @@ impl Agent {
         }
         if let Some(step) = first.filter(|_| !t.replayed) {
             let begin = Instant::now();
+            run.first = from_sheet;
             self.calls(String::new(), vec![step], &mut run).await;
+            run.first = false;
             run.slow = begin.elapsed() > hands::SLOW;
-            run.proofs.iter_mut().for_each(|p| p.given = p.looks);
+            run.proofs.iter_mut().for_each(|p| p.given = p.looks && !from_sheet);
         }
         let result = self.work(&mut run, &mut t).await;
         // A browser takes hundreds of megabytes that the model may need more.

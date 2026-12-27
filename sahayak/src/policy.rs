@@ -156,6 +156,27 @@ pub fn ignoring_case(cmd: &str) -> Option<String> {
     (other != cmd && !parts(cmd).iter().any(ignores) && risk(&other) == Risk::Reads).then_some(other)
 }
 
+/// What the first `grep` of a command searches for.
+pub fn searched(cmd: &str) -> Option<String> {
+    let after = |p: Vec<String>| p.into_iter().skip_while(|w| !w.ends_with("grep")).skip(1).find(|w| !w.starts_with('-'));
+    parts(cmd).into_iter().find_map(after)
+}
+
+/// The same command with the names in brackets, if what `find` shall do with them belongs only to the
+/// last one: `find . -name '*.o' -o -name core -delete`.
+pub fn in_brackets(cmd: &str) -> Option<String> {
+    let first = |s: &str, words: &[&str]| words.iter().filter_map(|w| s.find(&format!(" {w}"))).min();
+    let actions = ["-exec", "-delete", "-print", "-ok ", "-ls"];
+    let (one, last) = (cmd.find(" -o ")?, cmd.rfind(" -o ")?);
+    let end = last + first(&cmd[last..], &actions)?;
+    // "-type f" in front counts for all of them, but not if each has its own.
+    let own = if cmd[one..].contains(" -type ") { "-type " } else { "-name " };
+    let start = first(&cmd[..one], &[own, "-name ", "-iname ", "-path "])?;
+    let fine = cmd[..last].contains(['(', '|']) || first(&cmd[..last], &actions).is_some();
+    (cmd.trim_start().starts_with("find ") && !fine)
+        .then(|| format!("{} \\({} \\){}", &cmd[..start], &cmd[start..end], &cmd[end..]))
+}
+
 /// Whether a command divides whole numbers and drops the rest: 40 / 11 gives 3.
 pub fn cuts_numbers(cmd: &str) -> bool {
     let whole = |p: &Vec<String>| p[0] == "bc" && !p[1..].iter().any(|a| a.starts_with('-') && a.contains('l'));
@@ -1126,6 +1147,30 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn finds_an_action_that_belongs_to_the_last_name_only() {
+        for (cmd, all) in [
+            (
+                "find /s -type f -name a -o -name '*.o' -exec rm {} \\;",
+                "find /s -type f \\( -name a -o -name '*.o' \\) -exec rm {} \\;",
+            ),
+            ("find . -name a -o -name b -print0 | xargs -0 wc", "find . \\( -name a -o -name b \\) -print0 | xargs -0 wc"),
+            ("find . -type f -name a -o -type d -name b -delete", "find . \\( -type f -name a -o -type d -name b \\) -delete"),
+        ] {
+            assert_eq!(in_brackets(cmd).as_deref(), Some(all));
+        }
+        for fine in [
+            "find . -name a -o -name b",
+            "find . \\( -name a -o -name b \\) -delete",
+            "find . -name a -delete -o -name b -delete",
+            "find . -name a | grep -o x",
+            "find . -name a -exec grep -o x {} \\;",
+            "ls -o -l",
+        ] {
+            assert_eq!(in_brackets(fine), None, "{fine}");
+        }
+    }
+
+    #[test]
     fn cuts_a_pipeline() {
         let cut = |cmd: &str| cuts(cmd).into_iter().map(|(a, b)| format!("{a} / {b}")).collect::<Vec<_>>();
         assert_eq!(cut("ls -l | grep '^a|b' | wc -l"), ["ls -l | grep '^a|b' / wc -l", "ls -l / grep '^a|b' | wc -l"]);
@@ -1171,6 +1216,8 @@ mod tests {
         for none in ["ls -i", "grep -ri x .", "grep x a --ignore-case", "ps aux | grep -v root", "grep x a > b"] {
             assert_eq!(ignoring_case(none), None, "{none}");
         }
+        assert_eq!(searched("find . | grep -rlI --include='*.html' 'foo bar' /x").as_deref(), Some("foo bar"));
+        assert_eq!(searched("ls foo"), None);
         let cmd = "ps aux | grep 'nginx' | head";
         let own = "me 1 sahayak -p is nginx running?\nme 2 /bin/bash -c ps aux | grep 'nginx' | head\nme 3 grep nginx";
         let ask = "is nginx running?";

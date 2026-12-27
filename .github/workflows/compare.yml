@@ -18,7 +18,9 @@ jobs:
         # Each group stands for all combinations of what it lists.
         run: |
           list=$(jq -c '{include: [.[] | . as $all | .harness[] as $harness | .jobs[] as $jobs
-            | ($all.again // [1])[] as $again | {$harness, $jobs, $again, minutes: $all.minutes}]}' sahayak/compare/round.json)
+            | ($all.try // [""])[] as $try | ($all.again // [1])[] as $again
+            | {$harness, $jobs, $try, $again, minutes: $all.minutes, model: ($all.model // "qwen3:4b-instruct")}]}' \
+            sahayak/compare/round.json)
           echo "list=$list" >> "$GITHUB_OUTPUT"
       - run: cargo build --locked --release -p sahayak
       - uses: actions/upload-artifact@v4
@@ -34,7 +36,9 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.build.outputs.round) }}
     env:
-      MODEL: qwen3:4b-instruct
+      MODEL: ${{ matrix.model }}
+      # For something new that is measured with and without it: "try": ["", "name"] in round.json.
+      SAHAYAK_TRY: ${{ matrix.try }}
       OLLAMA_HOST: 127.0.0.1:11434
       # The other harnesses need 64k. Without the smaller cache type the model wouldn't fit into
       # an ordinary laptop with that.
@@ -96,7 +100,7 @@ jobs:
           url="http://$OLLAMA_HOST"
           # What the open source ones ask the model is written down, to learn from it.
           case ${{ matrix.harness }} in
-            claude | antigravity) ;;
+            claude | antigravity | sahayak) ;;
             *)
               bin/sahayak meter --url "$url" --port 11500 --out calls.jsonl > /dev/null &
               sleep 1
@@ -109,6 +113,7 @@ jobs:
         if: always()
         run: |
           cat result.json || true
+          echo "$SAHAYAK_TRY $MODEL" > try.txt
           for talk in /tmp/sahayak-bench-*/home/sessions/*/chat.jsonl; do
             cp "$talk" "talk-$(basename "$(dirname "$talk")").jsonl" || true
           done
@@ -122,6 +127,7 @@ jobs:
           name: result-${{ matrix.harness }}-${{ strategy.job-index }}
           path: |
             result.json
+            try.txt
             calls.jsonl.gz
             talk-*.jsonl
             harness2-runs.tgz

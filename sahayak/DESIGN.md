@@ -107,6 +107,10 @@ Each of these answers a failure that was seen with a 4B model:
   on with a command that shows subfolders too. For a bigger folder, one line says how many files are in which
   subfolder. This list proves nothing but names: "the biggest one is a.txt" or "I scanned all files" with nothing
   else behind it is sent back.
+- "How many?": a list that `find` prints comes with how long it is, `[11 files and 3 folders. 6 of the files fit
+  *.txt]`, because small models miscount even six files.
+- `find -name a -o -name b -delete` deletes only b, a trap for people too. The result gives the command with the
+  names in brackets.
 - A cheat sheet (`cheatsheet.rs`): up to two commands that work, next to a request with words such as "largest",
   "days", "duplicate" or "containing", with what it says filled in: the folder, the kind of files ("PHP and JS
   files", "all but *.log"), the text, the size or the number of days. 4.5 more of 78 tasks were solved with its
@@ -117,7 +121,8 @@ Each of these answers a failure that was seen with a 4B model:
   nothing through, and what that got. An empty result often means a wrong filter.
 - `ls`, `ls *.txt`, `for f in *.txt`: how many more there are in subfolders, which the model tends to
   forget.
-- `grep` finds nothing, but would if it ignored case: one line that it missed.
+- `grep` finds nothing, but would if it ignored case: one line that it missed. Not if the user has put the text in
+  quotes, since then it is meant exactly like that.
 - `find ... | xargs ls` with nothing found lists the folder instead. The result says so.
 - `ps aux | grep x` finds itself. Those lines are left out.
 - `echo "a\nb" > file` writes these four characters in some shells and a new line in others. It is told which.

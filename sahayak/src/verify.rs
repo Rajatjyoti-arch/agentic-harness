@@ -809,6 +809,12 @@ fn announces(prose: &str) -> Option<String> {
     (plans && !offers && !low.contains("let me know") && !low.ends_with('?')).then(|| one_line(last, 120))
 }
 
+pub fn asks_how_many(request: &str) -> bool {
+    let low = request.to_lowercase();
+    let words = words(&low);
+    words.windows(2).any(|w| w == ["how", "many"] || w == ["number", "of"]) || words.contains(&"count")
+}
+
 /// Whether a request wants to know the names of files or folders.
 fn asks_which(request: &str) -> bool {
     let low = request.to_lowercase();
@@ -870,6 +876,8 @@ struct Evidence {
     sums: Vec<f64>,
     /// How many lines there are, in all and with each word of the request.
     counts: HashSet<usize>,
+    /// If the request says what the names of files look like: how many there are, in all and in each folder.
+    many: HashSet<usize>,
     /// How far the dates in outputs are from today.
     days: HashSet<u64>,
 }
@@ -905,13 +913,23 @@ impl Evidence {
             one_of(&files) && !one_of(&left_out)
         };
         let (mut counts, mut sums) = (HashSet::new(), Vec::new());
+        let mut many = HashSet::new();
         for o in outs {
             let lines: Vec<String> = o.lines().filter(|l| !l.trim().is_empty()).map(str::to_lowercase).collect();
             // In the output of `find`, what stands in front of other names is a folder.
             let parents: HashSet<&str> =
                 lines.iter().flat_map(|l| l.match_indices('/').map(|(i, _)| &l[..i])).filter(|p| !p.is_empty()).collect();
             let folders = lines.iter().filter(|l| parents.contains(l.as_str())).count();
-            match lines.iter().filter(meant).count() {
+            let fitting: Vec<&String> = lines.iter().filter(meant).collect();
+            if !fitting.is_empty() {
+                // All of them, those below each folder, and those right in it.
+                let below = |p: &&str| fitting.iter().filter(|l| l.starts_with(&format!("{p}/"))).count();
+                let right_in = |p: &&str| fitting.iter().filter(|l| l.rsplit_once('/').is_some_and(|(f, _)| f == *p)).count();
+                many.insert(fitting.len());
+                many.extend(parents.iter().map(below));
+                many.extend(parents.iter().filter(|_| !whole_tree(request)).map(right_in));
+            }
+            match fitting.len() {
                 0 if folders > 0 => counts.extend([lines.len() - folders, folders, folders - 1]),
                 // A header or a summary line often comes with a list.
                 0 => counts.extend((0..3).map(|extra| lines.len().saturating_sub(extra))),
@@ -935,11 +953,32 @@ impl Evidence {
                 sums.extend(columns.values().flat_map(|(sum, n)| [*sum, sum / n]));
             }
         }
+        // What `wc -l` or `uniq -c` prints. The 5 of note5.txt is no number of files.
+        let alone = |o: &&str| o.split_whitespace().filter_map(|w| bare(w).replace(',', "").parse().ok()).collect::<Vec<usize>>();
+        if !many.is_empty() {
+            for numbers in outs.iter().map(alone) {
+                many.insert(numbers.iter().sum());
+                many.extend(numbers);
+            }
+        }
         let values: HashSet<String> = outs.iter().flat_map(|o| scan::numbers(o)).collect();
         let today = day(&crate::sys::today()).unwrap_or(0);
         let dates = outs.iter().flat_map(|o| o.split(|c: char| !c.is_ascii_digit() && c != '-')).filter(|w| w.len() == 10);
         let days = dates.filter_map(day).map(|d| d.abs_diff(today)).collect();
-        Self { days, asked, values: values.iter().filter_map(|n| n.parse().ok()).collect(), low, nums, sums, counts }
+        Self { days, asked, values: values.iter().filter_map(|n| n.parse().ok()).collect(), low, nums, sums, counts, many }
+    }
+
+    /// The number of files in an answer, if it can't be right.
+    fn miscounted(&self, prose: &str) -> Option<String> {
+        let things = ["file", "files", "document", "documents", "script", "scripts", "image", "images"];
+        let numbers = scan::facts(prose).into_iter().filter(|f| f.kind == Kind::Num && f.text.parse::<usize>().is_ok());
+        let counts = |f: &scan::Fact| {
+            let line = prose[f.end..].split('\n').next().unwrap_or("");
+            line.split_whitespace().take(3).any(|w| things.contains(&bare(w).trim_matches('*')))
+        };
+        let numbers: Vec<String> = numbers.filter(counts).map(|f| f.text).collect();
+        let right = |n: &String| n.parse().is_ok_and(|n| self.many.contains(&n));
+        (!self.many.is_empty() && !numbers.iter().any(right)).then(|| numbers.into_iter().next()).flatten()
     }
 
     fn has(&self, kind: Kind, text: &str) -> bool {
@@ -1229,7 +1268,7 @@ pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) ->
     if let Some(s) = announces(&prose).filter(|s| work && !(asks && changing(&words(&s.to_lowercase())))) {
         return vec![Problem::OnlyAnnounced(s)];
     }
-    let counting = asked_for.windows(2).any(|w| w == ["how", "many"] || w == ["number", "of"]) || asked_for.contains(&"count");
+    let counting = asks_how_many(request);
     let low_prose = prose.to_lowercase().replace('’', "'");
     let admits = admits(&low_prose, &low_request);
     // It failed, but not before some of it was done.
@@ -1437,6 +1476,9 @@ pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) ->
         let sum = |l: &&str| scan::facts(l).iter().any(|f| f.kind == Kind::Hash && f.text.len() > 12 && !ev.has(f.kind, &f.text));
         let shown = real.iter().any(|l| l.len() > 5);
         missing.extend(other.into_iter().filter(|l| shown || sum(l)).map(|l| one_line(l, 60)));
+    }
+    if counting && missing.is_empty() {
+        missing.extend(ev.miscounted(&prose));
     }
     if !missing.is_empty() {
         missing.truncate(6);
@@ -2042,6 +2084,24 @@ mod tests {
         // The names of the files that an answer leaves out are in the result too.
         let few = "There are 2 .txt files: a.txt and b.txt.";
         assert!(!check("How many .txt files are here?", few, &[looked("find .", ".\n./a.txt\n./b.txt\n./c.txt")], "").is_empty());
+        // A number in a name counts nothing.
+        let six = looked(
+            "find .",
+            ".\n./note0.txt\n./note4.txt\n./a\n./a/note1.txt\n./a/note5.txt\n./a/pic5.png\n./b\n./b/n2.txt\n./c.txt",
+        );
+        let q = "How many .txt files are in this folder, including its subfolders?";
+        for (a, right) in [
+            ("There are 6 `.txt` files.", true),
+            ("**6** .txt files: 2 in a, 1 in b and 3 here.", true),
+            ("There are 5 `.txt` files:\n- note0.txt\n- note4.txt\n- a/note1.txt\n- a/note5.txt\n- b/n2.txt", false),
+            ("Total: **4** `.txt` files.", false),
+        ] {
+            assert_eq!(check(q, a, std::slice::from_ref(&six), "").is_empty(), right, "{a}");
+        }
+        let wc = looked("find . -name '*.txt' | wc -l", "6");
+        assert_eq!(check(q, "There are 6 .txt files.", &[wc], ""), vec![]);
+        // Here, those in subfolders may not be meant.
+        assert_eq!(check("How many .txt files are in this folder?", "3 .txt files.", &[six], ""), vec![]);
         // The folder is called like that.
         let here = "Folder: /home/u/photos-2024 (names start from here)";
         assert_eq!(check("Is there a cat.jpg here?", "Yes, in photos-2024.", &[looked("ls", "cat.jpg")], here), vec![]);

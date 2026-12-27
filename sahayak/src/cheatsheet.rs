@@ -90,8 +90,13 @@ const ALL: &[Line] = &[
         "file names that are there more than once",
     ),
     (
+        &["sorted files", "files sorted"],
+        "find FOLDERGIT -type fNAME -print0 | sort -z | xargs -r0 md5sum | TOTAL",
+        "one checksum of the names of all files and their checksums",
+    ),
+    (
         &["md5", "md5sum", "checksum", "checksums"],
-        "find FOLDERGIT -type fNAME -exec md5sum {} + | cut -d' ' -f1 | sort | TOTAL",
+        "find FOLDERGIT -type fNAME -exec md5sum {} + | cut -d' ' -f1 | sort | TOTALBYSUM",
         "one checksum of all their checksums",
     ),
     (
@@ -295,6 +300,7 @@ pub fn fit(request: &str, folder: Option<&str>, git: bool) -> String {
             ("NAME", Some(names.clone())),
             ("SORT", about_names.then_some(sort.to_string())),
             ("TOTAL", (sums > 1 && has(&["sort", "sorted"])).then_some("md5sum".into())),
+            ("BYSUM", yes(!["sorted files", "files sorted"].iter().any(|s| low.join(" ").contains(s)))),
             ("DAYS", days(&low)),
             ("SIZE", size(&low)),
             ("TWO", (files.len() == 2).then(|| files.iter().map(|f| shell_word(f)).collect::<Vec<_>>().join(" "))),
@@ -412,6 +418,10 @@ mod tests {
         ] {
             assert_eq!(fit(other, Some("."), false), "", "{other}");
         }
+        let sums = |request: &str| fit(request, Some("."), false).lines().nth(1).unwrap_or("").to_string();
+        let names = sums("the md5 sum of the md5 sum of all the sorted files");
+        assert!(names.starts_with("find . -type f -print0 | sort -z | xargs -r0 md5sum | md5sum   ("), "{names}");
+        assert!(sums("the md5sum of the sorted list of md5 sums").contains("| cut -d' ' -f1 | sort | md5sum   ("));
         // What a small model sees, it runs: a count would be no answer to "what is different?".
         let diff = |request: &str| fit(request, Some("."), false).lines().nth(1).unwrap_or("").to_string();
         assert!(diff("How many lines differ between a.txt and sub/b.txt?").starts_with("diff a.txt sub/b.txt | grep -c "));

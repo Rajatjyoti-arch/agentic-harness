@@ -9,7 +9,7 @@ use crate::spare::covers;
 use crate::text::{bare, one_line, page, shell_word};
 use crate::ui::Answer;
 use crate::verify::{CALCULATE, NO_CHANGE, SAID_NO};
-use crate::{files, repair, scan, web};
+use crate::{cheatsheet, files, repair, scan, web};
 use std::collections::BTreeSet;
 use std::time::Duration;
 
@@ -111,6 +111,15 @@ impl Agent {
         (None, files::deeper(&folder).map_or(String::new(), |more| format!("{place} has {more}.\n")))
     }
 
+    /// The first command of the cheat sheet, if it only looks and is quick.
+    pub(super) fn from_sheet(&self, sheet: &str, name: &str) -> Option<Call> {
+        let command = sheet.lines().nth(1)?.split("   (").next()?.to_string();
+        let looks = ["find ", "grep ", "diff ", "du "].iter().any(|p| command.starts_with(p));
+        files::walk(&files::resolve(&self.cwd, name), 20_000, Duration::from_millis(300))?;
+        let id = String::new();
+        (looks && self.may_run_alone(&command)).then(|| Call { id, name: "run".into(), args: json!({"command": command}) })
+    }
+
     /// The folder that a request is about, as it is named there. With tests it is about those.
     pub(super) fn about<'a>(&self, request: &'a str) -> Option<&'a str> {
         if verify::wants_tests(request) {
@@ -186,6 +195,7 @@ impl Agent {
         });
         self.push(Msg::Assistant { text, calls: calls.clone() });
         let budget = if calls.len() > 1 { self.budget() * 2 / calls.len() } else { self.budget() };
+        let budget = if run.first { budget.min(1500) } else { budget };
         let mut all_ok = true;
         let last = calls.len() - 1;
         for (i, (c, m)) in calls.into_iter().zip(meant).enumerate() {
@@ -846,7 +856,13 @@ impl Agent {
         if ok && own && !looks {
             hints.extend(self.own_tmp_note());
         }
+        if ok && lister == Some("find") && verify::asks_how_many(&self.last_request) {
+            hints.extend(self.how_many(command, &out.text));
+        }
         hints.extend(elsewhere);
+        if let Some(all) = policy::in_brackets(command) {
+            hints.push(format!("[only what comes after the last -o was used. This takes all of them: {all}]"));
+        }
         if policy::echoes_backslashes(command) {
             hints.extend(match (same, command.contains('|')) {
                 (false, _) => typed.then(|| "[echo has written \\n as these two characters. If you meant a new line, write the file again with write]".into()),
@@ -981,7 +997,9 @@ impl Agent {
             }
         }
         let mut hints: Vec<String> = filter.flatten().into_iter().chain(once).collect();
-        if (shown.nothing || verify::any_case(&self.last_request))
+        // Who puts a text in quotes means it exactly like that.
+        let quoted = |t: String| ['"', '\'', '`'].iter().any(|q| self.last_request.contains(&format!("{q}{t}{q}")));
+        if (shown.nothing && !policy::searched(command).is_some_and(quoted) || verify::any_case(&self.last_request))
             && shown.ms < 1000
             && let Some(other) = policy::ignoring_case(command)
         {
@@ -998,6 +1016,33 @@ impl Agent {
             hints.push(format!("[bc without -l and $((...)) leave out what comes after the point. This doesn't: {CALCULATE}]"));
         }
         hints
+    }
+
+    /// How long a list of names is, because small models miscount even six files.
+    fn how_many(&self, command: &str, out: &str) -> Option<String> {
+        let at = policy::works_in(&self.cwd, command);
+        let all: Vec<&str> = out.lines().map(|l| l.trim_matches('\'')).filter(|l| !l.is_empty()).collect();
+        let whole = |l: &&&str| all.len() > 1 && all.iter().all(|other| other.starts_with(**l));
+        let is = |l: &&&str| files::resolve(&at, l).symlink_metadata().is_ok_and(|m| m.is_dir());
+        let (folders, rest): (Vec<&str>, Vec<&str>) = all.iter().filter(|l| !whole(l)).partition(|l| is(&l));
+        if folders.len() + rest.len() < 2 || rest.first().is_some_and(|l| files::resolve(&at, l).symlink_metadata().is_err()) {
+            return None;
+        }
+        let words: Vec<&str> = self.last_request.split_whitespace().map(bare).collect();
+        let (wanted, but) = cheatsheet::patterns(&words);
+        let name = |l: &str| l.rsplit('/').next().unwrap_or(l).to_string();
+        let fits = |l: &&&str| {
+            let one_of = |all: &[String]| all.iter().any(|p| crate::text::glob(p, &name(l)));
+            one_of(&wanted) && !one_of(&but)
+        };
+        let some = |n: usize, what: &str| (n > 0).then(|| format!("{n} {what}{}", if n == 1 { "" } else { "s" }));
+        let mut said =
+            [some(rest.len(), "file"), some(folders.len(), "folder")].into_iter().flatten().collect::<Vec<_>>().join(" and ");
+        let fitting = rest.iter().filter(fits).count();
+        if !wanted.is_empty() && fitting != rest.len() {
+            said.push_str(&format!(". {fitting} of the files fit {}", wanted.join(" ")));
+        }
+        Some(format!("[{said}]"))
     }
 
     /// What there is in subfolders that a command doesn't see.
