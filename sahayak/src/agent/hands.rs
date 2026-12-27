@@ -23,6 +23,8 @@ struct Did {
     ms: u64,
 }
 
+const TAKEN_BACK: &str = "Taken back";
+
 fn failed(why: impl Into<String>) -> Did {
     Did { ok: false, looks: true, content: false, out: why.into(), ms: 0 }
 }
@@ -227,9 +229,10 @@ impl Agent {
         } else if did.ok {
             run.repeats = 0;
         }
-        let quick = did.looks && ms < 5000;
-        run.seen
-            .insert(key, Seen { receipt: n, changes: run.changes, ok: did.ok, quick, tries: before.map_or(0, |s| s.tries) + 1 });
+        // What was taken back would be so every time.
+        let back = out.starts_with(TAKEN_BACK);
+        let (quick, tries) = (did.looks && !back && ms < 5000, before.map_or(1, |s| s.tries + 1) + usize::from(back));
+        run.seen.insert(key, Seen { receipt: n, changes: run.changes, ok: did.ok, quick, tries });
         let test = name == "run" && (verify::is_test(&said) || run.tests.as_ref().is_some_and(|t| said.contains(t)));
         let failures = (test && !did.ok).then(|| crate::failures::digest(&out, &self.cwd)).flatten();
         let mut text = match same {
@@ -651,15 +654,17 @@ impl Agent {
             if !hit.is_empty() && self.undo.steps() > steps {
                 let back = self.undo.pop().unwrap_or_default();
                 let lost: Vec<&str> = back.lines().filter(|l| l.starts_with("couldn't")).collect();
-                let how = if command.contains("find ") && hit.contains(['/', '\\']) && !command.contains("-maxdepth") {
-                    " To stay out of subfolders, find needs -maxdepth 1."
+                let how = if policy::parts(command).iter().any(|p| p[0] == "rm") {
+                    crate::spare::spared(&self.last_request, &self.cwd).all_but()
+                } else if command.contains("find ") && hit.contains(['/', '\\']) && !command.contains("-maxdepth") {
+                    " To stay out of subfolders, find needs -maxdepth 1.".into()
                 } else {
-                    ""
+                    String::new()
                 };
                 return Did {
                     ms: out.ms,
                     ..failed(format!(
-                        "Taken back, so nothing is changed now: this removed or changed {hit}, which the user wants left alone. Do it again without that.{how}{}",
+                        "{TAKEN_BACK}, so nothing is changed now: this removed or changed {hit}, which the user wants left alone. Do it again without that.{how}{}",
                         lost.iter().map(|l| format!("\n{l}")).collect::<String>()
                     ))
                 };

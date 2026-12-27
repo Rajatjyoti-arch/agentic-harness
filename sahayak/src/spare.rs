@@ -132,6 +132,17 @@ fn word(raw: &str) -> Word<'_> {
 }
 
 impl Spared {
+    /// How to delete everything else. Shell patterns can't say "all but these", and small models
+    /// try it with `*[^.txt]*`.
+    pub fn all_but(&self) -> String {
+        let names: String = self.names.iter().filter(|n| !n.contains('/')).map(|n| format!(" ! -name '{n}'")).collect();
+        let level = if self.level.is_some() { " -maxdepth 1" } else { "" };
+        if names.is_empty() {
+            return names;
+        }
+        format!(" This deletes all but such files: find FOLDER{level} -type f{names} -delete")
+    }
+
     /// Those of the paths that the user wants left alone.
     pub fn hit<'a>(&self, cwd: &Path, paths: &'a [PathBuf]) -> Vec<&'a PathBuf> {
         let named = |p: &Path, n: &String| {
@@ -199,6 +210,9 @@ mod tests {
                 .map(|p| p.strip_prefix(&here).unwrap().display().to_string().replace('\\', "/"))
                 .collect::<Vec<_>>()
         };
+        let how = spared("delete all but *.md and a.txt, but not in subfolders", &here).all_but();
+        assert!(how.ends_with("find FOLDER -maxdepth 1 -type f ! -name '*.md' ! -name 'a.txt' -delete"), "{how}");
+        assert_eq!(spared("remove everything but raw/", &here).all_but(), "");
         let all = ["a.txt", "a.log", "sub/b.txt", "raw/c.log"];
         assert_eq!(hit("remove all *.txt files, but not in its sub-directories", &all), ["sub/b.txt", "raw/c.log"]);
         assert_eq!(hit("remove everything except .txt files", &all), ["a.txt", "sub/b.txt"]);

@@ -517,13 +517,16 @@ fn what_the_user_wants_to_keep_comes_back_at_once() {
         }
         let files = [("a.txt", "1"), ("b.txt", "2"), ("c.log", "3")];
         // Meant to spare the .txt files, but it doesn't.
-        let script = vec![run("rm -rf *[^.txt]*"), run("rm c.log"), say("It removed c.log.")];
+        let wrong = || run("rm -rf *[^.txt]*");
+        let script = vec![wrong(), wrong(), run("rm c.log"), say("It removed c.log.")];
         let w = World::new(Mode::Auto, 8192, script).await.with(&files);
         let mut a = w.agent();
         let t = a.turn("delete all files but the .txt files").await.unwrap();
         assert!(clean(&t), "{:?}", t.problems);
         let told = w.msgs(1).last().unwrap()["content"].as_str().unwrap().to_string();
         assert!(told.starts_with("Taken back, so nothing is changed now: this removed or changed a.txt, b.txt, which"), "{told}");
+        assert!(told.contains("find FOLDER -type f ! -name '*.txt' -delete"), "{told}");
+        assert_eq!(t.receipts.len(), 2, "the second try would be no better");
         assert!(w.dir.join("a.txt").exists() && w.dir.join("b.txt").exists() && !w.dir.join("c.log").exists());
         assert!(a.undo.pop().unwrap().contains("c.log") && a.undo.pop().is_none(), "only one step is left to undo");
         let edit = call("write", json!({"path": "a.txt", "content": "x"}));
