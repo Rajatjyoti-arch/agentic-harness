@@ -55,6 +55,8 @@ pub struct Ask<'a> {
     pub think: bool,
     pub max_tokens: usize,
     pub temperature: f64,
+    /// Looks at the text whenever a code block in it ends. Nothing after that is needed if it says so.
+    pub enough: &'a dyn Fn(&str) -> bool,
 }
 
 /// What the user can be shown while the model works.
@@ -382,6 +384,15 @@ impl Llm {
                         }
                     }
                 }
+                let told = reply.text.trim_end_matches('\n');
+                if told.len() < reply.text.len()
+                    && told.ends_with("\n```")
+                    && told.matches("```").count() % 2 == 0
+                    && reply.calls.is_empty()
+                    && (ask.enough)(told)
+                {
+                    break;
+                }
                 // Small models can go round in circles until the output limit, which takes minutes.
                 // Leaving stops the server too.
                 for s in [&mut reply.text, &mut reply.thought] {
@@ -484,7 +495,7 @@ impl Llm {
 
     /// Asks Ollama to load the model and the fixed prompt now, so the first question is quick.
     pub async fn warm(&self, msgs: &[Msg], tools: &[ToolDef], cancel: &Cancel) -> Option<Stats> {
-        let ask = Ask { msgs, tools, names: &[], think: false, max_tokens: 1, temperature: 0.2 };
+        let ask = Ask { msgs, tools, names: &[], think: false, max_tokens: 1, temperature: 0.2, enough: &|_| false };
         self.chat(&ask, cancel, &|_| {}).await.ok().map(|r| r.stats)
     }
 }
@@ -788,7 +799,8 @@ mod tests {
         };
         let llm = Llm::new(Endpoint { url, model: "m".into(), api: Api::Ollama, key_env: None, ctx: 8192, parallel: 1 });
         let msgs = [Msg::User { text: "How many?".into(), skip: 0 }];
-        let ask = Ask { msgs: &msgs, tools: &[], names: &[], think: false, max_tokens: 900, temperature: 0.2 };
+        let ask =
+            Ask { msgs: &msgs, tools: &[], names: &[], think: false, max_tokens: 900, temperature: 0.2, enough: &|_| false };
         let cancel = Cancel::default();
         let (seen, r) = tokio::join!(server, llm.chat(&ask, &cancel, &|_| {}));
         let r = r.unwrap();

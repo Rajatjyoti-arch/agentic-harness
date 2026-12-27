@@ -74,7 +74,8 @@ pub fn digest(out: &str, cwd: &Path) -> Option<String> {
     Some(format!("{same}{} of {ran} failed.", all.len()))
 }
 
-/// Small models overlook that 'A' and ['A'] are not the same kind of thing.
+/// Small models overlook that 'A' and ['A'] are not the same kind of thing, and don't know what to
+/// make of 9.79 instead of 9.78.
 fn kinds(error: &str) -> Option<String> {
     let kind = |s: &str| match s.chars().next()? {
         '\'' | '"' => Some("a string"),
@@ -87,6 +88,10 @@ fn kinds(error: &str) -> Option<String> {
         _ => None,
     };
     let (a, b) = error.strip_prefix("AssertionError: ")?.split_once(" != ")?;
+    let numbers = a.parse::<f64>().ok().zip(b.split(' ').next()?.parse::<f64>().ok());
+    if numbers.is_some_and(|(a, b)| (a - b).abs() < b.abs() / 100.0) && a.contains('.') {
+        return Some(" (nearly right: maybe something is rounded too early, before the last step)".into());
+    }
     let (a, b) = (kind(a)?, kind(b)?);
     (a != b).then(|| format!(" (one is {a}, the other {b})"))
 }
@@ -147,6 +152,8 @@ mod tests {
         assert_eq!(digest("test result: FAILED. 1 passed; 1 failed", &dir), None);
         assert_eq!(kinds("AssertionError: 'A' != ['A']").as_deref(), Some(" (one is a string, the other a list)"));
         assert_eq!(kinds("AssertionError: None != 3").as_deref(), Some(" (one is None, the other a number)"));
+        assert!(kinds("AssertionError: 9.79 != 9.78").unwrap().starts_with(" (nearly right"));
+        assert_eq!((kinds("AssertionError: 1.5 != 9.78"), kinds("AssertionError: 1000 != 1001")), (None, None));
         assert_eq!((kinds("AssertionError: 1 != 2"), kinds("AssertionError: ValueError not raised")), (None, None));
         std::fs::remove_dir_all(&dir).unwrap();
     }

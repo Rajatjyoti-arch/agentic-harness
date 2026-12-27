@@ -30,6 +30,8 @@ pub struct Proof {
 /// How a result starts if the user refused the call. They need not be told that it wasn't done.
 pub const SAID_NO: &str = "The user said no";
 
+pub const CALCULATE: &str = if cfg!(windows) { "(7 + 4) / 2" } else { "awk 'BEGIN {print (7 + 4) / 2}'" };
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Problem {
     NoAnswer,
@@ -75,7 +77,11 @@ impl Problem {
             Problem::TestsFail(l) => format!("The tests still fail: \"{l}\". Look at what they expect, fix the cause in the code, and run them again."),
             Problem::Unsupported(f) => {
                 let maths = f.iter().any(|f| f.parse::<f64>().is_ok());
-                let how = if maths { " Don't calculate in your head: run a command that prints the number." } else { "" };
+                let how = if maths {
+                    format!(" Don't calculate in your head. Run a command that prints the number, like {CALCULATE}")
+                } else {
+                    String::new()
+                };
                 format!("Your answer contains facts that no tool result shows: {}. Check them with a tool, or leave them out.{how}", f.join(", "))
             }
         }
@@ -220,6 +226,24 @@ pub fn test_command(request: &str) -> Option<String> {
         option = arg.starts_with('-') && arg.len() > 1;
     }
     Some(line[start..end].trim_end().to_string())
+}
+
+/// What is missing if the user wants tests to pass.
+pub fn tests(request: &str, proofs: &[Proof]) -> Option<Problem> {
+    if !wants_tests(request) {
+        return None;
+    }
+    let last = proofs.iter().rev().find(|p| p.test);
+    if last.is_none() && proofs.iter().all(|p| p.looks) {
+        return Some(Problem::OnlyLooked);
+    }
+    if untested(proofs) || last.is_none() {
+        return Some(Problem::NotTested);
+    }
+    let out = &last.filter(|p| !p.ok)?.out;
+    let telling = |l: &&str| !l.trim().is_empty() && !l.starts_with('[');
+    let error = out.lines().rev().find(|l| l.contains("Error")).or(out.lines().rev().find(telling));
+    Some(Problem::TestsFail(one_line(error.unwrap_or("no output"), 160)))
 }
 
 /// Whether something was changed after the tests last ran.
@@ -802,19 +826,7 @@ pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) ->
         };
     }
 
-    let mut problems = Vec::new();
-    if wants_tests(request) {
-        let last = proofs.iter().rev().find(|p| p.test);
-        if last.is_none() && proofs.iter().all(|p| p.looks) {
-            problems.push(Problem::OnlyLooked);
-        } else if untested(proofs) || last.is_none() {
-            problems.push(Problem::NotTested);
-        } else if let Some(p) = last.filter(|p| !p.ok) {
-            let telling = |l: &&str| !l.trim().is_empty() && !l.starts_with('[');
-            let error = p.out.lines().rev().find(|l| l.contains("Error")).or(p.out.lines().rev().find(telling));
-            problems.push(Problem::TestsFail(one_line(error.unwrap_or("no output"), 160)));
-        }
-    }
+    let mut problems: Vec<Problem> = tests(request, proofs).into_iter().collect();
     if !admits {
         let used: Vec<String> = proofs.iter().map(|p| format!("{}\n{}", p.args, p.out)).collect();
         let touched = Evidence::new(&used.iter().map(String::as_str).collect::<Vec<_>>(), &[], "");

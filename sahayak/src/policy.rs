@@ -153,6 +153,13 @@ pub fn ignoring_case(cmd: &str) -> Option<String> {
     (other != cmd && !parts(cmd).iter().any(ignores) && risk(&other) == Risk::Reads).then_some(other)
 }
 
+/// Whether a command divides whole numbers and drops the rest: 40 / 11 gives 3.
+pub fn cuts_numbers(cmd: &str) -> bool {
+    let whole = |p: &Vec<String>| p[0] == "bc" && !p[1..].iter().any(|a| a.starts_with('-') && a.contains('l'));
+    let inside = cmd.split("$((").skip(1).any(|rest| rest.split("))").next().is_some_and(|x| x.contains('/')));
+    inside || cmd.contains('/') && !cmd.contains("scale") && parts(cmd).iter().any(whole)
+}
+
 /// The output of `ps aux | grep x` without this search itself, which small models take for the
 /// program that they look for.
 pub fn without_itself(out: &str, cmd: &str, request: &str) -> String {
@@ -963,6 +970,17 @@ mod tests {
         assert_eq!(cut("cd /tmp && nc -z a 1 |& grep x"), ["cd /tmp && nc -z a 1 / grep x"]);
         for none in ["ls", "ls; ls | wc", "a || b", "for f in *; do cat $f; done | wc -l"] {
             assert!(cuts(none).is_empty(), "{none}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn notices_whole_numbers() {
+        for cut in ["echo '(5 + 4) / 11' | bc", "echo $((40 / 11))", "echo 7/2 | bc -q"] {
+            assert!(cuts_numbers(cut), "{cut}");
+        }
+        for fine in ["echo 7/2 | bc -l", "echo 'scale=2; 7/2' | bc", "echo $((3 * 4)) > /tmp/a", "echo 3+4 | bc", "ls /a"] {
+            assert!(!cuts_numbers(fine), "{fine}");
         }
     }
 

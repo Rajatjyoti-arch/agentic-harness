@@ -16,6 +16,7 @@ pub mod msg;
 pub mod policy;
 pub mod ports;
 pub mod receipts;
+pub mod recipes;
 pub mod repair;
 pub mod scan;
 pub mod session;

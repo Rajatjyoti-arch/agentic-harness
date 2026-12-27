@@ -341,14 +341,15 @@ impl Agent {
 
         // What the model itself said proves nothing. Neither do corrections and summaries of
         // earlier exchanges, which quote it.
-        let opening = self.opening();
+        let (opening, files) = (self.opening(), self.where_files_are(request));
         let heard = self.msgs[1..].iter().filter_map(|m| match m {
             Msg::Tool { receipt: 1.., text, .. } => Some(text.as_str()),
             m => m.request(),
         });
-        let background = heard.chain([self.facts.as_str(), &opening]).collect::<Vec<_>>().join("\n");
+        let background = heard.chain([self.facts.as_str(), &opening, &files]).collect::<Vec<_>>().join("\n");
         let mut text = if self.msgs.len() == 1 { opening } else { String::new() };
         text.push_str(&self.extra(request));
+        text.push_str(&files);
         if !text.is_empty() {
             text.push('\n');
         }
@@ -422,7 +423,15 @@ impl Agent {
             let stuck = stuck && std::env::var("SAHAYAK_TRY").is_ok_and(|e| e.contains("heat"));
             // The higher, the more it differs from what is likely.
             let temperature = [if stuck { 0.8 } else { 0.2 }, 0.8, 1.1][again];
-            let r = match self.ask(t, temperature).await {
+            // Something is still to be done. Then a file that the model only shows is meant to be saved.
+            let open = !closing
+                && (run.changes == 0 || verify::tests(&run.request, &run.proofs).is_some() || self.broken(run).is_some());
+            let (request, cwd) = (&run.request, self.cwd.clone());
+            let shown = |text: &str| if open { crate::repair::shown_file(request, text, &cwd) } else { None };
+            // What follows after one that replaces a file would be explanations and untested guesses.
+            // In place of a file that doesn't exist, it could be just an example.
+            let enough = |text: &str| shown(text).is_some_and(|(path, ..)| crate::files::resolve(&cwd, &path).exists());
+            let r = match self.ask(t, temperature, &enough).await {
                 Err(LlmError::BadCall(why)) if unreadable < 2 => {
                     unreadable += 1;
                     self.push(Msg::automatic(format!(
@@ -471,9 +480,8 @@ impl Agent {
             problems.extend(self.broken(run));
             let undone =
                 |p: &Problem| matches!(p, Problem::OnlyLooked | Problem::NotTested | Problem::TestsFail(_) | Problem::Broken(_));
-            if (run.changes == 0 || problems.iter().any(undone))
-                && !(closing || r.cut)
-                && let Some((path, content, rest)) = crate::repair::shown_file(&run.request, &r.text, &self.cwd)
+            if !r.cut
+                && let Some((path, content, rest)) = shown(&r.text)
             {
                 let args = json!({"path": path, "content": content});
                 self.calls(rest, vec![Call { id: String::new(), name: "write".into(), args }], run).await;
@@ -535,7 +543,7 @@ impl Agent {
         })
     }
 
-    async fn ask(&mut self, t: &mut Turn, temperature: f64) -> Result<Reply, LlmError> {
+    async fn ask(&mut self, t: &mut Turn, temperature: f64, enough: &dyn Fn(&str) -> bool) -> Result<Reply, LlmError> {
         let (mut think, max_tokens) = {
             let c = self.shared.cfg.borrow();
             (c.think, c.max_tokens)
@@ -555,7 +563,7 @@ impl Agent {
             let mut state = State::load(&self.shared.home);
             let rate = state.speed.get(&self.llm.ep.model).map_or(0.0, |s| s.read);
             self.ui.start_reply();
-            let ask = Ask { msgs: &self.msgs, tools: &self.tools, names: &self.names, think, max_tokens, temperature };
+            let ask = Ask { msgs: &self.msgs, tools: &self.tools, names: &self.names, think, max_tokens, temperature, enough };
             match self.llm.chat(&ask, &self.shared.cancel, &|l| self.ui.live(l, new, rate)).await {
                 Ok(r) => {
                     let guess = self.size() as f64 / self.scale;

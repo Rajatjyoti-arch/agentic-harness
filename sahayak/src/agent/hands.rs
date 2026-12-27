@@ -7,7 +7,7 @@ use crate::policy::{self, Mode, Risk, Setting, Verdict};
 use crate::receipts::hide_secrets;
 use crate::text::{bare, one_line, page};
 use crate::ui::Answer;
-use crate::verify::SAID_NO;
+use crate::verify::{CALCULATE, SAID_NO};
 use crate::{files, repair, scan, web};
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -74,19 +74,40 @@ impl Agent {
                 }
             }
         }
-        if steps.is_empty() && experiment.contains("tree") {
-            let named: Vec<&String> = words.iter().filter(|w| w.contains('/') && files::resolve(&self.cwd, w).is_dir()).collect();
-            let about = ["file", "files", "folder", "folders", "directory", "directories"];
-            let folder = match named[..] {
-                [one] => one.as_str(),
-                [] if words.iter().any(|w| about.contains(&w.to_lowercase().as_str())) => ".",
-                _ => return steps,
-            };
-            if files::walk(&files::resolve(&self.cwd, folder), 60, Duration::from_millis(300)).is_some() {
-                steps.push(step("run", json!({"command": format!("find {folder}")})));
-            }
+        if steps.is_empty()
+            && experiment.contains("tree")
+            && let Some(folder) = self.about(request)
+            && files::walk(&files::resolve(&self.cwd, folder), 60, Duration::from_millis(300)).is_some()
+        {
+            steps.push(step("run", json!({"command": format!("find {folder}")})));
         }
         steps
+    }
+
+    /// The folder that a request is about, as it is named there.
+    fn about<'a>(&self, request: &'a str) -> Option<&'a str> {
+        let words: Vec<&str> = request.split_whitespace().map(bare).collect();
+        let named: Vec<&&str> = words.iter().filter(|w| w.contains('/') && files::resolve(&self.cwd, w).is_dir()).collect();
+        let about = ["file", "files", "folder", "folders", "directory", "directories"];
+        match named[..] {
+            [one] => Some(one),
+            [] if words.iter().any(|w| about.contains(&w.to_lowercase().as_str())) => Some("."),
+            _ => None,
+        }
+    }
+
+    /// Small models look into a folder with `ls` and forget what is below it.
+    pub(super) fn where_files_are(&self, request: &str) -> String {
+        let experiment = std::env::var("SAHAYAK_TRY").unwrap_or_default();
+        if experiment.contains("recipes") && cfg!(unix) {
+            return crate::recipes::fit(request, self.about(request));
+        }
+        if !experiment.contains("where") {
+            return String::new();
+        }
+        let Some(folder) = self.about(request) else { return String::new() };
+        let more = files::deeper(&files::resolve(&self.cwd, folder));
+        more.map_or(String::new(), |more| format!("{} has {more}.\n", if folder == "." { "This folder" } else { folder }))
     }
 
     /// Whether these calls make no difference: they have been made before and nothing has changed
@@ -736,6 +757,9 @@ impl Agent {
             {
                 hints.push(format!("[grep minds capital letters. With -i it also finds: {}]", one_line(such, 200)));
             }
+        }
+        if policy::cuts_numbers(command) {
+            hints.push(format!("[bc without -l and $((...)) leave out what comes after the point. This doesn't: {CALCULATE}]"));
         }
         hints.extend(self.left_out(command));
         hints.iter().map(|h| format!("\n{h}")).collect()

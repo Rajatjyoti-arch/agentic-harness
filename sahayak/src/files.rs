@@ -564,6 +564,30 @@ pub fn walk(folder: &Path, many: usize, long: Duration) -> Option<(BTreeMap<Path
     Some((found, complete))
 }
 
+/// Parts of a path that hold nothing a person has put there.
+fn skipped(rel: &str) -> bool {
+    rel.split('/').any(|part| part.starts_with('.') || SKIP.contains(&part))
+}
+
+/// All files and folders below one, unless there are too many to look at in half a second.
+fn much(root: &Path) -> Option<Vec<(String, bool)>> {
+    let (all, _) = walk(root, 20_000, Duration::from_millis(500))?;
+    let rel = |p: &Path| p.strip_prefix(root).unwrap_or(p).to_string_lossy().replace('\\', "/");
+    Some(all.iter().map(|(p, m)| (rel(p), m.is_dir())).filter(|(rel, _)| !skipped(rel)).collect())
+}
+
+/// How many files are in subfolders, and in which: "3 more files inside sub/ (2), other/ (1)".
+pub fn deeper(folder: &Path) -> Option<String> {
+    let mut inside: BTreeMap<String, usize> = BTreeMap::new();
+    for (rel, _) in much(&real(folder)?)?.iter().filter(|(_, is_folder)| !is_folder) {
+        if let Some((top, _)) = rel.split_once('/') {
+            *inside.entry(top.to_string()).or_default() += 1;
+        }
+    }
+    let list: Vec<String> = inside.iter().take(8).map(|(top, n)| format!("{top}/ ({n})")).collect();
+    (!list.is_empty()).then(|| format!("{} more files inside {}", inside.values().sum::<usize>(), list.join(", ")))
+}
+
 /// `ls` and `ls *.txt` leave out subfolders, and small models take what they show for everything.
 /// Says what else there is. `words` are those of one command.
 pub fn left_out(cwd: &Path, words: &[String]) -> Option<String> {
@@ -578,8 +602,6 @@ pub fn left_out(cwd: &Path, words: &[String]) -> Option<String> {
     if words.iter().any(descends) {
         return None;
     }
-    let much = |root: &Path| walk(root, 20_000, Duration::from_millis(500)).map(|(all, _)| all);
-    let skipped = |rel: &str| rel.split('/').any(|part| part.starts_with('.') || SKIP.contains(&part));
     let Some(pattern) = words.iter().find(named) else {
         let (flags, folders): (Vec<&String>, Vec<&String>) = words.get(1..)?.iter().partition(|w| w.starts_with('-'));
         let (what, folder) = match words[0].as_str() {
@@ -591,17 +613,7 @@ pub fn left_out(cwd: &Path, words: &[String]) -> Option<String> {
                 .iter()
                 .find_map(|w| Some((w.as_str(), w.strip_suffix('*').filter(|f| f.is_empty() || f.ends_with('/'))?)))?,
         };
-        let root = real(&resolve(cwd, folder))?;
-        let mut inside: BTreeMap<String, usize> = BTreeMap::new();
-        for (path, _) in much(&root)?.iter().filter(|(_, m)| !m.is_dir()) {
-            let rel = path.strip_prefix(&root).unwrap_or(path).to_string_lossy().replace('\\', "/");
-            if let Some((top, _)) = rel.split_once('/').filter(|_| !skipped(&rel)) {
-                *inside.entry(top.to_string()).or_default() += 1;
-            }
-        }
-        let list: Vec<String> = inside.iter().take(8).map(|(top, n)| format!("{top}/ ({n})")).collect();
-        return (!list.is_empty())
-            .then(|| format!("[{what} leaves out {} more files inside {}]", inside.values().sum::<usize>(), list.join(", ")));
+        return deeper(&resolve(cwd, folder)).map(|more| format!("[{what} leaves out {more}]"));
     };
     // The folder is what comes before the first part with a `*`.
     let start = pattern[..pattern.find('*')?].rfind('/').map_or(0, |i| i + 1);
@@ -609,11 +621,9 @@ pub fn left_out(cwd: &Path, words: &[String]) -> Option<String> {
     let (below, name) = (braces(&pattern[start..]), braces(pattern.rsplit('/').next()?));
     let fits = |patterns: &[String], s: &str| patterns.iter().any(|p| crate::text::glob(p, s));
     let more: Vec<String> = much(&root)?
-        .iter()
-        .map(|(p, m)| (p.strip_prefix(&root).unwrap_or(p).to_string_lossy().replace('\\', "/"), m.is_dir()))
+        .into_iter()
         .filter(|(rel, _)| !fits(&below, rel) && fits(&name, rel.rsplit('/').next().unwrap_or(rel)))
-        .filter(|(rel, _)| !skipped(rel))
-        .map(|(rel, folder)| if folder { rel + "/" } else { rel })
+        .map(|(rel, is_folder)| if is_folder { rel + "/" } else { rel })
         .collect();
     let shown = more[..more.len().min(5)].join(", ");
     (!more.is_empty()).then(|| format!("[{pattern} leaves out {} more with such a name: {shown}]", more.len()))

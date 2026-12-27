@@ -389,7 +389,8 @@ pub fn shown_file(request: &str, answer: &str, cwd: &Path) -> Option<(String, St
     let mut parts = answer.split("```");
     let mut rest = parts.next()?.to_string();
     while let (Some(block), Some(after)) = (parts.next(), parts.next()) {
-        let (language, code) = block.split_once('\n')?;
+        // With a word right behind it, this mark begins another block inside of the first.
+        let (language, code) = block.split_once('\n').filter(|_| after.is_empty() || after.starts_with(['\n', '\r']))?;
         let language = language.trim().to_lowercase();
         let ending = LANGUAGES.iter().find(|(l, _)| *l == language).map_or(language.as_str(), |(_, e)| e);
         let fits = |n: &&&str| files::resolve(cwd, n).extension().is_some_and(|e| language.is_empty() || *e == *ending);

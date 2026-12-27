@@ -83,14 +83,12 @@ impl World {
                     respond(&mut s, "500 Internal Server Error", "application/json", &json!({"error": e}).to_string()).await;
                 } else {
                     let why = if reply["cut"] == json!(true) { "length" } else { "stop" };
-                    let end = json!({"message": {"content": ""}, "done": true, "done_reason": why, "prompt_eval_count": tokens, "eval_count": 5});
-                    respond(
-                        &mut s,
-                        "200 OK",
-                        "application/x-ndjson",
-                        &format!("{}\n{end}\n", json!({"message": reply, "done": false})),
-                    )
-                    .await;
+                    let lines = reply["content"].as_str().unwrap_or("").split_inclusive('\n');
+                    let mut all: Vec<Value> = lines.map(|l| json!({"message": {"content": l}, "done": false})).collect();
+                    all.push(json!({"message": {"content": "", "tool_calls": reply["tool_calls"]}, "done": false}));
+                    all.push(json!({"message": {"content": ""}, "done": true, "done_reason": why, "prompt_eval_count": tokens, "eval_count": 5}));
+                    let all: String = all.iter().map(|v| format!("{v}\n")).collect();
+                    respond(&mut s, "200 OK", "application/x-ndjson", &all).await;
                 }
             }
         });
@@ -671,6 +669,9 @@ fn tests_run_by_themselves_until_they_pass() {
         let t = w.agent().turn(ask).await.unwrap();
         assert!(clean(&t) && t.calls == 3 && w.last().contains("ran by itself:"), "{:?} {}", t.problems, w.last());
         assert_eq!(std::fs::read_to_string(w.dir.join("one.py")).unwrap(), "def one():\n    return 1\n");
+        // Nobody waited for what comes after it.
+        let all = Value::from(w.msgs(2)).to_string();
+        assert!(all.contains("Here is one.py:") && !all.contains("should pass now"), "{all}");
         // Somebody who can be asked is not asked after every change.
         let w = World::new(Mode::Ask, 8192, vec![write(1), say("one.py is finished.")]).await.with(&files);
         assert!(!w.agent().turn(ask).await.unwrap().problems.is_empty() && !w.last().contains("by itself"));
