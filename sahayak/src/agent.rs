@@ -215,8 +215,6 @@ struct Run {
     wrote: Vec<(PathBuf, bool)>,
     /// What failed when tests last ran.
     failures: Option<String>,
-    /// The last change made no difference to that.
-    same_failures: bool,
 }
 
 /// An earlier run of the same call.
@@ -237,7 +235,11 @@ impl Agent {
         if helper {
             shelf.retain(|i| i.def.name != "delegate");
         }
-        let tools = core_tools();
+        let mut tools = core_tools();
+        if shared.cfg.borrow().offline {
+            tools.retain(|t| t.name != "web");
+            shelf.retain(|i| i.def.name != "browser");
+        }
         let mut a = Self {
             ledger: Ledger::open(&session.dir),
             undo: Undo::new(session.dir.join("undo")),
@@ -419,10 +421,8 @@ impl Agent {
                     "[automatic] Stop calling tools now. Say what you found, and what is still open.".into(),
                 ));
             }
-            let stuck = run.repeats > 0 || run.same_failures;
-            let stuck = stuck && std::env::var("SAHAYAK_TRY").is_ok_and(|e| e.contains("heat"));
             // The higher, the more it differs from what is likely.
-            let temperature = [if stuck { 0.8 } else { 0.2 }, 0.8, 1.1][again];
+            let temperature = [0.2, 0.8, 1.1][again];
             // Something is still to be done. Then a file that the model only shows is meant to be saved.
             let open = !closing
                 && (run.changes == 0 || verify::tests(&run.request, &run.proofs).is_some() || self.broken(run).is_some());

@@ -143,7 +143,7 @@ All of these are optional and go into the same file.
 | `"think": true` | let the model reason before each step |
 | `"browser": {"show": true}` | show the browser window |
 | `"search_url": "http://nas.local/search?q="` | your own search page |
-| `"sandbox_network": false` | no network for commands in the sandbox |
+| `"offline": true` | the same as `--offline`: no web, no browser, and no network for commands. The model server and your MCP servers are still used |
 | `"command_minutes": 15`, `"max_steps": 25` | limits |
 
 Skills in the usual `SKILL.md` layout are found in `.agents/skills`, `.claude/skills` and

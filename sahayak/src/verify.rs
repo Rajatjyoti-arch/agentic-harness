@@ -179,7 +179,7 @@ pub fn is_test(command: &str) -> bool {
 }
 
 /// Whether a request is done only when tests pass. "Which tests fail?" is not.
-fn wants_tests(request: &str) -> bool {
+pub fn wants_tests(request: &str) -> bool {
     let low = request.to_lowercase();
     let has = |list: &[&str]| words(&low).iter().any(|w| list.contains(w));
     let work = [

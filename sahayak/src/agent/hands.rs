@@ -25,6 +25,19 @@ struct Did {
 
 const TAKEN_BACK: &str = "Taken back";
 
+/// The lines of a text that an older one doesn't have, if that is less than a third of them. The
+/// first says where the text comes from.
+fn news(text: &str, old: &str) -> Option<String> {
+    let old: HashSet<&str> = old.lines().collect();
+    let (known, new): (Vec<&str>, Vec<&str>) = text.lines().skip(1).filter(|l| !l.is_empty()).partition(|l| old.contains(l));
+    (known.len() > new.len() * 2).then(|| new.join("\n"))
+}
+
+fn is_address(target: &str) -> bool {
+    let host = |f: &scan::Fact| f.kind == scan::Kind::Host && target.starts_with(&f.text);
+    web::is_nearby(target) || target.contains("://") || !target.contains(' ') && scan::facts(target).iter().any(host)
+}
+
 fn failed(why: impl Into<String>) -> Did {
     Did { ok: false, looks: true, content: false, out: why.into(), ms: 0 }
 }
@@ -74,23 +87,17 @@ impl Agent {
                 }
             }
         }
-        if steps.is_empty()
-            && experiment.contains("tree")
-            && let Some(folder) = self.about(request)
-            && files::walk(&files::resolve(&self.cwd, folder), 60, Duration::from_millis(300)).is_some()
-        {
-            steps.push(step("run", json!({"command": format!("find {folder}")})));
-        }
         steps
     }
 
     /// The folder that a request is about, as it is named there.
     fn about<'a>(&self, request: &'a str) -> Option<&'a str> {
         let words: Vec<&str> = request.split_whitespace().map(bare).collect();
-        let named: Vec<&&str> = words.iter().filter(|w| w.contains('/') && files::resolve(&self.cwd, w).is_dir()).collect();
+        let named: Vec<&&str> =
+            words.iter().filter(|w| w.contains(['/', '.']) && files::resolve(&self.cwd, w).exists()).collect();
         let about = ["file", "files", "folder", "folders", "directory", "directories"];
         match named[..] {
-            [one] => Some(one),
+            [one] if files::resolve(&self.cwd, one).is_dir() => Some(one),
             [] if words.iter().any(|w| about.contains(&w.to_lowercase().as_str())) => Some("."),
             _ => None,
         }
@@ -99,15 +106,17 @@ impl Agent {
     /// Small models look into a folder with `ls` and forget what is below it.
     pub(super) fn where_files_are(&self, request: &str) -> String {
         let experiment = std::env::var("SAHAYAK_TRY").unwrap_or_default();
-        if experiment.contains("recipes") && cfg!(unix) {
-            return crate::recipes::fit(request, self.about(request));
+        let mut told = String::new();
+        if experiment.contains("where")
+            && let Some(folder) = self.about(request)
+            && let Some(more) = files::deeper(&files::resolve(&self.cwd, folder))
+        {
+            told = format!("{} has {more}.\n", if folder == "." { "This folder" } else { folder });
         }
-        if !experiment.contains("where") {
-            return String::new();
+        if experiment.contains("recipes") && cfg!(unix) && !verify::wants_tests(request) {
+            told += &crate::recipes::fit(request, self.about(request));
         }
-        let Some(folder) = self.about(request) else { return String::new() };
-        let more = files::deeper(&files::resolve(&self.cwd, folder));
-        more.map_or(String::new(), |more| format!("{} has {more}.\n", if folder == "." { "This folder" } else { folder }))
+        told
     }
 
     /// Whether these calls make no difference: they have been made before and nothing has changed
@@ -245,7 +254,10 @@ impl Agent {
         }
         run.changes += usize::from(!did.looks);
         let same = again.filter(|s| self.ledger.output(s.receipt).is_some_and(|o| o == out));
-        if same.is_some() {
+        // With other words, a search often finds the same pages, and reading them takes a while.
+        let search = name == "web" && !is_address(&said);
+        let known = run.proofs.iter().find_map(|p| Some((p.n, search.then(|| news(&out, &p.out)).flatten()?)));
+        if same.is_some() || known.is_some() {
             run.repeats += 1;
         } else if did.ok {
             run.repeats = 0;
@@ -260,6 +272,11 @@ impl Agent {
             Some(s) => {
                 format!("This is exactly the same as r{}. Nothing has changed. Use that result, or do something else.", s.receipt)
             }
+            None if known.is_some() => known.as_ref().map_or(String::new(), |(r, new)| {
+                format!(
+                    "These are mostly the same pages as in r{r}. Use that result, or do something else. Only this is new:\n{new}"
+                )
+            }),
             None if name == "read" => out.clone(),
             None if failures.is_some() => {
                 // A change that makes no difference is hard to notice for a small model.
@@ -304,7 +321,6 @@ impl Agent {
             text = "(done, no output)".into();
         }
         if test {
-            run.same_failures = failures.is_some() && failures == run.failures;
             run.failures = failures;
         }
         run.done.push((name.to_string(), args, tainted));
@@ -586,13 +602,13 @@ impl Agent {
         let risk = policy::risk(command);
         let programs = if let Risk::Changes(p) = &risk { p.clone() } else { vec![] };
         let outside: Vec<String> = programs.iter().map(|p| format!("out:{p}")).collect();
-        let (minutes, network, fenced, trusted) = {
+        let (minutes, offline, fenced, trusted) = {
             let c = self.shared.cfg.borrow();
             // The user has said "always" to these programs outside the sandbox.
             let trusted = !outside.is_empty() && outside.iter().all(|k| c.allow.contains(k)) && !self.tainted;
             // Inside the sandbox a command can delete only what is kept.
-            let fenced = c.sandbox && (c.mode != Mode::Full || matches!(risk, Risk::Deletes(_)));
-            (c.command_minutes, c.sandbox_network, fenced, trusted)
+            let fenced = c.sandbox && (c.mode != Mode::Full || c.offline || matches!(risk, Risk::Deletes(_)));
+            (c.command_minutes, c.offline, fenced, trusted && !c.offline)
         };
         let tmp = command.contains("/tmp");
         let boxed = fenced && exec::sandbox_available() && !(tmp && risk != Risk::Reads && self.means_real_tmp());
@@ -620,7 +636,7 @@ impl Agent {
             Risk::Reads if fenced && !asked => Fence::Look { tmp },
             // Without network after reading web text: it may have asked to send something out.
             Risk::Changes(_) | Risk::Deletes(_) | Risk::Dangerous(_) if boxed && !trusted => {
-                Fence::Folder { tmp, network: network && (asked || !self.tainted) }
+                Fence::Folder { tmp, network: !offline && (asked || !self.tainted) }
             }
             _ => Fence::None,
         };
@@ -638,7 +654,7 @@ impl Agent {
                     outside,
                     Fence::None,
                 ))
-            } else if !network && exec::needs_network(&out.text) {
+            } else if !network && !offline && exec::needs_network(&out.text) {
                 Some((
                     "this needs the network, which is off because the conversation contains text from the web. Allow it this once?",
                     vec![],
@@ -653,6 +669,9 @@ impl Agent {
                     Err(e) => out.text.push_str(&format!("\n[the sandbox only allows changes in the working folder. {e}]")),
                 }
             }
+        }
+        if offline && !out.ok() && exec::needs_network(&out.text) {
+            out.text.push_str("\n[the user has switched off the network]");
         }
         let looks = risk == Risk::Reads;
         out.text = policy::without_itself(&out.text, command, &self.last_request);
@@ -870,10 +889,7 @@ impl Agent {
 
     async fn web(&mut self, target: &str) -> Did {
         let target = target.trim();
-        let is_address = web::is_nearby(target)
-            || target.contains("://")
-            || scan::facts(target).iter().any(|f| f.kind == scan::Kind::Host && target.starts_with(&f.text))
-                && !target.contains(' ');
+        let is_address = is_address(target);
         if is_address && let Err(e) = self.may_open(target).await {
             return failed(e);
         }

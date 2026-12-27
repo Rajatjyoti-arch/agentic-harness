@@ -15,7 +15,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - id: round
-        run: echo "list=$(jq -c . sahayak/compare/round.json)" >> "$GITHUB_OUTPUT"
+        # Each group stands for all combinations of what it lists.
+        run: |
+          list=$(jq -c '{include: [.[] | . as $all | .harness[] as $harness | .jobs[] as $jobs
+            | ($all.try // [""])[] as $try | ($all.again // [1])[] as $again
+            | {$harness, $jobs, $try, $again, minutes: $all.minutes}]}' sahayak/compare/round.json)
+          echo "list=$list" >> "$GITHUB_OUTPUT"
       - run: cargo build --locked --release -p sahayak
       - uses: actions/upload-artifact@v4
         with:
@@ -84,6 +89,8 @@ jobs:
             sahayak/compare/setup.sh "$1"
             python3 "sahayak/compare/$1.py" "${@:2}" > jobs.json
             what=(--jobs jobs.json)
+            # Solutions of public tasks can be found on the web. The other harnesses have no such switch.
+            [ ${{ matrix.harness }} != sahayak ] || what+=(--offline)
           fi
           if [ ${{ matrix.harness }} != sahayak ]; then
             what+=(--others --with ${{ matrix.harness }}="$PWD/sahayak/compare/run.sh ${{ matrix.harness }}")

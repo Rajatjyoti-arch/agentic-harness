@@ -52,7 +52,8 @@ pub struct Config {
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub allow: BTreeSet<String>,
     pub sandbox: bool,
-    pub sandbox_network: bool,
+    /// No web, no browser, and no network for commands.
+    pub offline: bool,
     pub max_steps: usize,
     pub max_tokens: usize,
     pub command_minutes: u64,
@@ -77,7 +78,7 @@ impl Default for Config {
             think: false,
             allow: BTreeSet::new(),
             sandbox: true,
-            sandbox_network: true,
+            offline: false,
             max_steps: 25,
             max_tokens: 1500,
             command_minutes: 15,

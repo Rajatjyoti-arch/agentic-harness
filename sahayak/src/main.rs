@@ -41,6 +41,7 @@ options
   --model NAME  --url URL      which model to use, on which server
   --ctx N                      context window in tokens
   --think                      let the model reason before it acts: slower, sometimes better
+  --offline                    no web, no browser, and no network for commands
   --json                       with -p or swarm: answers, checks, receipts and cost as JSON
   --with NAME='COMMAND'        bench: another harness; it gets $PROMPT, $MODEL, $URL and $CTX
   --others                     bench: leave Sahayak out, and measure only those
@@ -74,6 +75,7 @@ struct Args {
     url: Option<String>,
     ctx: Option<usize>,
     think: bool,
+    offline: bool,
     with: Vec<(String, String)>,
     others: bool,
     only: Vec<String>,
@@ -106,6 +108,7 @@ fn parse() -> Result<Option<Args>, String> {
                 a.mode = Some(Mode::parse(&v).ok_or(format!("there is no mode \"{v}\"; use read, ask, auto or full"))?);
             }
             "--think" => a.think = true,
+            "--offline" => a.offline = true,
             "--model" => a.model = Some(value()?),
             "--url" => {
                 let v = value()?;
@@ -179,6 +182,7 @@ async fn run(a: Args) -> Result<ExitCode, String> {
         cfg.mode = m;
     }
     cfg.think |= a.think;
+    cfg.offline |= a.offline;
     let ep = endpoint(&a, &cfg).await?;
     if word(0) == "bench" {
         return compare(&a, &ep).await;
@@ -566,10 +570,11 @@ async fn compare(a: &Args, ep: &Endpoint) -> Result<ExitCode, String> {
     let mut harnesses = vec![Harness {
         name: "sahayak".into(),
         command: format!(
-            "SAHAYAK_HOME=\"{}\" \"{}\" -p \"$PROMPT\" --mode auto --url \"$URL\" --model \"$MODEL\" --ctx {}",
+            "SAHAYAK_HOME=\"{}\" \"{}\" -p \"$PROMPT\" --mode auto --url \"$URL\" --model \"$MODEL\" --ctx {}{}",
             root.join("home").display(),
             me.display(),
-            ep.ctx
+            ep.ctx,
+            if a.offline { " --offline" } else { "" }
         ),
     }];
     if a.others {

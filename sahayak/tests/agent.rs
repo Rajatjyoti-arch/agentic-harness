@@ -62,6 +62,12 @@ impl World {
         tokio::task::spawn_local(async move {
             while let Ok((mut s, _)) = l.accept().await {
                 let Some(r) = request(&mut s).await else { continue };
+                if let Some(query) = r.path.strip_prefix("/search?q=") {
+                    let found = |n: u32| format!("<p><a href=\"http://site{n}.example/\">Kettle {n}</a></p>");
+                    let page: String = (1..7).map(found).collect();
+                    respond(&mut s, "200 OK", "text/html", &format!("{page}<p>You asked for {query}</p>")).await;
+                    continue;
+                }
                 if r.path != "/api/chat" {
                     respond(&mut s, "200 OK", "application/json", "{}").await;
                     continue;
@@ -423,6 +429,44 @@ fn looking_again_shows_what_changed_by_itself() {
             .with(&[("state", "waiting")]);
         w.agent().turn("wait until the file state changes").await.unwrap();
         assert!(w.last().contains("exactly the same as r1"), "{}", w.last());
+    });
+}
+
+#[test]
+fn a_search_that_finds_the_same_pages_shows_only_what_is_new() {
+    on(async {
+        let search = |words: &str| call("web", json!({"target": words}));
+        let script = vec![search("blue kettle"), search("blue kettle shop"), say("There are kettles 1 to 6.")];
+        let w = World::new(Mode::Auto, 8192, script).await;
+        w.shared.cfg.borrow_mut().search_url = Some(format!("{}/search?q=", w.llm.ep.url));
+        w.agent().turn("search the web for blue kettles").await.unwrap();
+        let told = w.msgs(1).last().unwrap().to_string();
+        assert!(told.contains("Kettle 6") && told.contains("You asked for blue"), "{told}");
+        let told = w.last();
+        assert!(told.contains("the same pages as in r1") && told.contains("shop") && !told.contains("Kettle 6"), "{told}");
+    });
+}
+
+#[test]
+#[cfg(unix)] // for its command
+fn offline_nothing_reaches_the_network() {
+    on(async {
+        if !exec::sandbox_available() || sys::which("curl").is_none() {
+            eprintln!("skipped: no sandbox or no curl here");
+            return;
+        }
+        let there = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("http://{}/", there.local_addr().unwrap());
+        let get = run(&format!("curl -sS -m 3 -o page.html {at}"));
+        let script = vec![call("web", json!({"target": "blue kettles"})), get, say("I can't reach it.")];
+        // Also without the sandbox that this mode normally does without.
+        let w = World::new(Mode::Full, 8192, script).await;
+        w.shared.cfg.borrow_mut().offline = true;
+        w.agent().turn(&format!("save {at} as page.html")).await.unwrap();
+        let tools = w.seen.borrow()[0]["tools"].to_string();
+        assert!(!tools.contains("Search the web") && tools.contains("Run a "), "{tools}");
+        assert!(w.msgs(1).last().unwrap().to_string().contains("no tool called"), "{:?}", w.msgs(1).last());
+        assert!(w.last().contains("the user has switched off the network"), "{}", w.last());
     });
 }
 
