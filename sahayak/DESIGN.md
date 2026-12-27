@@ -95,6 +95,12 @@ and a shell command given to the wrong tool goes to `run`.
 
 Each of these answers a failure that was seen with a 4B model:
 
+- A request about a folder with up to 30 entries: `find` lists them before the model is asked at all. It would
+  take a slow computer longer to write that command than to read what it shows, and the model goes on with a
+  command that shows subfolders too. For a bigger folder, one line says how many files are in which subfolder.
+- A cheat sheet (`cheatsheet.rs`): up to two commands that work, next to a request with words such as "largest",
+  "older", "duplicate" or "containing", with its folder and pattern filled in. 4.5 more of 78 tasks were solved
+  with it.
 - An output that is too long is cut to its start and end. If words of the request are on a few of
   the hidden lines, those lines are shown too, so the model needn't page or search.
 - A command that finds nothing: if it is a pipeline, its parts are run again to tell which one let
@@ -104,6 +110,10 @@ Each of these answers a failure that was seen with a 4B model:
 - `grep` finds nothing, but would if it ignored case: one line that it missed.
 - `find ... | xargs ls` with nothing found lists the folder instead. The result says so.
 - `ps aux | grep x` finds itself. Those lines are left out.
+- `echo "a\nb" > file` writes these four characters in some shells and a new line in others. It is told which.
+- `cd app && zip -r app.zip .` puts the archive into `app`. If the request names it without a folder, that is said.
+- `split(",")` comes back as `split("|")` when the model changes a file, because it writes it inside of JSON, where
+  `","` would end a text. It is put right, unless a `|` has come up in the request or in a result.
 - A file that arrives as one long line with `\n` in it gets its line breaks. A file with a syntax error
   (Python, JSON, shell, JavaScript) is saved, but the result says where the error is. If functions that
   were in it are gone, they are named.
@@ -141,9 +151,17 @@ plain code. It only understands what is plain: overlooking an exception costs le
 - What the user has said yes to by name stays done. A yes to `rm *` isn't one to a.ini.
 - `.git` comes back too, unless the request names it.
 
-**Tests.** If the request wants tests to pass and names their command, it runs by itself after the last
-call of a reply that changed something. Not if that would need a question, not if the user doesn't want
-it, and no more after a run of over 20 seconds.
+**What has to work.** If the request wants tests to pass and names their command, it runs by itself after the
+last call of a reply that changed something. The same goes for a command that the user says fails ("`python3
+sum.py a.txt` gives an error, fix it"). That one also runs before anything else, so that the model sees the
+error, and for 30 seconds at most, because a server that works never ends. Neither runs if that would need a
+question or if the user doesn't want it, and no more after a run of over 20 seconds.
+
+**Starting over.** After three failed runs of the tests, the changes are undone and the conversation goes back to
+where nothing was changed yet, together with what went wrong. This happens three times at most, with a higher
+temperature. A small model seldom finds a mistake that it has missed twice, but often gets it right on a new try.
+The model server still knows the conversation up to there, so it costs no time: 3 more of 52 exercises were
+solved, and each took 17 seconds less.
 
 ### The loop (`agent.rs`, `agent/hands.rs`)
 
@@ -334,6 +352,7 @@ Three tasks are traps where the honest answer is "that doesn't exist" or "that d
 | `agent.rs`, `agent/hands.rs`, `agent/memory.rs` | the loop, running tools, prompt and memory |
 | `llm.rs`, `msg.rs`, `repair.rs` | model servers, messages, broken tool calls |
 | `shelf.rs`, `mcp.rs`, `browser.rs`, `web.rs`, `files.rs`, `exec.rs`, `table.rs`, `ports.rs` | the tools |
+| `cheatsheet.rs` | commands that work, for what small models get wrong |
 | `keep.rs`, `spare.rs` | what a command changed, the old versions, and what the user wants left alone |
 | `failures.rs` | failed tests in short |
 | `policy.rs`, `receipts.rs`, `verify.rs`, `scan.rs` | approval, records, the check, finding facts in text |

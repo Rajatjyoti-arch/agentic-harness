@@ -396,7 +396,7 @@ impl Agent {
         text.push_str(&self.extra(request));
         text.push_str(&hint);
         // The numbers and names in them are examples, so they are no evidence.
-        text.push_str(&crate::recipes::fit(request, self.about(request)));
+        text.push_str(&crate::cheatsheet::fit(request, self.about(request)));
         if !text.is_empty() {
             text.push('\n');
         }

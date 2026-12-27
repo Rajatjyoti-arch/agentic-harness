@@ -385,25 +385,20 @@ impl Agent {
         {
             args["content"] = lines.into();
         }
-        // Where a bar has come up, it may be meant.
-        let heard = |m: &Msg| match m {
-            Msg::Tool { text, .. } => text.replace("||", "").contains('|'),
-            m => m.request().is_some_and(|r| r.contains('|') || r.contains("pipe")),
-        };
-        if matches!(def.name.as_str(), "write" | "edit")
-            && !self.msgs.iter().any(heard)
-            && let Some(file) = args["path"].as_str().and_then(|p| std::fs::read_to_string(files::resolve(&self.cwd, p)).ok())
-        {
-            for part in ["content", "old", "new"] {
-                if let Some(right) = args[part].as_str().and_then(|text| repair::commas(&file, text)) {
-                    args[part] = right.into();
-                }
-            }
-        }
         // The user, or a result, may speak of the other folder.
         let known = |name: &str| self.msgs.iter().any(|m| !matches!(m, Msg::Assistant { .. }) && m.text().contains(name));
         if let Some(path) = args["path"].as_str().and_then(|p| repair::mistyped(&self.cwd, p, known)) {
             args["path"] = path.into();
+        }
+        if matches!(def.name.as_str(), "write" | "edit")
+            && let Some(file) = args["path"].as_str().and_then(|p| std::fs::read_to_string(files::resolve(&self.cwd, p)).ok())
+        {
+            // Where a bar has come up, it may be meant.
+            let bars = |m: &Msg| match m {
+                Msg::Tool { text, .. } => text.replace("||", "").contains('|'),
+                m => m.request().is_some_and(|r| r.contains('|') || r.contains("pipe")),
+            };
+            repair::mend_copies(&file, &mut args, self.msgs.iter().any(bars));
         }
         for r in def.params["required"].as_array().into_iter().flatten().filter_map(Value::as_str) {
             if args[r].is_null() {

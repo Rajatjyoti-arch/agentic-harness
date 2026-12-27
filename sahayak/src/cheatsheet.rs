@@ -5,9 +5,9 @@
 use crate::text::bare;
 
 /// Words of a request that call for it, the command, and what it gives.
-type Recipe = (&'static [&'static str], &'static str, &'static str);
+type Line = (&'static [&'static str], &'static str, &'static str);
 
-const ALL: &[Recipe] = &[
+const ALL: &[Line] = &[
     (
         &["empty files", "empty folders", "empty directories", "zero-length", "zero-byte"],
         "find FOLDER -type fNAME -empty",
@@ -107,7 +107,7 @@ mod tests {
 
     #[test]
     fn they_fit_and_they_work() {
-        let d = std::env::temp_dir().join(format!("sahayak-recipes-{}", crate::sys::new_id()));
+        let d = std::env::temp_dir().join(format!("sahayak-cheatsheet-{}", crate::sys::new_id()));
         std::fs::create_dir_all(d.join("sub")).unwrap();
         let big = "x\n".repeat(600);
         for (name, text) in

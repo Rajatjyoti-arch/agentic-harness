@@ -75,8 +75,13 @@ conversation. If a command goes against them, those files are back at once, and 
 
 **It tests what it writes.** Name the command for your tests, and in `auto` it runs by itself after every
 change: "finish bob.py so that the tests pass, they run with `python3 -m unittest bob_test`". The model sees
-what the failing test does and what went wrong, and it isn't finished while tests fail. Python, JSON, shell
-and JavaScript files are checked for syntax errors as soon as they are written.
+what the failing test does and what went wrong, and it isn't finished while tests fail. After three failures it
+throws its changes away and starts over with what it has learned. A command that you say is broken ("`python3
+sum.py a.txt` gives an error, fix it") is tried first, and again after each change. Python, JSON, shell and
+JavaScript files are checked for syntax errors as soon as they are written.
+
+**It gives a small model a head start.** Ask about a folder, and what is in it comes with your question. Ask for
+the largest files, duplicates or what is older than a week, and the model gets the command that does it.
 
 **It can measure itself against others.** See [Compare harnesses](#compare-harnesses).
 

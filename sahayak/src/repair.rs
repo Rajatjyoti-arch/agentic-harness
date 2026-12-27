@@ -8,6 +8,7 @@ use crate::msg::ToolDef;
 use crate::text::bare;
 use crate::{files, verify};
 use serde_json::{Map, Value};
+use std::ops::Range;
 use std::path::Path;
 
 /// Parses JSON, forgiving the usual mistakes. `None` means it is not recoverable, which includes
@@ -502,11 +503,62 @@ pub fn tool_name(wrote: &str, exists: &[String]) -> Option<String> {
         .map(|(_, n)| n.clone())
 }
 
-/// Small models copy `split(",")` out of a file as `split("|")`: they write it inside of JSON, where
-/// `","` would end one text and begin the next.
-pub fn commas(file: &str, text: &str) -> Option<String> {
-    let (slip, right) = ("\"|\"", "\",\"");
-    (text.contains(slip) && file.contains(right) && !file.contains(slip)).then(|| text.replace(slip, right))
+/// Short texts that small models garble when they copy them out of a file: they write them inside of
+/// JSON, where `","` would end one text and begin the next. Qwen3 4B gets `", "` wrong 6 times of 9.
+const FRAGILE: [&str; 4] = [r#"",""#, r#"", ""#, r#"": ""#, r#""</""#];
+
+/// Whether this can be what it made of one. `bars`: a `|` may be meant.
+fn slip(right: &str, wrong: &str, bars: bool) -> bool {
+    let inner = &wrong[1..wrong.len() - 1];
+    match (right, wrong) {
+        (r#"",""#, r#""|""#) => !bars,
+        (r#"", ""#, r#""., ""#) | (r#""</""#, r#""<""#) => true,
+        // `"", " "` and `":\ "`. Nobody writes that, but `"\n"` and `"\\"` are fine.
+        _ => inner.contains(['"', '\\']) && !inner.contains(char::is_alphanumeric) && ![r#"\""#, r"\\"].contains(&inner),
+    }
+}
+
+/// Where a line has such a slip, and what belongs there: it is otherwise the same as one in the file.
+/// shortcut: finds one in a line; compare all quoted texts once a model is seen to garble two.
+fn garbled(line: &str, was: &str, piece: bool, bars: bool) -> Option<(Range<usize>, &'static str)> {
+    let quotes: Vec<usize> = line.match_indices('"').map(|(i, _)| i).collect();
+    FRAGILE.into_iter().find_map(|right| {
+        was.match_indices(right).find_map(|(i, _)| {
+            let (before, after) = (&was[..i], &was[i + right.len()..]);
+            let fits = |r: &Range<usize>| {
+                let (left, rest) = (&line[..r.start], &line[r.end..]);
+                left == before && rest == after || piece && before.ends_with(left) && after.starts_with(rest)
+            };
+            let texts =
+                quotes.iter().flat_map(|a| quotes.iter().filter(move |b| (*a + 2..*a + 8).contains(*b)).map(|b| *a..*b + 1));
+            texts.filter(fits).find(|r| slip(right, &line[r.clone()], bars)).map(|r| (r, right))
+        })
+    })
+}
+
+/// Puts such slips right in a call of `write` or `edit`.
+pub fn mend_copies(file: &str, args: &mut Value, bars: bool) {
+    let was: Vec<&str> = file.lines().map(str::trim).filter(|l| FRAGILE.iter().any(|f| l.contains(f))).collect();
+    let mut known = vec![];
+    if !bars && file.contains(FRAGILE[0]) && !file.contains(r#""|""#) {
+        known.push((r#""|""#.to_string(), FRAGILE[0]));
+    }
+    for part in ["old", "content", "new"] {
+        let Some(mut text) = args[part].as_str().map(str::to_string) else { continue };
+        for line in text.clone().lines().map(str::trim).filter(|l| !file.contains(l)) {
+            // The text to replace has to be in the file, so any piece of a line will do.
+            let Some((at, right)) = was.iter().find_map(|w| garbled(line, w, part == "old", bars)) else { continue };
+            text = text.replace(line, &format!("{}{right}{}", &line[..at.start], &line[at.end..]));
+            let wrong = &line[at];
+            if part == "old" && !file.contains(wrong) {
+                known.push((wrong.to_string(), right));
+            }
+        }
+        for (wrong, right) in &known {
+            text = text.replace(wrong, right);
+        }
+        args[part] = text.into();
+    }
 }
 
 /// The part of a path below a folder.
@@ -547,6 +599,51 @@ fn distance(a: &str, b: &str) -> usize {
 mod tests {
     use super::*;
     use serde_json::json as j;
+
+    #[test]
+    fn what_was_miscopied_into_json_is_put_right() {
+        let file = r#"a, b = l.split(",")
+print(", ".join(t))
+d = {": ": 1}
+x = "<" + t + ">" + "</" + t
+y = z
+"#;
+        let mend = |mut args: Value, bars| {
+            mend_copies(file, &mut args, bars);
+            args
+        };
+        // All of these have been seen.
+        for (right, wrong) in [
+            (r#"l.split(",")"#, r#"l.split("|")"#),
+            (r#"", ".join"#, r#""., ".join"#),
+            (r#"", ".join"#, r#""", " ".join"#),
+            (r#"", ".join"#, r#""\, ".join"#),
+            (r#"", ".join"#, r#""\", ".join"#),
+            (r#"{": ""#, r#"{":\ ""#),
+            (r#""</" + t"#, r#""<" + t"#),
+            (r#""</" + t"#, r#""\" + t"#),
+        ] {
+            // In a whole file, and in a piece of it that is replaced.
+            let at = file.rfind(right).unwrap();
+            let wrote = format!("# new\n{}{wrong}{}", &file[..at], &file[at + right.len()..]);
+            assert_eq!(mend(j!({"content": wrote}), false)["content"], format!("# new\n{file}"), "{wrong}");
+            let line = |s: &str| s.lines().find(|l| l.contains(if s == file { right } else { wrong })).unwrap().to_string();
+            let (old, bad) = (line(file), line(&wrote));
+            let mended = mend(j!({"old": bad, "new": format!("{bad}  # done")}), false);
+            assert_eq!(mended["old"], old, "{wrong}");
+            assert!(right.starts_with("\"</") || mended["new"] == format!("{old}  # done"), "{mended}");
+        }
+        // These may well be meant.
+        for fine in [
+            j!({"content": "w.strip(\"., \")\n\"<\" + b\nprint(\"\\n\".join(t))"}),
+            j!({"old": "y = z", "new": "y = \"<\" + t"}),
+            j!({"old": "print(\", \".join(t))", "new": "print(\",\".join(t))"}),
+        ] {
+            assert_eq!(mend(fine.clone(), false), fine);
+        }
+        let bar = j!({"content": "a, b = l.split(\"|\")"});
+        assert_eq!(mend(bar.clone(), true), bar);
+    }
 
     #[test]
     fn line_breaks_that_were_escaped_twice() {
