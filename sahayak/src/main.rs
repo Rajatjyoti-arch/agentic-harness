@@ -47,7 +47,8 @@ options
   --others                     bench: leave Sahayak out, and measure only those
   --only a,b  --minutes N      bench: some of the jobs, and how long each may take (now: 10)
   --jobs FILE                  bench: your own jobs, see the README
-  --out FILE  --port N         bench: details as JSON; meter: where to listen (now: 11500)
+  --out FILE                   bench: details as JSON; meter: all that is asked and answered
+  --port N                     meter: where to listen (now: 11500)
 
 With -p nobody can be asked, so what needs a yes is left out: see --mode. It ends with
 0 when all is well, 1 after an error, 3 if the answer could not be confirmed, and 4 if
@@ -545,7 +546,7 @@ async fn server_of(a: &Args, cfg: &Config) -> String {
 
 async fn measure(a: &Args, cfg: &Config) -> Result<ExitCode, String> {
     let to = server_of(a, cfg).await;
-    let (url, tally) = bench::meter(a.port.unwrap_or(11500), &to, true).await?;
+    let (url, tally) = bench::meter(a.port.unwrap_or(11500), &to, true, a.out.clone()).await?;
     say!("Point any harness at {url} instead of {to}. Ctrl-C ends it and shows the total.\n");
     let _ = tokio::signal::ctrl_c().await;
     let t = tally.borrow();

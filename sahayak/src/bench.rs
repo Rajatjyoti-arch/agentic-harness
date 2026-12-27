@@ -100,8 +100,9 @@ fn usage(v: &Value, t: &mut [usize; 3]) {
     }
 }
 
-/// Starts the proxy in the background and returns its address and what it has counted.
-pub async fn meter(port: u16, to: &str, log: bool) -> Result<(String, Rc<RefCell<Tally>>), String> {
+/// Starts the proxy in the background and returns its address and what it has counted. `log` prints a
+/// line for each call, and `save` gets all that was asked and answered.
+pub async fn meter(port: u16, to: &str, log: bool, save: Option<PathBuf>) -> Result<(String, Rc<RefCell<Tally>>), String> {
     let l = TcpListener::bind(("127.0.0.1", port)).await.map_err(|e| format!("can't use port {port}: {e}"))?;
     let at = format!("http://{}", l.local_addr().map_err(|e| e.to_string())?);
     let tally = Rc::new(RefCell::new(Tally::default()));
@@ -110,13 +111,13 @@ pub async fn meter(port: u16, to: &str, log: bool) -> Result<(String, Rc<RefCell
     let http = crate::web::client(&to).build().map_err(|e| e.to_string())?;
     tokio::task::spawn_local(async move {
         while let Ok((s, _)) = l.accept().await {
-            tokio::task::spawn_local(pass(s, http.clone(), to.clone(), seen.clone(), log));
+            tokio::task::spawn_local(pass(s, http.clone(), to.clone(), seen.clone(), log, save.clone()));
         }
     });
     Ok((at, tally))
 }
 
-async fn pass(mut s: TcpStream, http: reqwest::Client, to: String, tally: Rc<RefCell<Tally>>, log: bool) {
+async fn pass(mut s: TcpStream, http: reqwest::Client, to: String, tally: Rc<RefCell<Tally>>, log: bool, save: Option<PathBuf>) {
     let Some(mut r) = request(&mut s).await else { return };
     let chat = r.method == "POST"
         && ["/chat", "/generate", "/completions", "/messages", "/responses"]
@@ -142,7 +143,7 @@ async fn pass(mut s: TcpStream, http: reqwest::Client, to: String, tally: Rc<Ref
         }
     }
     let (mut from, mut s) = s.split();
-    let (mut first, mut t) = (None, [0; 3]);
+    let (mut first, mut t, mut heard) = (None, [0; 3], Vec::new());
     let answer = async {
         let mut resp = match out.body(r.body).send().await {
             Ok(resp) => resp,
@@ -171,6 +172,9 @@ async fn pass(mut s: TcpStream, http: reqwest::Client, to: String, tally: Rc<Ref
                 continue;
             }
             line.extend_from_slice(&chunk);
+            if save.is_some() {
+                heard.extend_from_slice(&chunk);
+            }
             while let Some(i) = line.iter().position(|b| *b == b'\n') {
                 let l: Vec<u8> = line.drain(..=i).collect();
                 let v = event(&l);
@@ -192,6 +196,14 @@ async fn pass(mut s: TcpStream, http: reqwest::Client, to: String, tally: Rc<Ref
     }
     if !chat {
         return;
+    }
+    if let Some(file) = &save {
+        let ms = begin.elapsed().as_millis() as u64;
+        let call = json!({"path": r.path, "ms": ms, "request": v, "reply": String::from_utf8_lossy(&heard)});
+        let f = std::fs::OpenOptions::new().create(true).append(true).open(file);
+        if let Err(e) = f.and_then(|mut f| std::io::Write::write_all(&mut f, format!("{call}\n").as_bytes())) {
+            eprintln!("can't write to {}: {e}", file.display());
+        }
     }
     let first = first.unwrap_or(0);
     let mut a = tally.borrow_mut();
@@ -494,7 +506,7 @@ pub async fn run(o: &Options, root: &Path) -> Result<Vec<Value>, String> {
             if !shell(&t.setup, &t.dir).status().is_ok_and(|s| s.success()) {
                 return Err(format!("the setup of {} failed", t.name));
             }
-            let (url, tally) = meter(0, &o.server, false).await?;
+            let (url, tally) = meter(0, &o.server, false, None).await?;
             let begin = Instant::now();
             let (answer, errors, peak, ended) = play(h, &t, o, &url).await;
             let ms = begin.elapsed().as_millis() as u64;
@@ -663,7 +675,8 @@ mod tests {
                     respond(&mut s, "200 OK", "text/event-stream", sse).await;
                 }
             });
-            let (url, tally) = meter(0, &server, false).await.unwrap();
+            let file = std::env::temp_dir().join(format!("sahayak-meter-{}", std::process::id()));
+            let (url, tally) = meter(0, &server, false, Some(file.clone())).await.unwrap();
             let text = reqwest::Client::new().post(format!("{url}/v1/chat/completions"))
                 .body(r#"{"stream":true,"messages":[]}"#).send().await.unwrap().text().await.unwrap();
             assert!(text.contains("hé") && text.contains("[DONE]") && !text.contains("usage"), "{text}");
@@ -676,6 +689,11 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
             assert!(*stopped.borrow(), "the server hears of it");
             assert_eq!((tally.borrow().calls, tally.borrow().lost), (1, 1));
+            let saved = std::fs::read_to_string(&file).unwrap();
+            std::fs::remove_file(&file).unwrap();
+            let calls: Vec<Value> = saved.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+            assert_eq!((calls.len(), &calls[1]["request"]["messages"]), (2, &json!(["slow"])));
+            assert!(calls[0]["reply"].as_str().unwrap().contains("hé"), "{saved}");
         }).await;
     }
 

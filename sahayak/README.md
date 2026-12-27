@@ -201,7 +201,8 @@ For jobs of your own, add `--jobs FILE`:
 
 Results will be added here after the first full run.
 
-`sahayak meter` does the counting alone: point any harness at its address and watch.
+`sahayak meter` does the counting alone: point any harness at its address and watch. With `--out calls.jsonl`
+it also writes down what the harness asks the model and what comes back.
 
 ## What it can't do
 
