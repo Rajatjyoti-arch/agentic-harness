@@ -6,7 +6,7 @@ use crate::keep::{self, Before, Changes};
 use crate::policy::{self, Mode, Risk, Setting, Verdict};
 use crate::receipts::hide_secrets;
 use crate::spare::covers;
-use crate::text::{bare, one_line, page};
+use crate::text::{bare, one_line, page, shell_word};
 use crate::ui::Answer;
 use crate::verify::{CALCULATE, SAID_NO};
 use crate::{files, repair, scan, web};
@@ -53,6 +53,7 @@ fn limited(command: String) -> String {
 fn list_all(name: &str, folder: &Path) -> Option<String> {
     let (all, _) = files::walk(folder, 20_000, Duration::from_millis(300))?;
     let (git, rest): (Vec<_>, Vec<_>) = all.keys().partition(|p| p.components().any(|c| c.as_os_str() == ".git"));
+    let name = shell_word(name);
     (1..=30).contains(&rest.len()).then(|| match (cfg!(windows), git.is_empty()) {
         (true, _) => format!("Get-ChildItem -Recurse -Name {name}"),
         (_, true) => format!("find {name}"),
@@ -83,7 +84,7 @@ impl Agent {
         }
         // Small models look into a folder with `ls` and forget what is below it, and they go on with
         // the command that they see.
-        let Some(name) = self.about(request).filter(|f| self.may_run_alone(&format!("ls {f}"))) else {
+        let Some(name) = self.about(request).filter(|f| self.may_run_alone(&format!("ls {}", shell_word(f)))) else {
             return (None, String::new());
         };
         let folder = files::resolve(&self.cwd, name);
@@ -682,7 +683,14 @@ impl Agent {
         // This takes a while in a big folder, so not before a question that is asked in any case.
         let mut before = if self.verdict(command, boxed, true) == Verdict::Allow { look(self) } else { None };
         let undoable = before.as_ref().is_some_and(|b| b.complete);
-        let asked = match self.allowed(self.verdict(command, boxed, undoable), command).await {
+        let kept = self.helper || before.as_ref().is_some_and(|b| b.keeps(&self.paths_in(command)));
+        let verdict = match self.verdict(command, boxed, undoable) {
+            Verdict::Allow if !kept && policy::removes(command) => {
+                Verdict::Ask { why: "this deletes files, and undo can't bring them back".into(), keys: vec![] }
+            }
+            v => v,
+        };
+        let asked = match self.allowed(verdict, command).await {
             Ok(asked) => asked,
             Err(e) => return failed(e),
         };
@@ -710,7 +718,7 @@ impl Agent {
         let limit = Duration::from_secs(minutes * 60);
         let lister = policy::lister(command);
         // Names with blanks in quotes, as on a terminal.
-        let quoting = if lister == Some("ls") { "export QUOTING_STYLE=shell-escape; " } else { "" };
+        let quoting = if lister == Some("ls") { "export QUOTING_STYLE=shell; " } else { "" };
         let mut out = self.execute(&format!("{quoting}{command}"), fence.clone(), limit, log.as_deref()).await;
         if let (Fence::Folder { tmp, network }, End::Exited(1..)) = (fence.clone(), out.end) {
             let retry = if exec::needs_outside(&out.text) {
@@ -741,7 +749,7 @@ impl Agent {
         let looks = risk == Risk::Reads;
         out.text = policy::without_itself(&out.text, command, &self.last_request);
         if lister == Some("find") {
-            out.text = files::quote_names(&self.works_in(command), &out.text);
+            out.text = files::quote_names(&policy::works_in(&self.cwd, command), &out.text);
         }
         let empty = out.text.trim().is_empty();
         let (ok, note) = match out.end {
@@ -756,6 +764,7 @@ impl Agent {
             End::Cancelled => (false, "\n[stopped by the user]".into()),
         };
         let (mut text, mut same, mut elsewhere) = (format!("{}{note}", out.text), looks, None);
+        let mut typed = false;
         if let Some(c) = before.map(|b| b.after(&mut self.undo)) {
             let back = match self.bring_back(command, &c, asked) {
                 Ok(remark) => remark,
@@ -767,12 +776,15 @@ impl Agent {
                 let name = p.file_name().unwrap_or_default().to_string_lossy();
                 self.last_request.split_whitespace().any(|w| bare(w) == name) && !self.cwd.join(&*name).exists()
             };
-            if let Some(p) = c.new.iter().find(asked_for).filter(|_| self.works_in(command) != self.cwd) {
+            if let Some(p) = c.new.iter().find(asked_for).filter(|_| policy::works_in(&self.cwd, command) != self.cwd) {
                 let here = files::real(&self.cwd).unwrap_or_else(|| self.cwd.clone());
                 let folder = p.parent().and_then(|p| repair::from_here(&here, &p.to_string_lossy()));
                 let name = p.file_name().unwrap_or_default().display();
                 elsewhere = folder.map(|f| format!("[after cd it is in {f}, so {name} is not in the working folder]"));
             }
+            let small = |p: &&PathBuf| p.metadata().is_ok_and(|m| m.is_file() && m.len() < 1 << 20);
+            let wrote = c.touched.iter().chain(&c.new).filter(small).take(10);
+            typed = wrote.filter_map(|p| std::fs::read_to_string(p).ok()).any(|t| repair::has_typed_breaks(&t));
             // What makes many files unpacks or builds something, and nobody has just written those.
             let made = if c.new.len() <= 3 { &c.new[..] } else { &[] };
             let broken: String = c.touched.iter().take(3).chain(made).map(|p| files::syntax(p)).collect();
@@ -791,15 +803,17 @@ impl Agent {
         hints.extend(elsewhere);
         if policy::echoes_backslashes(command) {
             hints.extend(match (same, command.contains('|')) {
-                (false, _) => Some("[echo has written \\n as these two characters and begun no new line. Write the file again with write]".into()),
+                (false, _) => typed.then(|| "[echo has written \\n as these two characters. If you meant a new line, write the file again with write]".into()),
                 // Models retype a result there, instead of putting `|` behind the command that gave it.
                 (true, true) => Some("[echo passes \\n on as these two characters, not as a new line. Use the command that printed these lines instead of echo]".into()),
                 _ => None,
             });
         }
-        hints.extend(files::split_name(&self.works_in(command), &out.text).map(|name| {
-            let how = repair::loop_over_lines(command).unwrap_or("find ... -exec COMMAND {} +".into());
-            format!("[\"{name}\" has a blank in its name and was taken for several files. This copes with it: {how}]")
+        hints.extend(files::split_name(&policy::works_in(&self.cwd, command), &out.text).map(|name| {
+            format!(
+                "[\"{name}\" has a blank in its name and was taken for several files. This copes with it: {}]",
+                by_lines(command)
+            )
         }));
         if !ok && out.text.contains("Author identity unknown") {
             // Git's own message makes a model use you@example.com.
@@ -822,7 +836,7 @@ impl Agent {
 
     /// The paths and patterns in a command.
     fn paths_in(&self, command: &str) -> Vec<PathBuf> {
-        let at = self.works_in(command);
+        let at = policy::works_in(&self.cwd, command);
         let at = files::real(&at).unwrap_or(at);
         let parts = policy::parts(command);
         let words = parts.iter().filter(|p| p[0] != "cd").flat_map(|p| &p[1..]);
@@ -851,36 +865,43 @@ impl Agent {
         // name, they want.
         let ours = |p: &Path| if named(p) { !asked } else { gone(p) || covers(&said, p) };
         let (back, stay): (Vec<&PathBuf>, Vec<&PathBuf>) = hit.into_iter().partition(|p| ours(p));
+        let (lost, back): (Vec<&PathBuf>, Vec<&PathBuf>) = back.into_iter().partition(|p| c.lost.contains(p));
         let mut remark = String::new();
         if !stay.is_empty() {
             let what = if stay.iter().all(|p| gone(p)) { "is gone" } else { "changed" };
             let names = keep::names(&cwd, &stay).1;
-            self.ui.warn(&format!("{names} {what} too, which you wanted left alone. /undo takes that back."));
+            let undo = if stay.iter().any(|p| c.lost.contains(p)) { "" } else { " /undo takes that back." };
+            self.ui.warn(&format!("{names} {what} too, which you wanted left alone.{undo}"));
             remark = format!("\n[{names} {what} too, which the user wants left alone]");
         }
-        if back.is_empty() {
-            return Ok(remark);
-        }
-        // What was moved is somewhere else now. Then only all of it can be taken back.
-        let all = if !c.new.is_empty() { back.iter().any(|p| gone(p)) } else { back.len() == c.touched.len() };
-        // With the folders they are in.
-        let with: HashSet<&Path> = back.iter().flat_map(|p| p.ancestors()).collect();
-        let done = self.undo.pop_only(|p| if all { !stay.iter().any(|s| *s == p) } else { with.contains(p) });
-        let (lost, back): (Vec<&PathBuf>, Vec<&PathBuf>) = back.into_iter().partition(|p| c.lost.contains(p));
         let mut trouble: Vec<String> = vec![];
-        for l in done.iter().flat_map(|d| d.lines()) {
-            if l.starts_with("couldn't") {
-                trouble.push(l.into());
-            } else if l.contains("(what was there") {
-                self.ui.quiet(l);
-            }
-        }
         if !lost.is_empty() {
-            trouble.push(format!("couldn't bring back {}: there is no copy", keep::names(&cwd, &lost).1));
+            let names = keep::names(&cwd, &lost).1;
+            trouble.push(format!("couldn't bring back {names}, which was to be left alone: there is no copy"));
+        }
+        // What went into something else, such as an archive, comes back only with all the rest.
+        let whole = back.len() == c.touched.len();
+        let part = |p: &Path| gone(p) && (whole || !c.moved.contains_key(p));
+        let all = c.lost.is_empty() && if c.new.is_empty() { whole } else { back.iter().any(|p| part(p)) };
+        if !back.is_empty() {
+            // With the folders they are in, and from where they were moved to.
+            let moved = back.iter().filter_map(|p| c.moved.get(*p)).map(PathBuf::as_path);
+            let with: HashSet<&Path> = back.iter().flat_map(|p| p.ancestors()).chain(moved).collect();
+            let done = self.undo.pop_only(|p| if all { !stay.iter().any(|s| *s == p) } else { with.contains(p) });
+            for l in done.iter().flat_map(|d| d.lines()) {
+                if l.starts_with("couldn't") {
+                    trouble.push(l.into());
+                } else if l.contains("(what was there") && !l.starts_with("removed") {
+                    self.ui.quiet(l);
+                }
+            }
         }
         for t in trouble {
             self.ui.warn(&t);
             remark.push_str(&format!("\n[{t}]"));
+        }
+        if back.is_empty() {
+            return Ok(remark);
         }
         let names = keep::names(&cwd, &back).1;
         if all {
@@ -890,10 +911,8 @@ impl Agent {
                 "{TAKEN_BACK}, so nothing is changed now: this removed or changed {names}, which the user wants left alone. Do it again without that.{how}{remark}"
             ));
         }
-        if !back.is_empty() {
-            self.ui.quiet(&format!("brought back {names}, which you wanted left alone"));
-            remark.push_str(&format!("\n[brought back {names}: the user wants that left alone]"));
-        }
+        self.ui.quiet(&format!("brought back {names}, which you wanted left alone"));
+        remark.push_str(&format!("\n[brought back {names}: the user wants that left alone]"));
         Ok(remark)
     }
 
@@ -937,15 +956,8 @@ impl Agent {
 
     /// What there is in subfolders that a command doesn't see.
     fn left_out(&self, command: &str) -> Option<String> {
-        let at = self.works_in(command);
+        let at = policy::works_in(&self.cwd, command);
         policy::parts(command).iter().find_map(|words| files::left_out(&at, words))
-    }
-
-    /// The folder that a command changes to.
-    fn works_in(&self, command: &str) -> PathBuf {
-        let parts = policy::parts(command);
-        let changes = parts.iter().filter(|p| p[0] == "cd");
-        changes.fold(self.cwd.clone(), |at, p| files::resolve(&at, p.get(1).map_or("~", String::as_str)))
     }
 
     /// Runs something that only looks, to explain what another command didn't show.
@@ -1105,6 +1117,16 @@ impl Agent {
             self.browser = None;
         }
         Did { looks, ..Did::from(r) }
+    }
+}
+
+/// The same command, made to take each line for one name. The shell and `xargs` split names at blanks.
+fn by_lines(command: &str) -> String {
+    let lines = command.replace("xargs ", "xargs -d '\\n' ");
+    match command.contains(['$', '`']) {
+        true => format!("IFS=$'\\n'; {lines}"),
+        false if lines != command => lines,
+        false => "find ... -exec COMMAND {} +".into(),
     }
 }
 

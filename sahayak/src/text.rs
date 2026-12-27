@@ -262,6 +262,16 @@ pub fn glob(pattern: &str, path: &str) -> bool {
     go(&p, &s)
 }
 
+/// A name of a file as the shell needs it.
+pub fn shell_word(name: &str) -> String {
+    if name.starts_with('-') {
+        return shell_word(&format!("./{name}"));
+    }
+    let (home, rest) = name.strip_prefix("~/").map_or(("", name), |rest| ("~/", rest));
+    let plain = name == "~" || rest.chars().all(|c| c.is_alphanumeric() || "_./+=:@%,-".contains(c));
+    if plain { name.to_string() } else { format!("{home}'{}'", rest.replace('\'', "'\\''")) }
+}
+
 /// A word without the quotes, brackets and punctuation around it. Of "..." nothing is left.
 pub fn bare(word: &str) -> &str {
     let word = word.trim_end_matches([',', ';', ':', '.', '!', '?', ')']).trim_start_matches('(');
@@ -352,6 +362,23 @@ mod tests {
             assert_eq!(bare(word), "a.txt", "{word}");
         }
         assert_eq!((bare("'log.?'"), bare("raw/."), bare("...")), ("log.?", "raw/", ""));
+    }
+
+    #[test]
+    fn names_for_the_shell() {
+        for (name, word) in [
+            ("a.txt", "a.txt"),
+            ("~/x", "~/x"),
+            ("~", "~"),
+            ("-old", "./-old"),
+            ("R&D", "'R&D'"),
+            ("~/a b", "~/'a b'"),
+            ("it's", "'it'\\''s'"),
+            ("/tmp/Prüfung", "/tmp/Prüfung"),
+            ("-a b", "'./-a b'"),
+        ] {
+            assert_eq!(shell_word(name), word);
+        }
     }
 
     #[test]

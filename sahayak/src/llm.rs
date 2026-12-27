@@ -545,10 +545,7 @@ impl Llm {
 
 /// Where a model that had to stop thinking goes on with it in its answer: "8 files. Wait, let me count".
 fn doubts(text: &str) -> Option<usize> {
-    let starts = |i: &usize| {
-        let before = text[..*i].trim_end_matches(' ');
-        before.is_empty() || before.ends_with(['.', '!', '?', ':', '\n'])
-    };
+    let starts = |i: &usize| text[..*i].trim_end_matches(' ').ends_with(['.', '!', '?', ':', '\n']);
     ["Wait, ", "But wait, ", "Hmm, "].iter().filter_map(|w| text.match_indices(w).map(|(i, _)| i).find(starts)).min()
 }
 
@@ -876,7 +873,9 @@ mod tests {
     fn knows_thinking_aloud() {
         assert_eq!(doubts("Total: 8.\n\nWait, let me count again."), Some(11));
         assert_eq!(doubts("It is valid. But wait, the user says"), Some(13));
-        for s in ["2. Wait for the server.", "He said: \"Wait, I'm coming.\"", "Please wait, it takes a minute.", "Wait"] {
+        // Of one that begins with it, nothing would be left.
+        assert_eq!(doubts("Wait, is it? Hmm, no."), Some(13));
+        for s in ["2. Wait for the server.", "He said: \"Wait, I'm coming.\"", "Please wait, it takes a minute.", "Wait, no."] {
             assert_eq!(doubts(s), None, "{s}");
         }
     }

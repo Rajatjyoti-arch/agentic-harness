@@ -111,9 +111,10 @@ all later conversations. A file `AGENTS.md` in a folder is read when you start t
 | `auto` | runs | runs in the sandbox | runs in the sandbox if it can be undone, or else asks | asks |
 | `full` | runs | runs without sandbox | the same as in `auto` | asks |
 
-It can be undone in folders with up to 20,000 files, and for the last ten conversations. Two things
-can't: what a program wrote into a big file that the command doesn't name, and what a program does
-later in the background.
+It can be undone in folders with up to 20,000 files, and for the last ten conversations. Three things
+can't: what a program wrote into a big file that the command doesn't name, what a program does later in
+the background, and big files that are deleted on another disk, such as a USB stick. So deleting those
+needs a yes.
 
 Folders with keys, browser profiles and mail are never read without a yes, in any mode. With `-p`
 nobody can be asked, so what needs a yes is left out, and the exit code is 4. Exit code 3 means that

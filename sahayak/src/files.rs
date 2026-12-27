@@ -156,6 +156,8 @@ pub enum Was {
     Folder(u32),
     /// Its old version is here now.
     File(PathBuf),
+    /// Nobody has kept it, but it was only moved, and this is it.
+    Moved(PathBuf),
 }
 
 /// Old versions of changed files, step by step, newest last. The list lies next to them, so
@@ -249,12 +251,20 @@ impl Undo {
         for (path, was) in &step {
             match self.put_back(path, was) {
                 Ok(d) => done.push(d),
-                Err(e) => {
-                    said.push(format!("couldn't undo {}: {e}", path.display()));
-                    left.push((path.clone(), was.clone()));
-                }
+                Err(_) => left.push((path.clone(), was.clone())),
             }
         }
+        // A new folder can only go once the files that were moved into it are back.
+        left.retain(|(path, was)| match self.put_back(path, was) {
+            Ok(d) => {
+                done.push(d);
+                false
+            }
+            Err(e) => {
+                said.push(format!("couldn't undo {}: {e}", path.display()));
+                true
+            }
+        });
         #[cfg(unix)]
         for (path, was) in &step {
             use std::os::unix::fs::PermissionsExt;
@@ -280,13 +290,17 @@ impl Undo {
         let why = |e: std::io::Error| e.to_string();
         // A command may have put a link in the place of a folder. Behind it are other files.
         let parent = path.parent().unwrap_or(path);
-        if real(parent).as_deref() != Some(parent) {
+        let link = |folder: &Path| real(folder).as_deref() != Some(folder);
+        if link(parent) || matches!(was, Was::Moved(to) if to.parent().is_some_and(link)) {
             return Err("its folder is a link now".into());
         }
         let there = std::fs::symlink_metadata(path).ok();
         let folder = there.as_ref().is_some_and(std::fs::Metadata::is_dir);
         match was {
             Was::Nothing if there.is_none() => return Ok(format!("already gone: {}", path.display())),
+            Was::Moved(to) if to.symlink_metadata().is_err() => {
+                return Ok(format!("couldn't bring back {}: it isn't in {} any more", path.display(), to.display()));
+            }
             Was::Folder(_) if folder => return Ok(format!("restored {}", path.display())),
             // With something in it that came later, it stays.
             _ if folder => std::fs::remove_dir(path).map_err(why)?,
@@ -307,6 +321,11 @@ impl Undo {
                 std::fs::create_dir_all(parent).map_err(why)?;
                 // This brings back everything about it. Another disk needs a copy.
                 std::fs::rename(old, path).or_else(|_| std::fs::copy(old, path).map(|_| ())).map_err(why)?;
+                "restored"
+            }
+            Was::Moved(to) => {
+                std::fs::create_dir_all(parent).map_err(why)?;
+                std::fs::rename(to, path).map_err(why)?;
                 "restored"
             }
         };
@@ -596,6 +615,12 @@ pub fn walk(folder: &Path, many: usize, long: Duration) -> Option<(BTreeMap<Path
         }
     }
     Some((found, complete))
+}
+
+/// Whether there is a git repository in a folder, or in one of those in it.
+pub fn has_repo(folder: &Path) -> bool {
+    let mut below = folder.read_dir().into_iter().flatten().flatten();
+    folder.join(".git").exists() || below.any(|e| e.path().join(".git").exists())
 }
 
 /// Parts of a path that hold nothing a person has put there.

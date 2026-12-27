@@ -7,7 +7,8 @@
 //! small files and those that the command names are copied instead.
 
 use crate::files::{Undo, Was, real, walk};
-use std::collections::BTreeMap;
+use crate::spare::covers;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, Metadata};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -43,20 +44,22 @@ pub struct Changes {
     pub touched: Vec<PathBuf>,
     /// What wasn't there before, apart from `.git`.
     pub new: Vec<PathBuf>,
-    /// Changed in place, and nobody kept a copy.
+    /// Where files are now that only have another name.
+    pub moved: HashMap<PathBuf, PathBuf>,
+    /// Gone or changed in place, and nobody kept a copy.
     pub lost: Vec<PathBuf>,
 }
 
-/// Tells whether a file is still the same: its number, size, time and permissions. Those of a
-/// folder change with every file in it, so only the permissions count there.
-type State = (u64, u64, Option<SystemTime>, u32);
+/// Tells whether a file is still the same: its number, size and time, and its permissions. Those of
+/// a folder change with every file in it, so only the permissions count there.
+type State = ((u64, u64, Option<SystemTime>), u32);
 
 fn state(m: &Metadata) -> State {
     #[cfg(unix)]
     let number = std::os::unix::fs::MetadataExt::ino(m);
     #[cfg(not(unix))]
     let number = 0;
-    if m.is_dir() { (0, 0, None, mode(m)) } else { (number, m.len(), m.modified().ok(), mode(m)) }
+    (if m.is_dir() { (0, 0, None) } else { (number, m.len(), m.modified().ok()) }, mode(m))
 }
 
 fn mode(m: &Metadata) -> u32 {
@@ -102,29 +105,45 @@ impl Before {
         Some(new)
     }
 
+    /// Whether these can be brought back, once they are gone.
+    pub fn keeps(&self, said: &[PathBuf]) -> bool {
+        self.complete || self.all.iter().all(|(p, (_, was))| was.is_some() || !covers(said, p))
+    }
+
     /// Says what is different now. All of it can then be undone in one step.
     pub fn after(mut self, undo: &mut Undo) -> Changes {
         let (mut removed, mut changed, mut lost, mut step, mut size) = (vec![], vec![], vec![], vec![], 0);
-        let new = walk(&self.folder, MANY, LONG).map(|(found, _)| found).unwrap_or_default();
-        let new: Vec<PathBuf> = new.into_keys().filter(|p| !self.all.contains_key(p)).collect();
+        let mut found = walk(&self.folder, MANY, LONG).map(|(found, _)| found).unwrap_or_default();
+        found.retain(|p, _| !self.all.contains_key(p));
+        let mut other_names: HashMap<_, _> = found.iter().map(|(p, m)| (state(m).0, p)).filter(|(s, _)| s.0 != 0).collect();
+        let (mut moved, mut lost_sizes) = (HashMap::new(), vec![]);
         for (path, (before, was)) in std::mem::take(&mut self.all) {
             let now = fs::symlink_metadata(&path).ok().map(|m| state(&m));
             if now == Some(before) {
                 continue;
             }
             if now.is_none() {
-                size += before.1;
+                size += before.0.1;
                 removed.push(path.clone());
+                moved.extend(other_names.remove(&before.0).map(|to| (path.clone(), to.clone())));
             } else {
                 changed.push(path.clone());
             }
             // If the command wrote into the file itself, its second name shows the same.
-            let same = |kept: &Path| now.is_some() && fs::symlink_metadata(kept).ok().map(|m| state(&m)) == now;
-            match was.filter(|w| !matches!(w, Was::File(kept) if same(kept))) {
+            let spoilt = |kept: &Path| {
+                let kept = fs::symlink_metadata(kept).ok().map(|m| state(&m));
+                kept.is_some_and(|k| Some(k) == now || k.0.0 == before.0.0 && k.0 != before.0)
+            };
+            let was = was.filter(|w| !matches!(w, Was::File(kept) if spoilt(kept)));
+            match was.or_else(|| moved.get(&path).cloned().map(Was::Moved)) {
                 Some(was) => step.push((path, was)),
-                None => lost.push(path),
+                None => {
+                    lost.push(path);
+                    lost_sizes.push(before.0.1);
+                }
             }
         }
+        let new: Vec<PathBuf> = found.keys().cloned().collect();
         let mut said: Vec<String> = [("removed", &removed), ("changed", &changed), ("new", &new)]
             .into_iter()
             .filter(|(_, paths)| !paths.is_empty())
@@ -139,10 +158,16 @@ impl Before {
         }
         // What git or the sandbox puts in there is nothing that was moved.
         let own = new.iter().filter(|p| !p.components().any(|c| c.as_os_str() == ".git")).cloned().collect();
-        step.extend(new.into_iter().map(|p| (p, Was::Nothing)));
+        // What is lost may live on in something new: in an archive, or in a copy of the same size.
+        // Then that is all there is of it, and stays.
+        let gone = lost.iter().any(|p| p.symlink_metadata().is_err());
+        found.retain(|_, m| !gone && !(m.is_file() && lost_sizes.contains(&m.len())));
+        let back: HashSet<PathBuf> =
+            step.iter().filter_map(|(_, w)| if let Was::Moved(to) = w { Some(to.clone()) } else { None }).collect();
+        step.extend(found.into_keys().filter(|p| !back.contains(p)).map(|p| (p, Was::Nothing)));
         undo.push(step);
         removed.append(&mut changed);
-        Changes { said: said.join("\n"), touched: removed, new: own, lost }
+        Changes { said: said.join("\n"), touched: removed, new: own, moved, lost }
     }
 }
 
@@ -252,6 +277,52 @@ mod tests {
         // shortcut: this one is lost. Copy all if disks get faster.
         assert_eq!(fs::read(dir.join("other.csv")).unwrap(), b"\n");
         fs::remove_dir_all(base).unwrap();
+    }
+
+    /// Files on a stick get no second name, and big ones no copy either.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn what_was_moved_on_another_disk_comes_back() {
+        let id = crate::sys::new_id();
+        let (dir, home) = (PathBuf::from(format!("/dev/shm/sahayak-keep-{id}")), std::env::temp_dir().join(id));
+        let mut undo = Undo::new(home.join("undo"));
+        let at = |name: &str| dir.join(name);
+        fs::create_dir_all(at("old")).unwrap();
+        for (name, more) in [("a.mp4", 1), ("b.mp4", 2), ("old/c.mp4", 3)] {
+            File::create(at(name)).unwrap().set_len(ROOM + more).unwrap();
+        }
+        fs::write(at("small"), "s").unwrap();
+        let before = Before::look(&dir, &undo, "").unwrap();
+        assert!(!before.complete);
+        fs::create_dir(at("videos")).unwrap();
+        for name in ["a.mp4", "b.mp4", "small"] {
+            fs::rename(at(name), at("videos").join(name)).unwrap();
+        }
+        fs::rename(at("old/c.mp4"), at("d.mp4")).unwrap();
+        fs::remove_dir(at("old")).unwrap();
+        let done = before.after(&mut undo);
+        assert!(done.lost.is_empty(), "{}", done.said);
+        assert_eq!((done.moved.len(), &done.moved[&at("a.mp4")]), (4, &at("videos/a.mp4")));
+        let said = undo.pop().unwrap();
+        assert!(!said.contains("couldn't") && undo.pop().is_none(), "{said}");
+        for (name, size) in [("a.mp4", ROOM + 1), ("b.mp4", ROOM + 2), ("old/c.mp4", ROOM + 3), ("small", 1)] {
+            assert_eq!(fs::metadata(at(name)).unwrap().len(), size, "{name}");
+        }
+        assert!(!at("videos").exists() && !at("d.mp4").exists());
+
+        // Here the new file is all there is of the old one, so it stays.
+        for how in ["cat a.mp4 b.mp4 > both && rm a.mp4 b.mp4", "cp old/c.mp4 c.bak && printf x >> old/c.mp4"] {
+            let before = Before::look(&dir, &undo, "").unwrap();
+            assert!(std::process::Command::new("sh").args(["-c", how]).current_dir(&dir).status().unwrap().success());
+            let done = before.after(&mut undo);
+            assert!(!done.lost.is_empty() && done.moved.is_empty(), "{how}");
+            undo.pop();
+        }
+        assert_eq!(fs::metadata(at("both")).unwrap().len(), 2 * ROOM + 3);
+        assert_eq!(fs::metadata(at("c.bak")).unwrap().len(), ROOM + 3);
+        for d in [dir, home] {
+            fs::remove_dir_all(d).unwrap();
+        }
     }
 
     #[test]

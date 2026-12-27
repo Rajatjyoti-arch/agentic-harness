@@ -710,10 +710,22 @@ fn what_the_user_wants_to_keep_comes_back_at_once() {
                 "remove all logs, but not in subfolders", "find . -name '*.log' -delete", "a.txt b.txt src/d.log .git/HEAD",
                 "[brought back src/d.log:",
             ),
-            // What was moved is somewhere else.
             (
                 "clean up, but don't touch b.txt",
                 "mkdir old; mv *.txt old",
+                "b.txt c.log src/d.log .git/HEAD",
+                "[brought back b.txt: the user wants that left alone]",
+            ),
+            // Now it is only a part of something else.
+            (
+                "clean up, but don't touch b.txt",
+                "mkdir old; cat *.txt > old/all; rm *.txt",
+                all,
+                "Taken back, so nothing is changed now: this removed or changed b.txt, which",
+            ),
+            (
+                "clean up, but don't touch b.txt",
+                "mkdir old; mv b.txt old",
                 all,
                 "Taken back, so nothing is changed now: this removed or changed b.txt, which",
             ),
@@ -730,7 +742,7 @@ fn what_the_user_wants_to_keep_comes_back_at_once() {
             for name in all.split(' ') {
                 assert_eq!(w.dir.join(name).exists(), left.split(' ').any(|l| l == name), "{request}: {name}");
             }
-            assert!(!w.dir.join("old").exists());
+            assert!(!w.dir.join("old/b.txt").exists() && w.dir.join("old").exists() == w.dir.join("old/a.txt").exists());
             let said = w.msgs(1).last().unwrap()["content"].as_str().unwrap().to_string();
             assert!(said.contains(told), "{request}: {said}");
             // The rest can still be undone.
@@ -802,9 +814,10 @@ fn a_name_with_a_blank_is_shown_as_one() {
             ("cd sub && ls -l", "'c d.txt'"),
             ("find . -name '*.txt' | sort", "'./a b.txt'\n'./sub/c d.txt'"),
             ("ls | cat", "\na b.txt\n"),
-            ("for f in $(ls *.txt); do cat \"$f\"; done", "copes with it: ls *.txt | while IFS= read -r f; do cat \"$f\"; done]"),
-            ("for f in $(find .); do wc $f; done", "find . | while IFS= read -r f; do wc $f; done, with quotes around \"$f\"]"),
-            ("ls *.txt | xargs cat", "find ... -exec COMMAND {} +]"),
+            ("for f in $(ls *.txt); do cat \"$f\"; done", "with it: IFS=$'\\n'; for f in $(ls *.txt); do cat \"$f\"; done]"),
+            ("IFS=$'\\n'; for f in $(ls *.txt); do cat $f; done", "\n1\n"),
+            ("ls *.txt | xargs cat", "with it: ls *.txt | xargs -d '\\n' cat]"),
+            ("ls *.txt | xargs -d '\\n' cat", "\n1\n"),
         ] {
             let w = World::new(Mode::Auto, 8192, vec![run(command), say("Done.")]).await.with(&names);
             w.agent().turn("go").await.unwrap();

@@ -316,6 +316,17 @@ fn convert(v: &mut Value, want: &str) {
 
 /// Mends a file whose line breaks were escaped twice, so that it arrived as one line with `\n` in it.
 pub fn real_lines(text: &str) -> Option<String> {
+    // A single one may as well be a folder.
+    typed_breaks(text).filter(|(_, breaks)| *breaks > 1).map(|(lines, _)| lines)
+}
+
+/// Whether a line of a text has `\n` in it where a new line may be meant.
+pub fn has_typed_breaks(text: &str) -> bool {
+    text.lines().any(|l| typed_breaks(l).is_some_and(|(_, breaks)| breaks > 0))
+}
+
+/// One line with real breaks in place of each `\n`, and how many that are.
+fn typed_breaks(text: &str) -> Option<(String, usize)> {
     let c: Vec<char> = text.chars().collect();
     let (mut out, mut quote, mut breaks, mut i) = (String::new(), None, 0, 0);
     while i < c.len() {
@@ -346,29 +357,9 @@ pub fn real_lines(text: &str) -> Option<String> {
             }
         }
     }
-    // A single one may as well be a folder, and so may the ones in C:\new;D:\new.
+    // Those in C:\new;D:\new are folders.
     let drive = c.windows(4).any(|w| w[0].is_ascii_alphabetic() && w[1] == ':' && w[2] == '\\' && w[3].is_alphanumeric());
-    (breaks > 1 && !drive).then_some(out)
-}
-
-/// `for f in $(ls); do cat "$f"; done` takes "my file.txt" for two names. A loop over the lines doesn't.
-pub fn loop_over_lines(command: &str) -> Option<String> {
-    let (before, rest) = command.split_once("for ")?;
-    let (name, rest) = rest.split_once(" in $(")?;
-    let mut open = 1;
-    let end = rest.find(|c| {
-        open += match c {
-            '(' => 1,
-            ')' => -1,
-            _ => 0,
-        };
-        open == 0
-    })?;
-    let body = rest[end + 1..].trim_start_matches([';', ' ', '\n']).strip_prefix("do")?;
-    let quotes = [format!("\"${name}"), format!("\"${{{name}")].iter().any(|q| body.contains(q));
-    let how = if quotes { String::new() } else { format!(", with quotes around \"${name}\"") };
-    let plain = name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-    plain.then(|| format!("{before}{} | while IFS= read -r {name}; do{body}{how}", &rest[..end]))
+    (!drive).then_some((out, breaks))
 }
 
 /// What makes a file, and what changes one that is there. "Write a summary of a.py" doesn't.
@@ -560,14 +551,18 @@ fn garbled(line: &str, was: &str, piece: bool, bars: bool) -> Option<(Range<usiz
 pub fn mend_copies(file: &str, args: &mut Value, bars: bool) {
     let was: Vec<&str> = file.lines().map(str::trim).filter(|l| FRAGILE.iter().any(|f| l.contains(f))).collect();
     let mut known = vec![];
-    if !bars && file.contains(FRAGILE[0]) && !file.contains(r#""|""#) {
-        known.push((r#""|""#.to_string(), FRAGILE[0]));
+    // Nobody has seen a bar that a text could be split at.
+    if !bars && file.contains(r#"split(",")"#) && !file.contains(r#""|""#) {
+        known.push((r#"split("|")"#.to_string(), r#"split(",")"#));
     }
     for part in ["old", "content", "new"] {
         let Some(mut text) = args[part].as_str().map(str::to_string) else { continue };
+        // Next to the right line, or where that isn't replaced, one like it is new.
+        let replaced = |w: &str| part != "new" || args["old"].as_str().is_some_and(|old| old.contains(w));
+        let copied: Vec<&&str> = was.iter().filter(|w| part == "old" || !text.contains(**w) && replaced(w)).collect();
         for line in text.clone().lines().map(str::trim).filter(|l| !file.contains(l)) {
             // The text to replace has to be in the file, so any piece of a line will do.
-            let Some((at, right)) = was.iter().find_map(|w| garbled(line, w, part == "old", bars)) else { continue };
+            let Some((at, right)) = copied.iter().find_map(|w| garbled(line, w, part == "old", bars)) else { continue };
             text = text.replace(line, &format!("{}{right}{}", &line[..at.start], &line[at.end..]));
             let wrong = &line[at];
             if part == "old" && !file.contains(wrong) {
@@ -577,7 +572,10 @@ pub fn mend_copies(file: &str, args: &mut Value, bars: bool) {
         for (wrong, right) in &known {
             text = text.replace(wrong, right);
         }
-        args[part] = text.into();
+        // Where nothing else has changed, this was what the model wanted to change.
+        if part == "old" || args["old"] != text.as_str() && text.trim_end() != file.trim_end() {
+            args[part] = text.into();
+        }
     }
 }
 
@@ -658,16 +656,21 @@ y = z
             j!({"content": "w.strip(\"., \")\n\"<\" + b\nprint(\"\\n\".join(t))"}),
             j!({"old": "y = z", "new": "y = \"<\" + t"}),
             j!({"old": "print(\", \".join(t))", "new": "print(\",\".join(t))"}),
+            j!({"old": "print(\", \".join(t))", "new": "print(\"\", \"\".join(t))"}),
+            j!({"content": format!("{file}u = \"<\" + t\nprint(\"|\".join(t))")}),
+            j!({"old": "y = z", "new": "y = z\nx = \"<\" + t + \">\" + \"<\" + t"}),
         ] {
             assert_eq!(mend(fine.clone(), false), fine);
         }
-        let bar = j!({"content": "a, b = l.split(\"|\")"});
+        let bar = j!({"content": "c = l.split(\"|\")"});
         assert_eq!(mend(bar.clone(), true), bar);
+        assert_eq!(mend(bar, false), j!({"content": "c = l.split(\",\")"}));
     }
 
     #[test]
     fn line_breaks_that_were_escaped_twice() {
         let wrote = r#"def f(x):\n    # don't\n    print("a\nb", 'c')\n\treturn x\n"#;
+        assert!(has_typed_breaks("a\\nb") && has_typed_breaks("one\ntwo\\nthree") && !has_typed_breaks("print(\"a\\nb\")"));
         assert_eq!(real_lines(wrote).unwrap(), "def f(x):\n    # don't\n    print(\"a\\nb\", 'c')\n\treturn x\n");
         for fine in [r#"printf "a\nb\n""#, "a\nb \\n c", "one line", r"C:\new", r"set PATH=%PATH%;C:\nodejs;C:\nginx"] {
             assert_eq!(real_lines(fine), None, "{fine}");

@@ -406,7 +406,9 @@ impl Agent {
         }
         text.push_str(&hint);
         // The numbers and names in them are examples, so they are no evidence.
-        text.push_str(&crate::cheatsheet::fit(request, self.about(request)));
+        let about = self.about(request);
+        let git = about.is_some_and(|f| crate::files::has_repo(&crate::files::resolve(&self.cwd, f)));
+        text.push_str(&crate::cheatsheet::fit(request, about, git));
         if !text.is_empty() {
             text.push('\n');
         }

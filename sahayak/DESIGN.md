@@ -121,7 +121,7 @@ Each of these answers a failure that was seen with a 4B model:
 - `cd app && zip -r app.zip .` puts the archive into `app`. If the request names it without a folder, that is said.
 - When it copies code out of a file, a 4B model garbles short texts such as `", "`, `","` and `"</"`, because it
   writes them inside of JSON, where they look like the end of a text: `split(",")` comes back as `split("|")`. If
-  the line is otherwise as it was, it is put right.
+  the line is otherwise as it was, it is put right. Next to the right line, one like it is new and stays.
 - A file that arrives as one long line with `\n` in it gets its line breaks. A file with a syntax error
   (Python, JSON, shell, JavaScript) is saved, but the result says where the error is. If functions that
   were in it are gone, they are named.
@@ -143,8 +143,8 @@ Each of these answers a failure that was seen with a 4B model:
   the user or a result has spoken of that other folder.
 - `sudo` in front of a command that doesn't need it, with nobody there to say yes: "try it without".
 - `find` and `ls` show names with a blank in quotes, because a 4B model took `./photo 5.jpeg` for a file in the
-  folder `photo`. If `xargs` or `for f in $(...)` takes one for two files, it gets the real name and, for the
-  loop, the same command written so that it copes with blanks.
+  folder `photo`. If `xargs` or `for f in $(...)` takes one for two files, it gets the real name and the same
+  command written so that each line is one name.
 - A web search that brings back mostly the same pages: only what is new.
 - A reply that goes round in circles is stopped, and so is a call that hits the output limit. Half a
   file is never written.
@@ -156,7 +156,8 @@ plain code. It only understands what is plain: overlooking an exception costs le
   delete a.ini" allows to change it. The helpers of a swarm have to keep to it too.
 - If a command changes or removes such a file, the undo described below brings it back at once. The rest of
   the command stays done, and the model is told. So `rm *.log` is a right way to delete all but error.log.
-- If something was moved, or if nothing else was done, everything is taken back, or there would be two of it.
+- What was only moved is moved back. If it went into something else, such as an archive, or if nothing else was
+  done, everything is taken back.
 - What changed although the command doesn't name it may be the user's own work. It stays, and they are told.
 - What the user has said yes to by name stays done. A yes to `rm *` isn't one to a.ini.
 - `.git` comes back too, unless the request names it.
@@ -282,7 +283,8 @@ more dangerous class.
   command wrote is there for the next and for `read`. The model is told that nobody else sees it. If the
   request itself names something in `/tmp`, the real one is meant. It is outside the folder, so
   changing it needs a yes.
-- Keys, browser profiles, mail and shell history can't be read without a yes, in any mode.
+- Keys, browser profiles, mail and shell history can't be read without a yes, in any mode, also where the name is
+  a part of something else, as in `sh -c 'cat .env'`.
 - MCP tools ask, unless they say that they only read or are listed under `"allow"`.
 - "Always" remembers one program or tool, never a whole line.
 - Under `-p` nobody can be asked, so what needs a yes is left out and the exit code is 4.
@@ -312,9 +314,13 @@ files that the command names are copied (50 MB at most), and files up to 256 KB 
 after `sahayak -p` has ended. Undo runs outside the sandbox, and a command could put a link in the place
 of a folder to lead it to other files. So it touches nothing that is reached through a link.
 
+On another disk, such as a USB stick, there can be no second names, only the copies. What was moved there is
+moved back. A file that is gone without a copy may live on in a new one, such as an archive. Then undo leaves the
+new files alone.
+
 Deleting inside the folder is no longer final, so in `auto` it needs no question if the whole folder
 could be kept and no text by strangers is around. More than 20,000 files, or more than three seconds, are too much: then there is no undo,
-and deleting asks. The helpers of a swarm and programs that go on in the background are not covered
+and deleting asks, even for a single file. The helpers of a swarm and programs that go on in the background are not covered
 either, because others may be changing the folder at the same time.
 
 ### Web (`web.rs`)
