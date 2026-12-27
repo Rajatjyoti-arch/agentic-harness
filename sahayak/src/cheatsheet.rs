@@ -25,6 +25,11 @@ const ALL: &[Line] = &[
         "find FOLDER -type d -empty",
         "all empty folders; with -delete it removes them, and then those that only had empty ones in them",
     ),
+    (
+        &["rename", "extension", "ending", "end in", "ends in"],
+        "for f in FOLDER/*.BEFORE; do mv -n \"$f\" \"${f%.BEFORE}.AFTER\"; done",
+        "gives each .BEFORE file the ending .AFTER instead",
+    ),
     (&["hidden"], "find FOLDER -type f -name '.*'", "all hidden files, because their names begin with a dot"),
     (
         &["bigger than", "larger than", "smaller than", "kb", "mb", "gb", "kilobytes", "megabytes", "gigabytes"],
@@ -113,12 +118,16 @@ fn quotes(s: &str) -> Vec<(usize, &str)> {
     found
 }
 
+fn is_ending(e: &str) -> bool {
+    !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
 /// How the files are called that a request is about, and those that it leaves out: "*.php", "'foo??'",
 /// ".c and .h files", "all but Python files".
 fn patterns(words: &[&str]) -> (Vec<String>, Vec<String>) {
     let ending = |w: &str| {
         let w = w.to_lowercase();
-        let dotted = w.strip_prefix('.').filter(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric()));
+        let dotted = w.strip_prefix('.').filter(|e| is_ending(e));
         let known = || (CODE.contains(&w.as_str()) || KINDS.contains(&w.as_str())).then_some(w.as_str());
         let e = dotted.or_else(known).or_else(|| LANGUAGES.iter().find(|(name, _)| *name == w).map(|(_, e)| *e))?;
         Some(if ["yml", "yaml"].contains(&e) { "y*ml".to_string() } else { e.to_string() })
@@ -205,6 +214,9 @@ pub fn fit(request: &str, folder: Option<&str>) -> String {
     // "Make a file containing 'x'" doesn't look for it.
     let makes = verify::sentences(request).into_iter().any(|s| verify::order(s, MAKING).is_some());
 
+    let mut endings: Vec<&str> = words.iter().filter_map(|w| w.strip_prefix('.')).filter(|e| is_ending(e)).collect();
+    endings.dedup();
+
     // Puts in what the request says. A line that needs something else is left out.
     let fill = |line: &str, phrase: &str| {
         let at = request.to_ascii_lowercase().find(phrase).unwrap_or(0);
@@ -229,6 +241,8 @@ pub fn fit(request: &str, folder: Option<&str>) -> String {
             ("DAYS", days(&low)),
             ("SIZE", size(&low)),
             ("TWO", (files.len() == 2).then_some(files.join(" "))),
+            ("BEFORE", endings.first().filter(|_| endings.len() == 2).map(|e| e.to_string())),
+            ("AFTER", endings.last().map(|e| e.to_string())),
             ("FILE", files.first().map(|f| f.to_string())),
             ("FOLDER", folder.or(only_file.filter(|_| line.starts_with("grep"))).map(str::to_string)),
             ("CALLED", name.or(line.contains("-type d").then(String::new))),
@@ -344,6 +358,10 @@ mod tests {
             ("put a file a.txt in each folder called \"b\"", "find /x -type d -name 'b' -exec touch {}/a.txt \\;"),
             ("files with 'foo??' in the name", "find /x -name '*foo??*'"),
             ("find duplicate files", "find /x -type f -exec md5sum {} + | sort"),
+            (
+                "Rename every .htm file so that it ends in .html instead.",
+                "for f in /x/*.htm; do mv -n \"$f\" \"${f%.htm}.html\"; done",
+            ),
             ("how many lines of Rust code are here?", "find /x -type f -name '*.rs' -exec wc -l {} +"),
         ] {
             assert!(fit(request, Some("/x")).contains(&format!("\n{line}   (")), "{request}: {}", fit(request, Some("/x")));

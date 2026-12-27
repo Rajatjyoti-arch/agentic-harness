@@ -22,12 +22,6 @@
    "exercism allergies word-count bob",
    "exercism darts gigasecond list-ops",
    "exercism acronym etl"
-  ],
-  "try": [
-   "",
-   "text fresh",
-   "text edit",
-   "fresh edit"
   ]
  },
  {
@@ -42,15 +36,9 @@
    "intercode 1-37 1-32 1-38 2-15 1-4 1-22 3-41 3-1 2-1 1-56 1-23 1-49 1-26 1-8 3-25",
    "intercode 3-31 2-8 1-0 1-39 3-50 3-40 2-32 2-41 3-57 3-55 3-38 1-52 1-16 1-25 2-22"
   ],
-  "try": [
-   "",
-   "tree recipes",
-   "tree where",
-   "recipes where",
-   "tree text",
-   "recipes text",
-   "where text",
-   "tree recipes where text"
+  "again": [
+   1,
+   2
   ]
  },
  {
@@ -61,28 +49,6 @@
   "jobs": [
    "count,edit,sum,json,rename,log",
    "ports,page,no-file,dead-site,no-program"
-  ],
-  "try": [
-   "",
-   "tree recipes where text fresh"
-  ],
-  "again": [
-   1,
-   2
-  ]
- },
- {
-  "harness": [
-   "harness2"
-  ],
-  "minutes": 150,
-  "jobs": [
-   "count,edit",
-   "sum,json",
-   "rename,log",
-   "ports,page",
-   "no-file,dead-site",
-   "no-program"
   ]
  }
 ]
