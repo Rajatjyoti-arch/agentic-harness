@@ -122,6 +122,16 @@ impl Before {
             if now == Some(before) {
                 continue;
             }
+            // `sed -i` writes a new file even if it finds nothing to replace.
+            let same = |now: &State, kept: &Path| {
+                (now.0.0 != before.0.0 && (now.0.1, now.1) == (before.0.1, before.1) && now.0.1 <= SMALL)
+                    && fs::read(kept).ok() == fs::read(&path).ok()
+            };
+            if let (Some(now), Some(Was::File(kept))) = (&now, &was)
+                && same(now, kept)
+            {
+                continue;
+            }
             if now.is_none() {
                 size += before.0.1;
                 removed.push(path.clone());
@@ -245,6 +255,12 @@ mod tests {
         assert_eq!(fs::metadata(at("big.bin")).unwrap().len(), SMALL + 1);
         assert!(!at("e.txt").exists() && !at("out").exists());
         assert!(undo.pop().is_none());
+
+        // `sed -i` puts a new file there even if it finds nothing to replace.
+        let before = Before::look(&dir, &undo, "").unwrap();
+        fs::copy(at("a.txt"), at("a.tmp")).unwrap();
+        fs::rename(at("a.tmp"), at("a.txt")).unwrap();
+        assert_eq!(before.after(&mut undo).said, "");
 
         // Refused after all: nothing is left over, and nothing is lost.
         drop(Before::look(&dir, &undo, ""));

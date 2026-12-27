@@ -171,7 +171,11 @@ const CALL: &str = "<tool_call>";
 enum Part<'a> {
     All,
     Thought,
-    Rest(&'a str),
+    /// What comes after the thought. If it is the `last` part, all of it is the answer.
+    Rest {
+        thought: &'a str,
+        last: bool,
+    },
 }
 
 /// How many tokens of thought a model gets that can't do without. On a slow computer every hundred
@@ -212,8 +216,8 @@ impl Llm {
         if t.cut {
             t.thought.push_str(ENOUGH);
         }
-        let mut r = self.send(ask, &Part::Rest(&t.thought), cancel, live).await?;
-        for _ in 0..2 {
+        let mut r = self.send(ask, &Part::Rest { thought: &t.thought, last: false }, cancel, live).await?;
+        for last in [false, true] {
             if r.thought.is_empty() || !r.text.is_empty() || !r.calls.is_empty() {
                 break;
             }
@@ -222,7 +226,7 @@ impl Llm {
             t.thought = format!("{} {}{ENOUGH}", t.thought.trim_end_matches(ENOUGH), r.thought);
             t.stats.output += r.stats.output;
             t.stats.total_ms += r.stats.total_ms;
-            r = self.send(ask, &Part::Rest(&t.thought), cancel, live).await?;
+            r = self.send(ask, &Part::Rest { thought: &t.thought, last }, cancel, live).await?;
         }
         if r.text.is_empty() && r.calls.is_empty() {
             r.text = std::mem::take(&mut r.thought);
@@ -286,7 +290,7 @@ impl Llm {
                 s.push_str(&how);
             }
         }
-        if let Part::Rest(thought) = part {
+        if let Part::Rest { thought, .. } = part {
             msgs.push(json!({"role": "assistant", "content": "", "thinking": format!("\n{thought}\n")}));
         }
         let mut body = json!({"model": self.ep.model, "messages": msgs, "stream": true});
@@ -417,7 +421,7 @@ impl Llm {
                 {
                     break 'reply;
                 }
-                if let (Part::Rest(_), Some(end)) = (part, doubts(&reply.text)) {
+                if let (Part::Rest { last: false, .. }, Some(end)) = (part, doubts(&reply.text)) {
                     reply.thought = reply.text[..end].trim().to_string();
                     reply.text.clear();
                     break 'reply;
@@ -439,7 +443,7 @@ impl Llm {
         }
         parse.finish(&mut reply);
         // Or it notices by itself that it was still thinking.
-        if let (Part::Rest(_), Some((thought, answer))) = (part, reply.text.rsplit_once("\n</think>")) {
+        if let (Part::Rest { .. }, Some((thought, answer))) = (part, reply.text.rsplit_once("\n</think>")) {
             (reply.thought, reply.text) = (thought.to_string(), answer.trim_start().to_string());
         }
         reply.cut |= circles && reply.text.rfind(CALL) > reply.text.rfind("</tool_call>");
@@ -826,7 +830,7 @@ mod tests {
         let url = format!("http://{}", l.local_addr().unwrap());
         let server = async {
             let mut seen = Vec::new();
-            while seen.len() < 4 {
+            while seen.len() < 5 {
                 let (mut s, _) = l.accept().await.unwrap();
                 let r = request(&mut s).await.unwrap();
                 let body: Value = serde_json::from_slice(&r.body).unwrap();
@@ -840,9 +844,11 @@ mod tests {
                     0 => show.to_string(),
                     1 => format!("{}\n{}\n", json!({"message": {"thinking": "Let me see"}}), end("length", 500, 400, 150)),
                     2 => format!("{}\n", json!({"message": {"content": "It is 8. Wait, let me count"}})),
+                    3 => format!("{}\n", json!({"message": {"content": "Still 8. Wait, let me see"}})),
+                    // By now, it is a part of the answer.
                     _ => format!(
                         "{}\n{}\n",
-                        json!({"message": {"content": "So 7.\n</think>\n\nSeven."}}),
+                        json!({"message": {"content": "So 7.\n</think>\n\nSeven. Wait, let me add: it's seven."}}),
                         end("stop", 660, 650, 3)
                     ),
                 };
@@ -865,8 +871,11 @@ mod tests {
         // Thinking on in the answer, it is stopped, and that counts as thought.
         let given = seen[3]["messages"].as_array().unwrap().last().unwrap();
         assert_eq!(given["thinking"], json!(format!("\nLet me see It is 8.{ENOUGH}\n")));
+        let given = seen[4]["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(given["thinking"], json!(format!("\nLet me see It is 8. Still 8.{ENOUGH}\n")));
         // It read 100 and 10 new tokens, and looks like one request.
-        assert_eq!((r.text.as_str(), r.stats.prompt, r.stats.cached, r.stats.output), ("Seven.", 500, 390, 154));
+        let answer = "Seven. Wait, let me add: it's seven.";
+        assert_eq!((r.text.as_str(), r.stats.prompt, r.stats.cached, r.stats.output), (answer, 500, 390, 155));
     }
 
     #[test]

@@ -221,12 +221,22 @@ struct Run {
     wrote: BTreeMap<PathBuf, bool>,
     /// What failed when tests last ran.
     failures: Option<String>,
-    /// The conversation before the first change, and how many changes could be undone by then.
-    start: Option<(Vec<Msg>, usize)>,
+    /// How it was before the first change.
+    start: Option<Start>,
     /// How often the tests have failed since then. A change without effect counts twice.
     failed: usize,
     /// How often it went back there.
     fresh: usize,
+}
+
+/// Where a new try begins.
+struct Start {
+    msgs: Vec<Msg>,
+    earlier: Vec<String>,
+    steps: Vec<String>,
+    /// How many changes could be undone, and how much had been done.
+    undo: usize,
+    done: usize,
 }
 
 impl Run {
@@ -430,7 +440,10 @@ impl Agent {
             }
         }
         if let Some(step) = first.filter(|_| !t.replayed) {
+            let begin = Instant::now();
             self.calls(String::new(), vec![step], &mut run).await;
+            run.slow = begin.elapsed() > hands::SLOW;
+            run.proofs.iter_mut().for_each(|p| p.given = p.looks);
         }
         let result = self.work(&mut run, &mut t).await;
         // A browser takes hundreds of megabytes that the model may need more.
@@ -454,6 +467,7 @@ impl Agent {
                 .done
                 .iter()
                 .zip(&run.proofs)
+                .filter(|(_, p)| !p.given)
                 .map(|((tool, args, tainted), p)| Done { tool, args, ok: p.ok, tainted: *tainted, out: &p.out })
                 .collect();
             l.note(&done);
@@ -500,6 +514,7 @@ impl Agent {
                 }
                 r => r?,
             };
+            unreadable = 0;
             if !r.calls.is_empty() && !closing {
                 if r.cut {
                     // Half a file is worse than none.
@@ -522,8 +537,9 @@ impl Agent {
                 }
                 continue;
             }
-            // Ollama leaves out a call that was cut off, or that names a tool it wasn't told about.
-            if r.text.is_empty() && !r.cut && r.stats.output > 0 && !closing && self.declare() {
+            // Ollama leaves out a call that was cut off, or that names a tool it wasn't told about. No
+            // call is as short as this, but a reply can be empty.
+            if r.text.is_empty() && !r.cut && r.stats.output > 4 && !closing && self.declare() {
                 continue;
             }
             if r.text.is_empty() && !nudged && !closing {

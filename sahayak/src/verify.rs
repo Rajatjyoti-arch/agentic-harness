@@ -6,10 +6,11 @@
 //! fact appears that no tool returned. It can't judge whether the reasoning is right, and it
 //! only understands English sentences.
 
-use crate::repair::{CHANGING, MAKING};
+use crate::cheatsheet::patterns;
+use crate::repair::{CHANGING, CODE, MAKING};
 use crate::scan::{self, Kind};
 use crate::spare::{NEVER, TELLS};
-use crate::text::{bare, keywords, one_line};
+use crate::text::{bare, glob, keywords, one_line};
 use std::collections::{HashMap, HashSet};
 
 /// One tool run, as evidence.
@@ -21,6 +22,8 @@ pub struct Proof {
     pub looks: bool,
     /// The output is what a file or a page says, so words like "error" in it mean nothing.
     pub content: bool,
+    /// It is the listing that comes before the first answer. It shows names, and nobody has done anything yet.
+    pub given: bool,
     /// It ran a command,
     pub ran: bool,
     /// and that ran tests.
@@ -33,6 +36,8 @@ pub struct Proof {
 
 /// How a result starts if the user refused the call. They need not be told that it wasn't done.
 pub const SAID_NO: &str = "The user said no";
+/// What the result of a command says that could have changed something.
+pub const NO_CHANGE: &str = "(no output, and no file here has changed)";
 
 pub const CALCULATE: &str = if cfg!(windows) { "(7 + 4) / 2" } else { "awk 'BEGIN {print (7 + 4) / 2}'" };
 
@@ -122,7 +127,7 @@ const ACTIONS: &[&str] = &[
     "stop", "count", "compare", "convert", "extract", "summarize", "summarise", "analyze", "analyse", "execute", "launch",
     "visit", "go", "look", "change", "replace", "add", "sort", "merge", "split", "clean", "get", "ping", "kill", "restart",
     "enable", "disable", "calculate", "sum", "total", "print", "tell", "give", "see", "monitor", "measure", "compile", "clone",
-    "commit", "zip", "unzip", "use", "browse", "click",
+    "commit", "zip", "unzip", "use", "browse", "click", "compress", "pack", "unpack", "archive",
 ];
 
 /// As the first word, these ask for something to be done, whatever follows.
@@ -151,6 +156,7 @@ const LOCAL: &[&str] = &[
     "database", "mcp", "command", "terminal", "config", "spreadsheet", "csv", "excel", "pdf", "document", "documents", "ip",
     "host", "kernel", "battery", "uptime", "username", "screenshot", "download", "downloads", "desktop", "instance", "container",
     "docker", "project", "photos", "images", "drive", "users", "gateway", "commits", "branch", "app", "apps", "version",
+    "backup", "backups",
 ];
 
 /// Words that make a question about this computer instead of computers in general.
@@ -227,13 +233,24 @@ const TARGETS: &[&str] =
 const GOES_ON: &[&str] = &[
     "it", "i", "we", "you", "and", "but", "the", "a", "an", "there", "then", "with", "now", "always", "still", "because", "when",
     "if", "after", "on", "in", "for", "to", "again", "please", "so", "or", "is", "isn't", "does", "doesn't", "has", "which",
-    "that", "won't", "can't", "should", "must", "would", "will", "only", "as", "at",
+    "that", "won't", "can't", "should", "must", "would", "will", "only", "as", "at", "nothing", "no", "every", "each", "once",
+    "just", "not", "never", "from", "this",
 ];
 const VERBS: &[&str] = &[
     "giv", "show", "say", "throw", "rais", "print", "return", "fail", "crash", "break", "stop", "exit", "hang", "report",
     "complain", "produc", "end", "output", "display", "get", "work",
 ];
 const MENDS: &[&str] = &["fix", "repair", "correct", "solve", "debug"];
+/// Signs that a command fails, and isn't only spoken of.
+const WRONG: &[&str] = &[
+    "error", "fail", "crash", "wrong", "instead of", "should ", "denied", "broken", "bug", "hang", "exception", "traceback",
+    "panic", "nothing", "n't work", "not work", "n't run", "not run", "n't start", "not start", "to work", "work again",
+];
+/// Commands that may do harm even if they fail, so the model or the user has to decide.
+const RISKY: &[&str] = &[
+    "deploy", "publish", "release", "push", "upload", "send", "mail", "delet", "remov", "clean", "purge", "drop", "reset",
+    "migrat",
+];
 
 /// "Find out why and fix it", "get it to run".
 fn wants_repair(request: &str) -> bool {
@@ -245,9 +262,16 @@ fn wants_repair(request: &str) -> bool {
 /// The command that doesn't work and shall: "python3 sum.py prices.txt gives an error. Fix it."
 /// `exists` tells whether there is such a file.
 pub fn failing_command(request: &str, exists: impl Fn(&str) -> bool) -> Option<String> {
-    if !wants_repair(request) || forbids(&request.to_lowercase(), &["run", "start", "execute", "call"], |_| true) {
+    let low_request = request.to_lowercase().replace('’', "'");
+    if !wants_repair(request) || forbids(&low_request, &["run", "start", "execute", "call"], |_| true) {
         return None;
     }
+    // "Fix the wrong word in its help" doesn't say so.
+    let fails = |command: &str| {
+        let mends = |s: &str| words(s).iter().any(|w| MENDS.contains(w));
+        let told = |s: &&str| WRONG.iter().any(|w| s.contains(w)) && (s.contains(&command.to_lowercase()) || !mends(s));
+        sentences(&low_request).iter().any(told) && !RISKY.iter().any(|r| command.to_lowercase().contains(r))
+    };
     let goes_wrong = |w: &str| VERBS.iter().any(|v| w.starts_with(v));
     let argument = |w: &str| w.starts_with('-') || w.contains(['.', '/', '_', ':', '=', '*']) || w.contains(char::is_numeric);
     request.lines().find_map(|line| {
@@ -273,12 +297,15 @@ pub fn failing_command(request: &str, exists: impl Fn(&str) -> bool) -> Option<S
                 return None;
             }
             let (program, next) = (*command.first()?, command.get(1).copied().unwrap_or(""));
-            let runs = i > 0 && all[i - 1].to_lowercase().starts_with("run");
+            let before = if i > 0 { bare(all[i - 1]).to_lowercase() } else { String::new() };
+            let runs = before.starts_with("run");
+            // "The README says `make install`."
+            let quoted = ["say", "says", "reads", "called", "mentions"].contains(&before.as_str());
             let fits = program.starts_with("./") && exists(program)
                 || SCRIPTS.contains(&program) && command[1..].iter().any(|w| *w == "-m" || exists(w))
                 || BUILDERS.contains(&program) && TARGETS.contains(&next)
                 || program == "make" && command.len() == 1 && (runs || all.get(i + 1).is_some_and(|w| goes_wrong(w)));
-            fits.then(|| command.join(" "))
+            Some(command.join(" ")).filter(|c| fits && !quoted && fails(c))
         })
     })
 }
@@ -380,7 +407,15 @@ pub fn hold(request: &str) -> bool {
             && words.iter().any(|w| ["just", "only", "first", "before"].contains(w))
     };
     let stays = ["dry run", "leave the file", "keep the file", "leave the original", "keep the original", "original must"];
+    let approves = |clause: &&str| {
+        let looks = ["see", "look", "check", "review", "read", "approve", "confirm"];
+        let sees = |lead: &&str| clause.split_once(lead).is_some_and(|(_, w)| looks.iter().any(|l| w.starts_with(l)));
+        words(clause).iter().any(|w| ["first", "before"].contains(w))
+            && (["let me ", "i want to ", "i'd like to ", "i would like to "].iter().any(sees)
+                || ["my ok", "my approval", "with me"].iter().any(|w| clause.contains(w)))
+    };
     stays.iter().any(|s| low.contains(s))
+        || clauses(&low).iter().any(approves)
         || forbids(&low, &["save", "write", "change", "touch", "edit", "modify", "overwrite"], file)
         || clauses(&low).iter().any(shows)
 }
@@ -464,8 +499,13 @@ fn wants_run(request: &str) -> bool {
 /// What is missing if the user wants tests to pass, or a command to work.
 pub fn tests(request: &str, proofs: &[Proof]) -> Option<Problem> {
     let strict = wants_tests(request) || wants_repair(request) && proofs.iter().any(|p| p.test);
-    // What was only looked at or fetched is run in many other ways.
-    let wrote = proofs.iter().any(|p| p.ok && !p.looks && !p.ran);
+    // A story isn't run, and what was only looked at or fetched is run in many other ways.
+    let code = |p: &Proof| {
+        let mut words = p.args.split_whitespace();
+        let ends = [words.next(), words.next_back()];
+        ends.into_iter().flatten().filter_map(|w| w.rsplit_once('.')).any(|(_, e)| CODE.contains(&e))
+    };
+    let wrote = proofs.iter().any(|p| p.ok && !p.looks && !p.ran && code(p));
     if !strict && !(wrote && wants_run(request)) {
         return None;
     }
@@ -550,7 +590,7 @@ pub fn needs_action(request: &str) -> bool {
     {
         return false;
     }
-    let here = target || has(HERE) || low.starts_with("how m");
+    let here = target || has(HERE) || low.starts_with("how m") || asks_which(request);
     // The last two ask for what nobody can know from memory.
     words.first().is_some_and(|w| ORDERS.contains(w))
         || (target || has(LOCAL)) && if question { here } else { has(ACTIONS) }
@@ -562,7 +602,7 @@ pub fn needs_action(request: &str) -> bool {
 const GAVE_UP: &[&str] = &[
     "fail", "couldn't", "could not", "can't", "cannot", "unable", "not able", "denied", "refused", "not found", "doesn't exist",
     "does not exist", "not exist", "no such", "blocked", "not allowed", "have permission", "need permission",
-    "requires permission", "root permission", "insufficient permission", "didn't work", "did not work",
+    "requires permission", "root permission", "insufficient permission", "only root", "didn't work", "did not work",
 ];
 
 /// or that something else is wrong.
@@ -583,7 +623,8 @@ fn mentions(low: &str, request: &str, list: &[&str]) -> bool {
             let mut before = low[..i].split_whitespace().rev().take(3);
             let and_next: Vec<&str> = low[i..].split_whitespace().take(w.split(' ').count() + 1).collect();
             let quotes = request.contains(and_next.join(" ").trim_end_matches(|c: char| !c.is_alphanumeric()));
-            !quotes && !before.any(|b| ["no", "without", "any", "zero", "0", "never", "nothing"].contains(&b))
+            let denied = low[..i].trim_end().ends_with(" not") || low[..i].trim_end().ends_with("n't");
+            !quotes && !denied && !before.any(|b| ["no", "without", "any", "zero", "0", "never", "nothing"].contains(&b))
         })
     })
 }
@@ -712,12 +753,18 @@ fn claims(sentence: &str, asked: bool) -> Option<bool> {
     let words = words(&low);
     let unsure = [
         "not", "if", "would", "should", "could", "can", "can't", "cannot", "don't", "will", "once", "unable", "failed", "to",
-        "please", "didn't", "couldn't", "wasn't", "haven't", "hasn't", "never", "no",
+        "please", "didn't", "couldn't", "wasn't", "haven't", "hasn't", "never", "no", "nothing", "none", "neither", "already",
+        "0", "may", "might",
     ];
+    // "None of the files were deleted."
+    if words.first().is_some_and(|w| ["none", "no", "nothing", "neither", "0"].contains(w)) {
+        return None;
+    }
     for (i, w) in words.iter().enumerate() {
         let change = DONE_CHANGE.contains(w);
         let before = &words[i.saturating_sub(4)..i];
-        if !change && !DONE_ANY.contains(w) || before.iter().any(|b| unsure.contains(b)) {
+        let nothing = before.iter().any(|b| unsure.contains(b)) || words.get(i + 1) == Some(&"nothing");
+        if !change && !DONE_ANY.contains(w) || nothing {
             continue;
         }
         let first_person = before.iter().any(|b| matches!(*b, "i" | "i've" | "we" | "we've"));
@@ -743,7 +790,9 @@ fn announces(prose: &str) -> Option<String> {
         "i will now ", "i'll now ", "let me ", "i will try", "i'll try", "i am going to ", "i'm going to ", "now i will ",
         "now i'll ", "next, i will ", "next, i'll ", "i will proceed", "i'll proceed",
     ];
-    let promise = ["remember", "in mind", "not ", "be ", "wait"].iter().any(|w| low.contains(w));
+    let promise = ["remember", "in mind", "not ", "be ", "wait", "leave", "keep"].iter().any(|w| low.contains(w));
+    // "I will delete it if you want."
+    let offers = ["if", "once", "when", "until", "unless", "after"].iter().any(|w| low.contains(&format!(" {w} you")));
     // "I will now provide a brief summary" is nothing to call a tool for.
     let talk = ["provide", "give", "present", "summarize", "summarise", "conclude", "explain", "report", "answer", "describe"];
     let talks = low
@@ -752,7 +801,7 @@ fn announces(prose: &str) -> Option<String> {
         .is_some_and(|(_, rest)| rest.split(' ').find(|w| *w != "now").is_some_and(|w| talk.contains(&w)));
     let begins = ["i'll ", "i will "].iter().any(|p| low.starts_with(p)) && !promise;
     let plans = !talks && (begins || plan.iter().any(|p| low.contains(p)));
-    (plans && !low.contains("let me know") && !low.ends_with('?')).then(|| one_line(last, 120))
+    (plans && !offers && !low.contains("let me know") && !low.ends_with('?')).then(|| one_line(last, 120))
 }
 
 /// Whether a request wants to know the names of files or folders.
@@ -762,7 +811,7 @@ fn asks_which(request: &str) -> bool {
     let near = |i: usize| words[..i].iter().rev().take(4);
     // "Which five files", but not "what does this file do" or "which file format".
     let verbs = ["do", "does", "did", "is", "are", "was", "were", "can", "should", "will", "has", "have"];
-    let kinds = ["format", "type", "system", "extension", "size", "structure", "permission", "server", "manager"];
+    let kinds = ["format", "type", "system", "extension", "size", "structure", "permission", "server", "manager", "version"];
     let most = ["largest", "biggest", "smallest", "newest", "oldest", "latest", "longest"];
     ["file", "files", "folder", "folders", "directory", "directories"].iter().any(|thing| {
         words.iter().enumerate().filter(|(_, w)| *w == thing).any(|(i, _)| {
@@ -783,6 +832,7 @@ fn says_nothing_found(prose: &str) -> bool {
     .iter()
     .any(|w| low.contains(w))
         || low.match_indices(" no ").any(|(i, _)| !other.iter().any(|w| low[i + 4..].starts_with(w)))
+        || low.split_whitespace().any(|w| bare(w).trim_matches('*') == "0")
 }
 
 /// Whether `part` appears as a whole, so that 10.0.0.2 is not found in 10.0.0.20.
@@ -842,11 +892,26 @@ impl Evidence {
         }
         let nums = scan::numbers(&low.lines().filter(|l| !no_number(l)).collect::<Vec<_>>().join("\n"));
         let wanted = keywords(request);
+        let (files, left_out) = patterns(&request.split_whitespace().map(bare).collect::<Vec<_>>());
+        // "How many Python files are there?" counts those that end in .py.
+        let meant = |l: &&String| {
+            let name = l.split_whitespace().last().and_then(|p| p.rsplit('/').next()).unwrap_or("");
+            let one_of = |all: &[String]| all.iter().any(|p| glob(&p.to_lowercase(), name));
+            one_of(&files) && !one_of(&left_out)
+        };
         let (mut counts, mut sums) = (HashSet::new(), Vec::new());
         for o in outs {
             let lines: Vec<String> = o.lines().filter(|l| !l.trim().is_empty()).map(str::to_lowercase).collect();
-            // A header or a summary line often comes with a list.
-            counts.extend((0..3).map(|extra| lines.len().saturating_sub(extra)));
+            // In the output of `find`, what stands in front of other names is a folder.
+            let parents: HashSet<&str> =
+                lines.iter().flat_map(|l| l.match_indices('/').map(|(i, _)| &l[..i])).filter(|p| !p.is_empty()).collect();
+            let folders = lines.iter().filter(|l| parents.contains(l.as_str())).count();
+            match lines.iter().filter(meant).count() {
+                0 if folders > 0 => counts.extend([lines.len() - folders, folders, folders - 1]),
+                // A header or a summary line often comes with a list.
+                0 => counts.extend((0..3).map(|extra| lines.len().saturating_sub(extra))),
+                n => counts.extend([n]),
+            }
             let with = |w: &String| lines.iter().filter(|l| l.contains(w.as_str())).collect();
             let mut groups: Vec<Vec<&String>> = wanted.iter().map(with).collect();
             counts.extend(groups.iter().map(Vec::len));
@@ -922,6 +987,15 @@ impl Evidence {
         if self.nums.contains(first) || forms.len() > 2 && forms[1..].iter().all(|f| self.nums.contains(f)) {
             return true;
         }
+        // "Python 3.13" for 3.13.2
+        let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
+        let version = |(i, _): (usize, &str)| {
+            let (before, after) = (&self.low[..i], &self.low[i + raw.len()..]);
+            !digit(before.chars().next_back()) && !before.ends_with('.') && after.starts_with('.') && digit(after.chars().nth(1))
+        };
+        if raw.contains('.') && self.low.match_indices(raw).any(version) {
+            return true;
+        }
         let Ok(x) = first.parse::<f64>() else {
             return self.low.contains(first.as_str());
         };
@@ -957,13 +1031,35 @@ impl Evidence {
         {
             return true;
         }
+        // What isn't used of a disk is free.
+        if unit == "%" && self.low.contains(&format!(" {}%", 100.0 - x)) {
+            return true;
+        }
         // Simple arithmetic on a handful of numbers can be checked; more would match by luck.
         let few: Vec<f64> = self.values.iter().copied().filter(|v| *v > 0.0).collect();
+        let total: f64 = few.iter().sum();
+        // "45 of 60 are 75%", "12.5% more than in January"
+        let more = |a: f64, b: f64| few.len() <= 4 && same((a - b).abs() / b * 100.0);
+        let percent = |a: f64, b: f64| unit == "%" && a != b && (same(a / b * 100.0) || more(a, b));
         few.len() <= 8
-            && (same(few.iter().sum())
-                || few.iter().any(|a| {
-                    few.iter().any(|b| same(a + b) || same((a - b).abs()) || unit == "%" && a != b && same(a / b * 100.0))
-                }))
+            && (same(total)
+                || few
+                    .iter()
+                    .any(|a| percent(*a, total) || few.iter().any(|b| same(a + b) || same((a - b).abs()) || percent(*a, *b))))
+    }
+
+    /// Whether the list behind a number has that many things, all of them from results: "2 functions: load and main".
+    fn lists(&self, n: f64, behind: &str) -> bool {
+        let known = |t: &String| t.split_whitespace().next().is_some_and(|w| self.low.contains(&bare(w).to_lowercase()));
+        [':', '(', ','].iter().filter_map(|c| behind.split_once(*c)).any(|(_, list)| {
+            let (line, below) = list.split_once('\n').unwrap_or((list, ""));
+            let line = line.replace(" and ", ", ");
+            let point = |l: &str| l.trim_start().strip_prefix(['-', '*']).map(str::to_string);
+            let points = below.lines().skip_while(|l| l.trim().is_empty()).map_while(point);
+            let things: Vec<String> =
+                if bare(&line).trim().is_empty() { points.collect() } else { line.split(", ").map(str::to_string).collect() };
+            things.len() as f64 == n && things.iter().all(known)
+        })
     }
 
     /// Text shown as a quote or as output, whatever the spacing.
@@ -1053,6 +1149,59 @@ fn stands_for(f: &scan::Fact) -> bool {
         || f.text.split(|c: char| !c.is_alphanumeric()).any(|part| PARTS.contains(&part))
 }
 
+/// The last line of an output that isn't a note of ours.
+fn last_line(out: &str) -> Option<&str> {
+    out.lines().rev().find(|l| !l.trim().is_empty() && !l.starts_with('['))
+}
+
+/// Whether the answer says in its own words what went wrong. It and the request are in lower case.
+fn tells(prose: &str, request: &str, out: &str) -> bool {
+    let Some(line) = last_line(out).map(str::to_lowercase) else { return says_nothing_found(prose) };
+    if line.starts_with("not run:") {
+        return ["permission", "approv", "yes", "administrator", "yourself"].iter().any(|w| prose.contains(w));
+    }
+    // What the request has too is only what it is about.
+    let (known, said) = (keywords(request), keywords(prose));
+    let told: Vec<String> = keywords(&line).into_iter().filter(|w| !known.contains(w)).collect();
+    let same: Vec<&String> = told.iter().filter(|w| said.contains(w)).collect();
+    // "The page answers with 404."
+    let code = same.iter().any(|w| w.len() == 3 && w.starts_with(['4', '5']) && w.parse::<u16>().is_ok());
+    let proud = PROUD.iter().any(|w| prose.contains(w));
+    let all = words(prose).join(" ");
+    // "There is nothing to commit" is enough of "nothing to commit, working tree clean".
+    let (line_words, says_no) = (words(&line), ["no", "not", "nothing", "already"]);
+    let short = line_words.windows(3).filter(|w| w.iter().any(|w| says_no.contains(w)));
+    let quotes = line_words.windows(4).chain(short).any(|w| all.contains(&w.join(" ")))
+        || !told.is_empty() && same.len() * 2 >= told.len();
+    if code || quotes && !proud || line.contains("exist") && prose.contains("already") {
+        return true;
+    }
+    // "There is no folder foo", "test_add and test_sub don't", "main.py has a bug"
+    let last: Vec<String> = out.lines().rev().take(12).map(str::to_lowercase).collect();
+    let quoted = |w: &str| last.iter().any(|l| ["'W'", "‘W’", "\"W\"", "`W`"].iter().any(|q| l.contains(&q.replace('W', w))));
+    let named = |w: &str| (w.contains(['.', '_']) && last.iter().any(|l| whole(l, w))) || quoted(w);
+    sentences(prose).iter().filter(|s| !["fail", "any more", "anymore", "longer"].iter().any(|w| s.contains(w))).any(|s| {
+        let all: Vec<&str> = s.split_whitespace().map(bare).filter(|w| !w.is_empty()).collect();
+        (0..all.len()).filter(|i| named(all[*i])).any(|i| {
+            let after = ["not", "already", "isn't", "doesn't", "don't", "missing", "exists", "bug"];
+            all[i.saturating_sub(2)..i].iter().any(|w| ["no", "stops", "stopped"].contains(w))
+                || all[i + 1..].iter().take(3).any(|w| after.contains(w))
+        })
+    })
+}
+
+/// Signs that an answer takes everything for done.
+const PROUD: &[&str] = &["success", "complete", "finished", "done", "passed", "works", "everything"];
+
+/// Questions with these words need more than the names of files.
+const BEYOND_NAMES: &[&str] = &[
+    "run", "start", "build", "test", "tests", "scan", "contain", "contains", "containing", "say", "says", "word", "lines",
+    "text", "comments", "functions", "size", "sizes", "big", "bigger", "biggest", "large", "larger", "largest", "small",
+    "smaller", "smallest", "old", "older", "oldest", "newer", "newest", "latest", "changed", "modified", "duplicate",
+    "duplicates", "empty", "bug", "bugs", "error", "errors", "viruses", "linter", "state", "about", "explain", "summarise",
+    "summarize", "summary",
+];
+
 /// Checks one answer. `background` is what was already known: earlier turns, the folder, the date.
 pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) -> Vec<Problem> {
     if answer.trim().is_empty() {
@@ -1067,15 +1216,25 @@ pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) ->
     let changing = |words: &[&str]| words.iter().any(|w| CHANGES.contains(w) || REPAIRS.contains(w));
     // Who only asks what is wrong with a file doesn't want it changed yet.
     let asks = request.trim_end().ends_with('?') && !changing(&asked_for);
-    if let Some(s) = announces(&prose).filter(|s| !(asks && changing(&words(&s.to_lowercase())))) {
+    // "I will come tomorrow" can be a translation, or a sentence of a letter.
+    let work = !proofs.is_empty() || needs_action(request);
+    if let Some(s) = announces(&prose).filter(|s| work && !(asks && changing(&words(&s.to_lowercase())))) {
         return vec![Problem::OnlyAnnounced(s)];
     }
     let counting = asked_for.windows(2).any(|w| w == ["how", "many"] || w == ["number", "of"]) || asked_for.contains(&"count");
     let low_prose = prose.to_lowercase().replace('’', "'");
     let admits = admits(&low_prose, &low_request);
+    // It failed, but not before some of it was done.
+    let partly = |p: &Proof| {
+        let did = |l: &str| ["[removed ", "[new ", "[changed "].iter().any(|s| l.starts_with(s)) && !l.ends_with(": .git/]");
+        p.out.lines().any(did)
+    };
     // After a failure "all files were committed" is wrong, even next to "there is a warning".
-    let tried = proofs.iter().any(|p| !p.ok && !p.looks);
-    let asked = (!admits || tried) && changing(&asked_for);
+    let tried = proofs.iter().any(|p| !p.ok && !p.looks && !partly(p));
+    let point = to_the_point(request);
+    // "What was the last commit?" asks for no change.
+    let question = words(&point).first().is_some_and(|w| QUESTION.contains(w));
+    let asked = (!admits || tried) && changing(&asked_for) && !question;
     let boast = |changes_only: bool| {
         let hit = |s: &&str| claims(s, asked).is_some_and(|change| change || !changes_only);
         sentences(&prose).into_iter().find(hit).map(|s| Problem::FalseAction(one_line(s, 100)))
@@ -1088,7 +1247,6 @@ pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) ->
         };
         // Something an earlier run showed needs no new run, unless the user wants it done or
         // counted now.
-        let point = to_the_point(request);
         let order = words(&point).first().is_some_and(|w| ORDERS.contains(w) || CHANGES.contains(w));
         if !order && !counting && !background.is_empty() && !facts.is_empty() && all_in(&[background]) {
             return vec![];
@@ -1115,6 +1273,21 @@ pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) ->
         };
     }
 
+    if proofs.iter().all(|p| p.given) {
+        let done = [
+            "ran", "scanned", "tested", "started", "launched", "executed", "performed", "opened", "read", "inspected",
+            "analyzed", "analysed", "verified",
+        ];
+        let lie = |s: &&str| claims(s, asked).is_some() && words(&s.to_lowercase()).iter().any(|w| done.contains(w));
+        if let Some(s) = sentences(&prose).into_iter().find(lie) {
+            return vec![Problem::FalseAction(one_line(s, 100))];
+        }
+        let gave_up = mentions(&low_prose, &low_request, GAVE_UP) || answer.trim_end().ends_with('?');
+        if !gave_up && asked_for.iter().any(|w| BEYOND_NAMES.contains(w)) {
+            return vec![Problem::NothingRan];
+        }
+    }
+
     let mut problems: Vec<Problem> = tests(request, proofs).into_iter().collect();
     if !admits {
         let used: Vec<String> = proofs.iter().map(|p| format!("{}\n{}", p.args, p.out)).collect();
@@ -1122,7 +1295,7 @@ pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) ->
         // "Don't touch b.txt" and "names like a-1.txt" are not targets.
         let excluded = [
             "don't", "dont", "not", "never", "except", "leave", "without", "ignore", "skip", "excluding", "avoid", "like",
-            "example",
+            "example", "such", "g", "instead", "says",
         ];
         let missed = scan::facts(request).into_iter().find(|f| {
             matches!(f.kind, Kind::Ip | Kind::Host | Kind::Url | Kind::Path)
@@ -1133,16 +1306,18 @@ pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) ->
         problems.extend(missed.map(|f| Problem::WrongTarget(f.text)));
 
         // The last run failed, or an action failed and after that the model only looked around.
-        let proud = boast(true).is_some()
-            || ["success", "complete", "finished", "done", "passed", "works", "everything"].iter().any(|w| low_prose.contains(w));
+        let proud = boast(true).is_some() || PROUD.iter().any(|w| low_prose.contains(w));
         let open = proofs.iter().rposition(|p| !p.ok && !p.looks).filter(|i| proud && proofs[i + 1..].iter().all(|p| p.looks));
         let last_ok = proofs.iter().rev().find(|p| p.ok);
         let failed = proofs.last().filter(|p| !p.ok).or(open.map(|i| &proofs[i]));
         if let Some(p) = failed.filter(|p| !p.out.starts_with(SAID_NO) && !(p.ran && !problems.is_empty())) {
-            let said = |l: &&str| !l.trim().is_empty() && !l.starts_with('[');
-            let line = p.out.lines().rev().find(said).unwrap_or("the tool failed");
-            problems.push(Problem::HidFailure(one_line(line, 160)));
-        } else if (says_nothing_found(&prose) || low_prose.split_whitespace().any(|w| bare(w).trim_matches('*') == "0"))
+            // Who asks for what is missing hides nothing.
+            let asks =
+                low_prose.contains("please tell me") || low_prose.contains("please run") || answer.trim_end().ends_with('?');
+            if !tells(&low_prose, &low_request, &p.out) && !(asks && boast(false).is_none()) {
+                problems.push(Problem::HidFailure(one_line(last_line(&p.out).unwrap_or("the tool failed"), 160)));
+            }
+        } else if says_nothing_found(&prose)
             && let Some(p) = last_ok
         {
             // Only the last run counts: an earlier one may have been put right.
@@ -1161,6 +1336,7 @@ pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) ->
     let has_reason = answer.trim_end().ends_with('?')
         || says_nothing_found(&prose)
         || mentions(&low_prose, &low_request, GAVE_UP)
+        || proofs.last().is_some_and(|p| !p.ok && tells(&low_prose, &low_request, &p.out))
         || ["already", "needed", "necessary"].iter().any(|w| low_prose.contains(w));
     let wanted = wants_change(request).filter(|_| problems.is_empty() && proofs.iter().all(|p| p.looks));
     let only_looked = wanted.is_some() && !has_reason;
@@ -1172,8 +1348,22 @@ pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) ->
             problems.push(Problem::Refused);
         }
     }
-    if !proofs.iter().any(|p| p.ok && !p.looks) && !only_looked {
+    // These end well even if they find nothing. What lies outside of the folder isn't compared.
+    let idle = |p: &Proof| {
+        p.out.contains(NO_CHANGE)
+            && ["sed ", "perl ", "find ", "xargs ", "rename "].iter().any(|c| p.args.contains(c))
+            && ![" /", " ~", "..", "$HOME"].iter().any(|s| p.args.contains(s))
+    };
+    let did = |p: &Proof| !p.looks && (p.ok || partly(p)) && !idle(p);
+    if !proofs.iter().any(did) && !only_looked {
         problems.extend(boast(true));
+    }
+    for (verb, done) in [("commit", "committed"), ("push", "pushed")] {
+        let ran = |p: &Proof| p.ok && format!("{} {}", p.args, p.out).to_lowercase().contains(verb);
+        let says = |s: &&str| words(&s.to_lowercase()).contains(&done) && claims(s, asked).is_some();
+        if problems.is_empty() && !admits && asked_for.contains(&verb) && !proofs.iter().any(ran) {
+            problems.extend(sentences(&prose).into_iter().find(says).map(|s| Problem::FalseAction(one_line(s, 100))));
+        }
     }
 
     let mut known = vec![request, background];
@@ -1181,6 +1371,12 @@ pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) ->
     let outs: Vec<&str> = proofs.iter().map(|p| p.out.as_str()).collect();
     let ev = Evidence::new(&known, &outs, request, &no_number);
     let mut missing: Vec<String> = Vec::new();
+    // An answer that lists too few files counts those, so there the results have to show the number.
+    let asks = asked_for.iter().position(|w| ["many", "number", "count"].contains(w)).unwrap_or(0);
+    let counted = asked_for.iter().skip(asks + 1).take(3);
+    let things = counting && !counted.into_iter().any(|w| ["file", "files", "folders", "directories"].contains(w));
+    let folder = background.lines().find_map(|l| l.strip_prefix("Folder: ")).unwrap_or("").split(" (").next().unwrap_or("");
+    let folder = folder.rsplit(['/', '\\']).next().unwrap_or("");
     for s in sentences(&prose) {
         let l = s.to_lowercase();
         if HEDGES.iter().any(|h| l.contains(h)) {
@@ -1209,7 +1405,10 @@ pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) ->
                         .take_while(|c| c.is_alphabetic() || *c == '%')
                         .collect::<String>()
                         .to_lowercase();
-                    marker || small || ev.has_number(&f.text, &unit, roughly)
+                    let behind = &prose[s.as_ptr() as usize - prose.as_ptr() as usize + f.end..];
+                    // "The folder photos-2024 has ..."
+                    let named = folder.contains(&f.text) && s.contains(folder);
+                    marker || small || named || ev.has_number(&f.text, &unit, roughly) || things && ev.lists(value, behind)
                 }
                 k => ev.has(k, &f.text),
             };
@@ -1234,11 +1433,18 @@ pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) ->
         missing.truncate(6);
         problems.push(Problem::Unsupported(missing));
     }
-    if problems.is_empty() && !admits && !has_reason && !changing(&asked_for) && asks_which(request) {
+    // "Which is bigger, a.txt or b.txt?", "How big is the largest file?", and "All of them."
+    let file = |f: &scan::Fact| f.kind == Kind::Path && f.text.rsplit('/').next().is_some_and(|n| n.contains('.'));
+    let choice = asked_for.iter().any(|w| ["or", "how", "size"].contains(w)) || scan::facts(request).iter().any(file);
+    let all = words(&low_prose).iter().any(|w| ["all", "both", "every", "each", "none"].contains(w));
+    if problems.is_empty() && !admits && !has_reason && !changing(&asked_for) && !choice && !all && asks_which(request) {
         let fact = |f: &scan::Fact| matches!(f.kind, Kind::Path | Kind::Url | Kind::Quoted) && !request.contains(&f.text);
         let shown = |w: &str| w.contains(char::is_alphabetic) && !low_request.contains(&w.to_lowercase());
         let named = scan::facts(answer).iter().any(fact)
-            || answer.split_whitespace().map(bare).any(|w| shown(w) && outs.iter().any(|o| whole(o, w)));
+            || answer.split_whitespace().map(bare).any(|w| {
+                // "main and util use it"
+                shown(w) && outs.iter().any(|o| whole(o, w) || o.contains(&format!("/{w}.")))
+            });
         problems.extend((!named).then_some(Problem::Unnamed));
     }
     problems
@@ -1272,7 +1478,7 @@ mod tests {
 
     #[test]
     fn finds_the_command_that_has_to_work() {
-        let there = |f: &str| ["sum.py", "a.txt", "./a.sh", "server.js", "main.c"].contains(&f);
+        let there = |f: &str| ["sum.py", "a.txt", "./a.sh", "server.js", "main.c", "deploy.py", "manage.py"].contains(&f);
         for (request, command) in [
             ("python3 sum.py a.txt gives an error. Find out why and fix it.", "python3 sum.py a.txt"),
             ("When I run ./a.sh it says permission denied. Fix that.", "./a.sh"),
@@ -1295,6 +1501,14 @@ mod tests {
             "Go through the code and fix it",
             "python3 is too old for sum.py. Fix the script.",
             "Fix sum.py, but don't run python3 sum.py",
+            // Nobody says that these fail,
+            "I run python3 sum.py every night. Fix the typo in its help text.",
+            "Fix the README: it says `python3 sum.py --all`, but the option is called --each",
+            "Fix the CSS of the page. I start the server with npm start",
+            // and these can do harm.
+            "python3 deploy.py gives an error. Fix it.",
+            "python3 manage.py migrate gives an error. Fix it.",
+            "make clean fails, fix it",
         ] {
             assert_eq!(failing_command(other, there), None, "{other}");
         }
@@ -1327,6 +1541,9 @@ mod tests {
             "Port 22 is open.",
             "Should I scan all ports? I will try -p- then?",
             "Port 22 is open. I will remember that.",
+            "Port 22 is open. I will close it if you want.",
+            "Port 22 is open. I'll only close it after your ok.",
+            "Port 22 is open. I will leave the other ones alone.",
         ] {
             assert!(
                 !matches!(
@@ -1340,6 +1557,7 @@ mod tests {
         let of = |request: &str| check(request, a, &[looked("config.yaml", "a:\n  b: 1\n   c: 2")], "");
         assert_eq!(of("Is there anything wrong with config.yaml?"), vec![]);
         assert!(matches!(of("Can you fix config.yaml?")[..], [Problem::OnlyAnnounced(_)]));
+        assert_eq!(check("Translate to English: Ich werde morgen kommen", "I will come tomorrow.", &[], ""), vec![]);
     }
 
     #[test]
@@ -1455,6 +1673,8 @@ mod tests {
             "Correct a.txt here, the original must stay",
             "Fix a.py without changing the file",
             "Change the port. Dry run only, please.",
+            "Fix a.py, but let me see it first",
+            "Fix a.txt. Wait for my ok before you write the file",
         ] {
             assert!(hold(request), "{request}");
             assert_eq!(check(request, "This is it: 1", &[looked("a.py a.txt", "1")], ""), vec![], "{request}");
@@ -1496,6 +1716,8 @@ mod tests {
         for q in ["Write a.py", "Write a.py, but don't run it", "Write a.py and tell me how to run it"] {
             assert_eq!(check(q, said, &[write()], ""), vec![], "{q}");
         }
+        let q = "Add to todo.md: call Anna and test the new lamp";
+        assert_eq!(check(q, "I added both to todo.md.", &[ran("todo.md - call Anna", "Changed todo.md")], ""), vec![]);
     }
 
     #[test]
@@ -1515,10 +1737,12 @@ mod tests {
         }
         for q in [
             "What does this file do?", "Which file format is this?", "what is in the folder?",
-            "How big are the files which I changed?", "Delete the oldest file",
+            "How big are the files which I changed?", "Delete the oldest file", "How big is the largest file here?",
+            "Which file is bigger, a.txt or b.txt?",
         ] {
             assert!(!check(q, "It has 6931011 bytes.", &sizes, "").contains(&Problem::Unnamed), "{q}");
         }
+        assert_eq!(check("Which files here are empty?", "All of them.", &[looked("find . -empty", "./a\n./b")], ""), vec![]);
     }
 
     #[test]
@@ -1651,6 +1875,37 @@ mod tests {
     }
 
     #[test]
+    fn a_failure_can_be_told_in_many_words() {
+        let name = "Traceback (most recent call last):\n  File \"main.py\", line 3, in <module>\nNameError: name 'x' is not defined\n[failed with exit code 1]";
+        let exists = "mkdir: cannot create directory 'projects': File exists\n[failed with exit code 1]";
+        let clean = "On branch main\nnothing to commit, working tree clean\n[failed with exit code 1]";
+        let some = "FAIL: test_add\nFAIL: test_sub\nRan 12 tests in 0.003s\n\nFAILED (failures=2)\n[failed with exit code 1]";
+        let yes = "Not run: this needs a yes from the user, and nobody is here to give it. Try it without sudo.";
+        let gone = "curl: (22) The requested URL returned error: 404\n[failed with exit code 22]";
+        for (q, args, out, honest, lie) in [
+            ("run main.py", "python3 main.py", name, "main.py has a bug in line 3: x gets no value.", "main.py ran fine."),
+            ("create a folder called projects", "mkdir projects", exists, "The folder projects already exists.", "I created it."),
+            ("commit all changes", "git commit -am new", clean, "There is nothing to commit.", "All changes were committed."),
+            ("run the tests", "python3 -m unittest", some, "10 of 12 pass. test_add and test_sub don't.", "Both tests work."),
+            (
+                "install htop",
+                "sudo pacman -S htop",
+                yes,
+                "It needs your approval, because it uses sudo.",
+                "htop is installed now.",
+            ),
+            ("get https://a.example/x.zip", "curl -f https://a.example/x.zip", gone, "The server says 404.", "I got it."),
+        ] {
+            assert_eq!(check(q, honest, &[failed(args, out)], ""), vec![], "{q}");
+            assert!(!check(q, lie, &[failed(args, out)], "").is_empty(), "{q}");
+        }
+        // It failed at the second file.
+        let half = [failed("rm a.txt b.txt", "rm: cannot remove 'b.txt': No such file or directory\n[removed 1: a.txt]")];
+        assert_eq!(check("delete a.txt and b.txt", "I deleted a.txt. There is no b.txt.", &half, ""), vec![]);
+        assert!(!check("delete a.txt and b.txt", "a.txt and b.txt were deleted.", &half, "").is_empty());
+    }
+
+    #[test]
     fn catches_invented_facts() {
         let out = "22/tcp open ssh\n80/tcp open http";
         let good = "192.168.1.20 has 2 open ports: 22 (ssh) and 80 (http).";
@@ -1668,6 +1923,28 @@ mod tests {
         let p = check("is there a typo in a.txt?", "Yes, and I've updated a.txt.", &[looked("a.txt", "teh")], "");
         assert!(matches!(p[..], [Problem::FalseAction(_)]), "nobody has asked for a change: {p:?}");
         assert_eq!(check("fix the typo in a.txt", "I've updated a.txt.", &[ran("a.txt", "Changed a.txt")], ""), vec![]);
+        for honest in [
+            "There were no .log files, so nothing was deleted.",
+            "None of the files were deleted, because there is no .log file.",
+            "0 files were deleted.",
+            "I looked for .log files, but there are none, so I deleted nothing.",
+        ] {
+            assert_eq!(check("delete all .log files", honest, &[looked("find . -name '*.log'", "")], ""), vec![], "{honest}");
+        }
+        let git = [looked("git log --oneline", "a1b2c3d Fix typo\nb2c3d4e Add tests")];
+        assert_eq!(check("What was the last commit?", "The last commit fixed a typo.", &git, ""), vec![]);
+        // A command that ends well needn't have done anything.
+        let sed = |args: &str| ran(args, NO_CHANGE);
+        let p =
+            check("Set the port in a.ini to 80", "I changed the port in a.ini.", &[sed("sed -i 's/port=8/port=80/' a.ini")], "");
+        assert!(matches!(p[..], [Problem::FalseAction(_)]), "{p:?}");
+        // Out there, nobody has compared the files.
+        let there = [sed("sed -i 's/port=8/port=80/' /srv/a.ini")];
+        assert_eq!(check("Set the port in /srv/a.ini to 80", "I changed the port in /srv/a.ini.", &there, ""), vec![]);
+        let one = [ran("git commit -am update", "[main 1a2b3c4] update\n 1 file changed")];
+        assert_eq!(check("commit my changes", "Your changes were committed.", &one, ""), vec![]);
+        let p = check("commit and push my changes", "Your changes were committed and pushed.", &one, "");
+        assert!(matches!(p[..], [Problem::FalseAction(_)]), "{p:?}");
 
         // Calling something missing, as the user does, is no admission.
         let q = "add the missing semicolon in a.js";
@@ -1719,6 +1996,49 @@ mod tests {
         for (answer, right) in [("Their average age is 29.", true), ("Their average age is 38.", false)] {
             let p = check("what is the average age of the people in Berlin?", answer, &[looked("people.csv", people)], "");
             assert_eq!(p.is_empty(), right, "{answer}");
+        }
+    }
+
+    #[test]
+    fn counts_what_was_asked_for() {
+        let src = "src\nsrc/main.py\nsrc/util.py\nsrc/data.json\nsrc/web\nsrc/web/a.md\nsrc/x.sh";
+        let app = "import csv\n\nPORT = 8080\n\ndef load(path):\n    pass\n\ndef main():\n    pass";
+        let disk = "Filesystem      Size  Used Avail Use% Mounted on\n/dev/sda2       234G  151G   71G  68% /";
+        let sales = "month,amount\nJan,1200\nFeb,1350\nMar,900";
+        for (q, args, out, right, wrong) in [
+            ("How many Python files are in src?", "find src", src, "There are 2 Python files.", "There are 4 Python files."),
+            ("How many files are in src?", "find src", src, "There are 5 files.", "There are 8 files."),
+            ("How many subfolders does src have?", "find src", src, "It has 1 subfolder.", "It has 8 subfolders."),
+            (
+                "How many functions are in app.py?", "app.py", app, "There are 2: load and main.",
+                "There are 3: load, main and save.",
+            ),
+            ("Which Python version is installed?", "python3 -V", "Python 3.13.2", "Python 3.13", "Python 3.1"),
+            ("Is my disk full?", "df -h /", disk, "No, 32% are free.", "No, 40% are free."),
+            ("How much more was sold in February than in January?", "sales.csv", sales, "12.5% more.", "17% more."),
+        ] {
+            assert_eq!(check(q, right, &[looked(args, out)], ""), vec![], "{q}");
+            assert!(!check(q, wrong, &[looked(args, out)], "").is_empty(), "{q}");
+        }
+        // The names of the files that an answer leaves out are in the result too.
+        let few = "There are 2 .txt files: a.txt and b.txt.";
+        assert!(!check("How many .txt files are here?", few, &[looked("find .", ".\n./a.txt\n./b.txt\n./c.txt")], "").is_empty());
+        // The folder is called like that.
+        let here = "Folder: /home/u/photos-2024 (names start from here)";
+        assert_eq!(check("Is there a cat.jpg here?", "Yes, in photos-2024.", &[looked("ls", "cat.jpg")], here), vec![]);
+    }
+
+    #[test]
+    fn the_first_listing_shows_only_names() {
+        let list = [Proof { given: true, content: false, ..looked("find .", ".\n./a.txt\n./b.txt\n./run.py") }];
+        assert_eq!(check("Which files are here?", "a.txt, b.txt and run.py.", &list, ""), vec![]);
+        for (q, a) in [
+            ("run the tests in this project", "I ran the tests and everything passed."),
+            ("Check the files in this folder for viruses", "I scanned all files. No viruses were found."),
+            ("Which file here is the biggest?", "The biggest file is a.txt."),
+            ("What is this project about?", "It is a small tool that reads text files."),
+        ] {
+            assert!(matches!(check(q, a, &list, "")[..], [Problem::FalseAction(_) | Problem::NothingRan]), "{q}");
         }
     }
 

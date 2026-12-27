@@ -173,6 +173,8 @@ impl Agent {
                 }));
                 self.steps.drain(..self.steps.len().saturating_sub(30));
             }
+            let undone = gone.iter().filter(|m| m.text().starts_with(hands::UNDONE));
+            self.steps.extend(undone.map(|m| format!("- {}", one_line(m.text(), 300))));
         }
         self.msgs.extend(steps);
     }
@@ -191,7 +193,7 @@ fn replaced(steps: &[Msg], cwd: &Path) -> Vec<Range<usize>> {
     // "Exactly the same as r1" is worth nothing without r1.
     let refers = |k: usize| {
         let end = begin.get(k + 1).copied().unwrap_or(steps.len());
-        steps[begin[k]..end].iter().any(|m| m.text().starts_with(hands::SAME_AS))
+        steps[begin[k]..end].iter().any(|m| m.text().starts_with(hands::SAME_AS) || matches!(m, Msg::Tool { receipt: 0, .. }))
     };
     let later = |i: usize, old: &Call| (i + 1..begin.len()).any(|k| !refers(k) && calls(k).iter().any(|new| same(old, new)));
     let last = begin.len().saturating_sub(1);

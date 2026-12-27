@@ -8,7 +8,7 @@ use crate::receipts::hide_secrets;
 use crate::spare::covers;
 use crate::text::{bare, one_line, page, shell_word};
 use crate::ui::Answer;
-use crate::verify::{CALCULATE, SAID_NO};
+use crate::verify::{CALCULATE, NO_CHANGE, SAID_NO};
 use crate::{files, repair, scan, web};
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -26,6 +26,7 @@ struct Did {
 
 const TAKEN_BACK: &str = "Taken back";
 pub(super) const SAME_AS: &str = "This is exactly the same as r";
+pub(super) const UNDONE: &str = "[automatic] An earlier try was undone";
 
 /// The lines of a text that an older one doesn't have, if that is less than a third of them. The
 /// first says where the text comes from.
@@ -40,6 +41,8 @@ fn is_address(target: &str) -> bool {
     web::is_nearby(target) || target.contains("://") || !target.contains(' ') && scan::facts(target).iter().any(host)
 }
 
+/// What takes longer runs by itself only once.
+pub(super) const SLOW: Duration = Duration::from_secs(20);
 const LIMIT: &str = "timeout 30 ";
 
 /// A server that works never ends, but tests do.
@@ -84,7 +87,8 @@ impl Agent {
         }
         // Small models look into a folder with `ls` and forget what is below it, and they go on with
         // the command that they see.
-        let Some(name) = self.about(request).filter(|f| self.may_run_alone(&format!("ls {}", shell_word(f)))) else {
+        let about = self.about(request).filter(|_| verify::needs_action(request));
+        let Some(name) = about.filter(|f| self.may_run_alone(&format!("ls {}", shell_word(f)))) else {
             return (None, String::new());
         };
         let folder = files::resolve(&self.cwd, name);
@@ -139,6 +143,7 @@ impl Agent {
 
     /// Runs the calls of one reply in order. False if one of them failed.
     pub(super) async fn calls(&mut self, text: String, mut calls: Vec<Call>, run: &mut Run) -> bool {
+        let left_out = calls.len().saturating_sub(8);
         calls.truncate(8);
         let meant: Vec<_> = calls.iter().map(|c| self.resolve(&c.name, c.args.clone())).collect();
         for (i, (c, m)) in calls.iter_mut().zip(&meant).enumerate() {
@@ -159,8 +164,14 @@ impl Agent {
                 Err(_) => {}
             }
         }
-        let start = run.start.is_none().then(|| (self.msgs.clone(), self.undo.steps()));
-        let (changes, failed) = (run.changes, run.failed);
+        let (done, failed) = (run.proofs.len(), run.failed);
+        let start = run.start.is_none().then(|| Start {
+            msgs: self.msgs.clone(),
+            earlier: self.earlier.clone(),
+            steps: self.steps.clone(),
+            undo: self.undo.steps(),
+            done,
+        });
         self.push(Msg::Assistant { text, calls: calls.clone() });
         let budget = if calls.len() > 1 { self.budget() * 2 / calls.len() } else { self.budget() };
         let mut all_ok = true;
@@ -178,10 +189,15 @@ impl Agent {
             all_ok &= receipt > 0 && run.proofs.last().is_some_and(|p| p.ok);
             if i == last {
                 text.push_str(&self.test(budget, run).await);
+                if left_out > 0 {
+                    text.push_str(&format!("\n\n[{left_out} more calls of this reply were not run. Make them now.]"));
+                }
             }
             self.push(Msg::Tool { id: c.id, name: c.name, text, receipt });
         }
-        if run.start.is_none() && run.changes > changes && run.failed > failed {
+        // Running them for the first time changes nothing.
+        let changed = run.proofs[done..].iter().any(|p| p.ok && !p.looks && !p.test);
+        if start.is_some() && changed && run.failed > failed {
             (run.start, run.failed) = (start, 1);
         }
         if run.failed > 2 && run.fresh < 3 {
@@ -194,18 +210,26 @@ impl Agent {
     /// missed twice, but often gets it right on a new try. The model server still knows all of the
     /// conversation up to there, so this costs no time.
     fn start_over(&mut self, run: &mut Run) {
-        let Some((msgs, steps)) = run.start.take() else { return };
-        for _ in steps..self.undo.steps() {
-            self.undo.pop();
-        }
+        let Some(start) = run.start.take() else { return };
         self.ui.quiet("the tests keep failing, so starting over");
-        self.known = self.msgs.iter().zip(&msgs).take_while(|(a, b)| a == b).count().min(self.known);
-        self.msgs = msgs;
+        for _ in start.undo..self.undo.steps() {
+            // The user may have worked on the same file.
+            let said = self.undo.pop().unwrap_or_default();
+            said.lines().filter(|l| l.contains(files::ASIDE)).for_each(|l| self.ui.quiet(l));
+        }
+        self.known = self.msgs.iter().zip(&start.msgs).take_while(|(a, b)| a == b).count().min(self.known);
+        (self.msgs, self.earlier, self.steps) = (start.msgs, start.earlier, start.steps);
         let last = || run.proofs.last().map_or(String::new(), |p| clip(&p.out, 1500, p.n, ""));
         let failures = run.failures.clone().unwrap_or_else(last);
-        self.push(Msg::automatic(format!(
-            "[automatic] An earlier try was undone, because its tests failed like this:\n{failures}\nNow do it right."
-        )));
+        self.push(Msg::automatic(format!("{UNDONE}, because its tests failed like this:\n{failures}\nNow do it right.")));
+        // What was undone is no proof for the answer. The tests did fail, though.
+        let tests = run.proofs.iter().rposition(|p| p.test).map(|i| (run.done.remove(i), run.proofs.remove(i)));
+        run.proofs.truncate(start.done);
+        run.done.truncate(start.done);
+        if let Some((call, proof)) = tests {
+            run.done.push(call);
+            run.proofs.push(proof);
+        }
         (run.failed, run.fresh, run.changes) = (0, run.fresh + 1, run.changes + 1);
     }
 
@@ -219,9 +243,7 @@ impl Agent {
         }
         let begin = Instant::now();
         let (text, _) = self.act("run", json!({"command": command}), budget / 2, run).await;
-        if begin.elapsed() > Duration::from_secs(20) {
-            run.slow = true;
-        }
+        run.slow |= begin.elapsed() > SLOW;
         format!("\n\nThen `{command}` ran by itself:\n{text}")
     }
 
@@ -318,6 +340,7 @@ impl Agent {
             ok: did.ok,
             looks: did.looks,
             content: did.content,
+            given: false,
             ran: name == "run",
             test,
             cut: match name {
@@ -382,6 +405,9 @@ impl Agent {
         }
         let Some(def) = def else { return Err(self.no_such_tool(&wanted)) };
         let mut args = repair::fit_args(def, args);
+        if let Some((name, args)) = repair::as_command(&args, find) {
+            return self.resolve(&name, args);
+        }
         if def.name == "write"
             && let Some(lines) = args["content"].as_str().and_then(repair::real_lines)
         {
@@ -398,7 +424,7 @@ impl Agent {
             // Where a bar has come up, it may be meant.
             let bars = |m: &Msg| match m {
                 Msg::Tool { text, .. } => text.replace("||", "").contains('|'),
-                m => m.request().is_some_and(|r| r.contains('|') || r.contains("pipe")),
+                m => m.request().is_some_and(|r| ["|", "pipe", " bar", "vertical"].iter().any(|w| r.contains(w))),
             };
             repair::mend_copies(&file, &mut args, self.msgs.iter().any(bars));
         }
@@ -790,7 +816,7 @@ impl Agent {
             let broken: String = c.touched.iter().take(3).chain(made).map(|p| files::syntax(p)).collect();
             // "No output" alone would tell the model nothing about a pattern that fits no file.
             let nothing = ok && text.trim().is_empty() && same;
-            text = [text.trim_end(), if nothing { "(no output, and no file here has changed)" } else { &c.said }].join("\n");
+            text = [text.trim_end(), if nothing { NO_CHANGE } else { &c.said }].join("\n");
             text = text.trim().to_string() + &back + &broken;
         }
         let mut hints = if ok && same { self.hints(command, &out).await } else { vec![] };

@@ -88,21 +88,25 @@ user's message. If none fits, only their names are given, once. Folder, date, th
 changes and is read once.
 
 There is one exception. Ollama drops a call of a tool that it wasn't told about, and hands on an empty reply.
-When that happens, the described tools are declared like the core ones and the model is asked again, which costs
-100 to 280 tokens. Models that always think tend to call them that way, so for those they are declared at the
-start of a conversation.
+When that happens, the described tools are declared like the core ones and the model is asked again. Tools stand
+at the very beginning, so the server has to read everything once more. Models that always think tend to call
+tools that way, so for those they are declared at the start of a conversation, which costs 100 to 280 tokens.
 
 A tool call is repaired before it is refused: near-miss names, renamed arguments, broken JSON and
 calls written as plain text are accepted. A shelf tool called directly works as through `use_tool`,
-and a shell command given to the wrong tool goes to `run`.
+and a shell command given to the wrong tool goes to `run`. A call written like a command, `table do=sum
+path=a.csv column=price`, works too, because hints show calls in this form. Eight calls of a reply are run. The
+model is told how many it has to make again.
 
 ### Help for small models
 
 Each of these answers a failure that was seen with a 4B model:
 
-- A request about a folder with up to 30 entries: `find` lists them before the model is asked at all. It would
-  take a slow computer longer to write that command than to read what it shows, and the model goes on with a
-  command that shows subfolders too. For a bigger folder, one line says how many files are in which subfolder.
+- A request that needs a look at a folder with up to 30 entries: `find` lists them before the model is asked at
+  all. It would take a slow computer longer to write that command than to read what it shows, and the model goes
+  on with a command that shows subfolders too. For a bigger folder, one line says how many files are in which
+  subfolder. This list proves nothing but names: "the biggest one is a.txt" or "I scanned all files" with nothing
+  else behind it is sent back.
 - A cheat sheet (`cheatsheet.rs`): up to two commands that work, next to a request with words such as "largest",
   "days", "duplicate" or "containing", with what it says filled in: the folder, the kind of files ("PHP and JS
   files", "all but *.log"), the text, the size or the number of days. 4.5 more of 78 tasks were solved with its
@@ -166,13 +170,17 @@ plain code. It only understands what is plain: overlooking an exception costs le
 last call of a reply that changed something. The same goes for a command that the user says fails ("`python3
 sum.py a.txt` gives an error, fix it"). That one also runs before anything else, so that the model sees the
 error, and for 30 seconds at most, because a server that works never ends. Neither runs if that would need a
-question or if the user doesn't want it, and no more after a run of over 20 seconds.
+question or if the user doesn't want it, and no more after a run of over 20 seconds. A command that is only
+spoken of ("I run `python3 report.py` every night, fix the typo in it") stays alone, and so does one that sounds
+as if it could do harm, such as `make clean` or anything with "deploy" in it.
 
 **Starting over.** After three failed runs of the tests, the changes are undone and the conversation goes back to
-where nothing was changed yet, together with what went wrong. This happens three times at most, with a higher
-temperature. A small model seldom finds a mistake that it has missed twice, but often gets it right on a new try.
-The model server still knows the conversation up to there, so it costs no time: 3 more of 52 exercises were
-solved, and each took 17 seconds less.
+where nothing was changed yet, together with what went wrong. A run before the first change doesn't count, and a
+change after which the same tests fail in the same way counts twice. This happens three times at most, with a
+higher temperature. A small model seldom finds a mistake that it has missed twice, but often gets it right on a
+new try. The model server still knows the conversation up to there, so it costs no time: 3 more of 52 exercises
+were solved, and each took 17 seconds less. Steps that were undone prove nothing any more. If the user has worked
+on the same file in the meantime, their version is kept, and they are told where.
 
 ### The loop (`agent.rs`, `agent/hands.rs`)
 
@@ -183,7 +191,7 @@ Thinking is off unless the settings say otherwise. Some models can only think (O
 is one). Their thinking is shown as progress, and the user is told which model answers directly. A thought is
 ended after 150 tokens, and the model goes on from there. If it goes on thinking in its answer ("Total: 8.
 Wait, let me count again"), which happened in 5 of 81 replies and cost up to 1,500 tokens, that is stopped too
-and becomes a part of the thought.
+and becomes a part of the thought. After the second time, what comes is the answer, whatever it says.
 
 ### Memory (`agent/memory.rs`, `llm.rs`)
 
@@ -205,8 +213,9 @@ model. A file can't be overwritten with such a mask. Ordinary passwords can't be
 
 Before an answer is shown, plain code looks for: nothing was run although the request needs it; the
 target the user named was never touched; a failure or a warning ("host seems down") that the answer
-leaves out; "nothing found" after seeing only a part; a claimed change that never happened; no name in the
-answer to "which files"; numbers, addresses, paths and names that appear in no output. Sums, averages, counts, rounding and units are
+leaves out; "nothing found" after seeing only a part; a claimed change that never happened, also if a command
+such as `sed` ended well but found nothing to change; no name in the answer to "which files"; numbers,
+addresses, paths and names that appear in no output. Sums, averages, shares, counts, rounding and units are
 recomputed. If a result shows something very similar, the model is told what: it loses letters when it
 copies long things. The model gets one chance to fix it. After that the answer is shown with the problem
 stated underneath, and `-p` exits with code 3.
@@ -216,8 +225,8 @@ run after the last change, a file with a syntax error, and a step that was only 
 that passes over a hint in the result (see above) is sent back once and accepted if it stays: "there is
 none", or anything that was only looked for at the top of a folder although the request is about all of it.
 
-It prefers missing a problem over a false alarm, because warnings that cry wolf get ignored. It
-understands English only.
+It prefers missing a problem over a false alarm, because warnings that cry wolf get ignored. A failure may be told
+in any words: "there is no folder foo" is as good as the message of `ls`. It understands English only.
 
 **Made-up targets.** Before a call runs, addresses and mail recipients in it must come from the
 user or from a result. Asked to "scan all open ports", a 4B model fills in 192.168.1.100; that call
@@ -308,7 +317,8 @@ before a command that may change something. That takes no room on the disk, and 
 What the command deletes or replaces lives on there. Writing into a file changes all of its names, so
 files that the command names are copied (50 MB at most), and files up to 256 KB if there are fewer than
 2,000. Afterwards both states are compared, and the result says what is different:
-`[removed 3: a.txt, b.txt, c.log]`. The model can act on it, and it counts as evidence in the check.
+`[removed 3: a.txt, b.txt, c.log]`. The model can act on it, and it counts as evidence in the check. A new file
+with the old content, as `sed -i` leaves it when it finds nothing to replace, is no change.
 
 `/undo` takes back one command or one edit at a time. The list is saved, so `sahayak undo` still works
 after `sahayak -p` has ended. Undo runs outside the sandbox, and a command could put a link in the place

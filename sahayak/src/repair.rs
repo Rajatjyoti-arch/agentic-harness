@@ -200,6 +200,29 @@ fn call_from(s: &str, names: &[String], tagged: bool) -> Option<(String, Value)>
     Some((name, args))
 }
 
+/// A call that stands where a command or an address belongs: `table do=sum path=a.csv column=price`.
+/// Hints show them in this form.
+pub fn as_command<'a>(args: &Value, find: impl Fn(&str) -> Option<&'a ToolDef>) -> Option<(String, Value)> {
+    let (name, rest) = args["command"].as_str().or(args["target"].as_str())?.trim().split_once(' ')?;
+    let props = &find(name)?.params["properties"];
+    let mut found = Map::new();
+    let mut last = None;
+    for word in rest.split(' ') {
+        match (word.split_once('=').filter(|(k, _)| props[*k].is_object()), &last) {
+            (Some((k, v)), _) => {
+                found.insert(k.to_string(), v.into());
+                last = Some(k.to_string());
+            }
+            (None, Some(k)) => found[k] = format!("{} {word}", found[k].as_str()?).into(),
+            (None, None) => return None,
+        }
+    }
+    for v in found.values_mut() {
+        *v = v.as_str()?.trim_matches(['"', '\'']).into();
+    }
+    Some((name.to_string(), found.into()))
+}
+
 const ALIASES: &[(&str, &[&str])] = &[
     ("command", &["cmd", "script", "shell_command", "code", "input", "commandline"]),
     ("path", &["file", "file_path", "filepath", "filename", "file_name", "directory", "dir", "folder"]),

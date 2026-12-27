@@ -134,7 +134,7 @@ fn is_ending(e: &str) -> bool {
 
 /// How the files are called that a request is about, and those that it leaves out: "*.php", "'foo??'",
 /// ".c and .h files", "all but Python files".
-fn patterns(words: &[&str]) -> (Vec<String>, Vec<String>) {
+pub fn patterns(words: &[&str]) -> (Vec<String>, Vec<String>) {
     let ending = |w: &str| {
         let w = w.to_lowercase();
         let dotted = w.strip_prefix('.').filter(|e| is_ending(e));

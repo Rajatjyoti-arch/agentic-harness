@@ -329,10 +329,13 @@ impl Undo {
                 "restored"
             }
         };
-        let kept = now.map_or_else(String::new, |n| format!(" (what was there is kept in {})", n.display()));
+        let kept = now.map_or_else(String::new, |n| format!("{ASIDE}{})", n.display()));
         Ok(format!("{done} {}{kept}", path.display()))
     }
 }
+
+/// What undo says if it finds something in the place of what it brings back.
+pub const ASIDE: &str = " (what was there is kept in ";
 
 /// Writes through a temporary file, so a crash never leaves a half-written one.
 fn put(path: &Path, content: &[u8]) -> Result<(), String> {

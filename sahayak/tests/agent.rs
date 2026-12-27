@@ -348,6 +348,14 @@ fn a_command_given_to_the_wrong_tool_still_runs() {
             assert!(clean(&w.agent().turn("print seven-7 in the terminal").await.unwrap()));
             assert_eq!(w.last().trim(), "seven-7");
         }
+        // Hints show calls like this, and small models put them where a command or an address belongs.
+        let like_a_command = "table do=sum path=\"my prices.csv\" column=price";
+        for form in [run(like_a_command), call("web", json!({"target": like_a_command}))] {
+            let files = [("my prices.csv", "name,price\ntea,2.5\nmilk,1.25\n")];
+            let w = World::new(Mode::Ask, 8192, vec![form, say("Together they cost 3.75.")]).await.with(&files);
+            assert!(clean(&w.agent().turn("what do the things in 'my prices.csv' cost together?").await.unwrap()));
+            assert!(w.last().contains("3.75"), "{}", w.last());
+        }
     });
 }
 
@@ -613,9 +621,25 @@ fn an_unreadable_call_is_asked_for_again() {
         let w = World::new(Mode::Ask, 8192, vec![cut(say("")), run("echo fine-5"), say("It says fine-5.")]).await;
         assert!(clean(&w.agent().turn("run echo fine-5").await.unwrap()));
         assert!(w.seen.borrow()[1]["messages"].to_string().contains("too long"));
-        let w = World::new(Mode::Ask, 8192, vec![bad]).await;
+        let w = World::new(Mode::Ask, 8192, vec![bad.clone()]).await;
         assert!(matches!(w.agent().turn("run echo fine-5").await, Err(LlmError::BadCall(_))));
         assert_eq!(w.prompts(), 3);
+        // One now and then doesn't end a long task.
+        let look = |n: u32| run(&format!("echo fine-{n}"));
+        let script = vec![bad.clone(), look(1), bad.clone(), look(2), bad, look(5), say("The last one says fine-5.")];
+        let w = World::new(Mode::Ask, 8192, script).await;
+        assert!(clean(&w.agent().turn("run echo fine-1, then fine-2 and fine-5").await.unwrap()));
+    });
+}
+
+#[test]
+fn says_which_calls_of_a_reply_it_left_out() {
+    on(async {
+        let mut many = run("echo 0");
+        many["tool_calls"] = (0..11).map(|n| run(&format!("echo {n}"))["tool_calls"][0].clone()).collect();
+        let w = World::new(Mode::Ask, 8192, vec![many, say("Done.")]).await;
+        w.agent().turn("print the numbers from 0 to 10").await.unwrap();
+        assert!(w.last().ends_with("[3 more calls of this reply were not run. Make them now.]"), "{}", w.last());
     });
 }
 
@@ -920,6 +944,23 @@ fn steps_that_were_only_announced_get_done() {
 }
 
 #[test]
+fn only_does_what_the_user_wants() {
+    on(async {
+        // It's an offer.
+        let script = vec![run("ls old*"), say("There is one: old.txt. I will delete it if you want."), run("rm old.txt")];
+        let w = World::new(Mode::Auto, 8192, script).await.with(&[("old.txt", "x"), ("new.txt", "")]);
+        let t = w.agent().turn("find the files here whose names begin with old").await.unwrap();
+        assert!(clean(&t) && t.calls == 2 && w.dir.join("old.txt").exists(), "{} {:?}", t.calls, t.problems);
+        // Nobody says that it fails.
+        let nightly = [("nightly.py", "# Clears teh list.\nopen('ran', 'w')\n")];
+        let edit = call("edit", json!({"path": "nightly.py", "old": "teh", "new": "the"}));
+        let w = World::new(Mode::Auto, 8192, vec![edit, say("The typo in nightly.py is fixed.")]).await.with(&nightly);
+        let t = w.agent().turn("I run python3 nightly.py every evening. Fix the typo in it.").await.unwrap();
+        assert!(clean(&t) && t.calls == 2 && !w.dir.join("ran").exists(), "{} {:?}", t.calls, t.problems);
+    });
+}
+
+#[test]
 fn a_broken_file_is_not_finished() {
     on(async {
         let files = [("a.json", "{\n  \"tags\": [\"a\",],\n  \"debug\": false\n")];
@@ -1066,6 +1107,24 @@ fn starts_over_when_the_tests_keep_failing() {
         let w = World::new(Mode::Auto, 8192, vec![write(3), same, write(1), say("The tests pass.")]).await.with(&files);
         let t = w.agent().turn(ask).await.unwrap();
         assert!(clean(&t) && t.calls == 4 && w.msgs(2).len() == 3, "{} {:?}", t.calls, w.msgs(2));
+        // What was undone is no reason to call it finished.
+        let w = World::new(Mode::Auto, 8192, vec![write(3), write(4), write(5), say("The tests pass.")]).await.with(&files);
+        let t = w.agent().turn(ask).await.unwrap();
+        assert!(matches!(&t.problems[..], [Problem::TestsFail(why), ..] if why.contains("5 != 1")), "{:?}", t.problems);
+        assert_eq!(std::fs::read_to_string(w.dir.join("one.py")).unwrap(), files[0].1);
+        // The first of two steps alone makes no difference to the tests.
+        let test = "import unittest\nfrom shop import total\nclass T(unittest.TestCase):\n    def test_total(self):\n        self.assertEqual(total(['1,5', '2']), 3.5)\n";
+        let shop = "from num import number\ndef total(rows):\n    return sum(float(r) for r in rows)\n";
+        let files = [("num.py", "def number(text):\n    return float(text)\n"), ("shop.py", shop), ("shop_test.py", test)];
+        let edit = |path: &str, old: &str, new: &str| call("edit", json!({"path": path, "old": old, "new": new}));
+        let script = vec![
+            edit("num.py", "float(text)", "float(text.replace(',', '.'))"),
+            edit("shop.py", "float(r)", "number(r)"),
+            say("number() reads commas now, and total() uses it."),
+        ];
+        let w = World::new(Mode::Auto, 8192, script).await.with(&files);
+        let t = w.agent().turn("Fix the code so that the tests pass: python3 -m unittest shop_test").await.unwrap();
+        assert!(clean(&t) && t.calls == 3 && !t.corrected, "{} {:?}", t.calls, t.problems);
     });
 }
 
@@ -1079,7 +1138,7 @@ fn what_worked_is_repeated_without_the_model_and_with_fresh_results() {
         std::fs::write(w.dir.join("b.txt"), "").unwrap();
         let t = w.agent().turn("How many .txt files are in this folder").await.unwrap();
         assert!(clean(&t) && t.replayed, "{:?}", t.problems);
-        assert_eq!((t.calls, t.receipts.len(), w.last().contains("b.txt")), (1, 2, true), "{}", w.last());
+        assert_eq!((t.calls, t.receipts.len(), w.last().contains("b.txt")), (1, 1, true), "{}", w.last());
         // A complaint makes it forget.
         let mut a = w.agent();
         a.turn(COUNT).await.unwrap();
