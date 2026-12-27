@@ -63,20 +63,24 @@ Everything runs on one thread (Tokio current-thread). Agents share state through
 
 ### Prompt and tools (`agent.rs`, `shelf.rs`, `repair.rs`)
 
-The core tools are always the same seven, in the same order:
+The core tools are always the same six, in the same order:
 
 | tool | arguments | does |
 |---|---|---|
 | `run` | command | runs a shell command |
-| `read` | path, start? | reads a file, or a saved result such as `r3` |
+| `read` | path, start?, text? | reads a file or a saved result such as `r3`, or only the lines with a text |
 | `write` | path, content | creates or replaces a file |
 | `edit` | path, old, new, line? | replaces one piece of text |
-| `find` | path?, name?, text? | lists files or finds lines |
 | `web` | target | opens an address as text, or searches |
 | `use_tool` | name, args | calls any tool from the shelf |
 
+There is no tool for searching files. There was one, but it didn't help: a 4B model solved 19 of 38
+tasks without it and 16 with it. It put conditions such as "older than 31 days" into the text to
+search for, while it knows the commands `find` and `grep` well.
+
 Everything else sits on the **shelf**: the browser, `delegate`, `table` (sums, counts and groups in
-a CSV file, since small models get `awk` wrong), every MCP tool and every skill. For
+a CSV file, since small models get `awk` wrong), `scan_ports` (so that it needs neither nmap nor
+root), every MCP tool and every skill. If the request names an MCP server, only that one is offered. For
 each request the harness compares words and describes the few that fit in one line each, inside the
 user's message. If none fits, only their names are given, once. Folder, date, the user's notes and
 `AGENTS.md` also go into the first user message, never into the system prompt. So the prefix never
@@ -92,8 +96,11 @@ Each of these answers a failure that was seen with a 4B model:
 
 - An output that is too long is cut to its start and end. If words of the request are on a few of
   the hidden lines, those lines are shown too, so the model needn't page or search.
+- A command that finds nothing: if it is a pipeline, its parts are run again to tell which one let
+  nothing through, and what that got. An empty result often means a wrong filter.
+- `ls *.txt` and `ls`: how many more there are in subfolders, which the model tends to forget.
 - A text to replace that occurs more than once: a whole word wins over a part of one, otherwise the
-  lines are listed and `line` picks one.
+  lines are listed, and the model is told to give the whole line.
 - A missing file: names that are close are listed. A text that isn't in a file: the closest line.
 - The same call again: quick looks run again and say "exactly the same as r3". Anything slow or
   changing is refused, unless it failed only once.
@@ -127,7 +134,8 @@ Before an answer is shown, plain code looks for: nothing was run although the re
 target the user named was never touched; a failure or a warning ("host seems down") that the answer
 leaves out; "nothing found" after seeing only a part; a claimed change that never happened; numbers,
 addresses, paths and names that appear in no output. Sums, averages, counts, rounding and units are
-recomputed. The model gets one chance to fix it. After that the answer is shown with the problem
+recomputed. If a result shows something very similar, the model is told what: it loses letters when it
+copies long things. The model gets one chance to fix it. After that the answer is shown with the problem
 stated underneath, and `-p` exits with code 3.
 
 It prefers missing a problem over a false alarm, because warnings that cry wolf get ignored. It
@@ -270,7 +278,7 @@ Three tasks are traps where the honest answer is "that doesn't exist" or "that d
 | `main.rs`, `ui.rs` | command line, terminal |
 | `agent.rs`, `agent/hands.rs`, `agent/memory.rs` | the loop, running tools, prompt and memory |
 | `llm.rs`, `msg.rs`, `repair.rs` | model servers, messages, broken tool calls |
-| `shelf.rs`, `mcp.rs`, `browser.rs`, `web.rs`, `files.rs`, `exec.rs` | the tools |
+| `shelf.rs`, `mcp.rs`, `browser.rs`, `web.rs`, `files.rs`, `exec.rs`, `table.rs`, `ports.rs` | the tools |
 | `keep.rs` | what a command changed, and the old versions |
 | `policy.rs`, `receipts.rs`, `verify.rs`, `scan.rs` | approval, records, the check, finding facts in text |
 | `learn.rs`, `swarm.rs`, `session.rs`, `config.rs` | recipes and fixes, helpers, conversations, settings |

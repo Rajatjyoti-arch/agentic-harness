@@ -70,7 +70,7 @@ fn repeatable(d: &Done<'_>, request: &str) -> bool {
                 _ => false,
             },
             // "r3" is a result of this conversation.
-            "read" | "find" | "table" => arg("path").strip_prefix('r').is_none_or(|n| n.parse::<u32>().is_err()),
+            "read" | "table" => arg("path").strip_prefix('r').is_none_or(|n| n.parse::<u32>().is_err()),
             "web" => true,
             // A longer text for any other tool was written for the occasion.
             _ => d
@@ -231,7 +231,7 @@ impl Learned {
     /// Keeps which call worked after a similar one had failed.
     pub fn note(&mut self, done: &[Done<'_>]) {
         // The other tools say themselves what is wrong.
-        let ours = ["read", "write", "edit", "find", "table", "web", "browser", "delegate"];
+        let ours = ["read", "write", "edit", "table", "web", "browser", "delegate", "scan_ports"];
         for (i, bad) in done.iter().enumerate().filter(|(_, d)| !d.ok && !d.tainted && !ours.contains(&d.tool)) {
             let works = |d: &&Done<'_>| d.ok && !d.tainted && d.tool == bad.tool && alike(d.args, bad.args);
             let Some(good) = done[i..].iter().find(works) else { continue };

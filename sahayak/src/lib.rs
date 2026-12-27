@@ -13,6 +13,7 @@ pub mod llm;
 pub mod mcp;
 pub mod msg;
 pub mod policy;
+pub mod ports;
 pub mod receipts;
 pub mod repair;
 pub mod scan;

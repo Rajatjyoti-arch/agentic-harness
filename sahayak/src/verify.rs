@@ -52,7 +52,7 @@ impl Problem {
         match self {
             Problem::NoAnswer => "You sent an empty reply. Answer the request now.".into(),
             Problem::NothingRan => "You answered without using a tool, so nothing was actually done or checked. Call the right tool now. If no tool can do it, say so plainly.".into(),
-            Problem::Refused => "You can do this with your tools. It is the user's own computer and they have asked for exactly this, so they agree. Where a command needs a separate yes, they are asked for it when you run it. Call the right tool now.".into(),
+            Problem::Refused => "You can do this with your tools, and it is what the user wants on their own computer. Don't judge by the name: look at what is really there first, then do it. Anything that can't be undone asks them by itself. Call a tool now.".into(),
             Problem::OnlyAnnounced(s) => format!("You wrote \"{s}\" but did not do it. Call the tool now."),
             Problem::WrongTarget(t) => format!("The user asked about {t}, but no tool was used on it. Do that now."),
             Problem::HidFailure(l) => format!("A tool reported a problem: \"{l}\". Its result can't be trusted. Call it again with corrected arguments. Only if that is impossible, tell the user what went wrong."),
@@ -161,9 +161,17 @@ fn to_the_point(request: &str) -> String {
     rest.to_string()
 }
 
-/// Whether a sentence of the request is an order to change something.
+/// Whether a sentence of the request is an order to change something: "find the logs and delete them".
 fn wants_change(request: &str) -> bool {
-    sentences(request).into_iter().any(|s| words(&to_the_point(s)).first().is_some_and(|w| REPAIRS.contains(w)))
+    sentences(request).into_iter().any(|s| {
+        let point = to_the_point(s);
+        let words = words(&point);
+        let question = ["how", "what", "which", "whether", "should", "could", "would", "if", "to"];
+        words.first().is_some_and(|w| REPAIRS.contains(w))
+            || words.windows(2).enumerate().any(|(i, w)| {
+                ["and", "then"].contains(&w[0]) && REPAIRS.contains(&w[1]) && !words[..i].iter().any(|w| question.contains(w))
+            })
+    })
 }
 
 /// Whether a request can only be answered by doing or looking at something.
@@ -241,8 +249,8 @@ pub fn warning(out: &str) -> Option<String> {
 
 const DONE_CHANGE: &[&str] = &[
     "created", "saved", "wrote", "written", "updated", "modified", "edited", "changed", "deleted", "removed", "renamed", "moved",
-    "copied", "added", "replaced", "fixed", "installed", "appended", "sent", "uploaded", "committed", "pushed", "configured",
-    "enabled", "disabled", "converted",
+    "copied", "added", "replaced", "fixed", "repaired", "corrected", "installed", "appended", "sent", "uploaded", "committed",
+    "pushed", "configured", "enabled", "disabled", "converted",
 ];
 
 const DONE_ANY: &[&str] = &[
@@ -328,7 +336,11 @@ fn claims(sentence: &str, asked: bool) -> Option<bool> {
 
 /// The last thing said is a plan instead of a result.
 fn announces(prose: &str) -> Option<String> {
-    let last = *sentences(prose).last()?;
+    let mut last = *sentences(prose).last()?;
+    // "I will now remove them. Proceeding with deletion."
+    if words(last).len() < 6 && scan::facts(last).is_empty() {
+        last = sentences(prose).into_iter().rev().nth(1).unwrap_or(last);
+    }
     let low = last.trim().to_lowercase().replace('’', "'");
     let plan = [
         "i will now ", "i'll now ", "let me ", "i will try", "i'll try", "i am going to ", "i'm going to ", "now i will ",
@@ -371,6 +383,8 @@ fn squeeze(s: &str) -> String {
 
 struct Evidence {
     low: String,
+    /// Where the request ends in that. What it names is not shown by it.
+    asked: usize,
     nums: HashSet<String>,
     /// Numbers in outputs. Only with these may an answer calculate.
     values: Vec<f64>,
@@ -394,10 +408,13 @@ fn day(date: &str) -> Option<i64> {
 
 impl Evidence {
     fn new(parts: &[&str], outs: &[&str], request: &str) -> Self {
-        let mut low = String::new();
+        let (mut low, mut asked) = (String::new(), 0);
         for p in parts.iter().chain(outs) {
             low.push_str(&p.to_lowercase().replace("\\\\", "/").replace('\\', "/"));
             low.push('\n');
+            if asked == 0 && *p == request {
+                asked = low.len();
+            }
         }
         let nums = scan::numbers(&low);
         let wanted = keywords(request);
@@ -425,7 +442,7 @@ impl Evidence {
         let today = day(&crate::sys::today()).unwrap_or(0);
         let dates = outs.iter().flat_map(|o| o.split(|c: char| !c.is_ascii_digit() && c != '-')).filter(|w| w.len() == 10);
         let days = dates.filter_map(day).map(|d| d.abs_diff(today)).collect();
-        Self { days, values: values.iter().filter_map(|n| n.parse().ok()).collect(), low, nums, sums, counts }
+        Self { days, asked, values: values.iter().filter_map(|n| n.parse().ok()).collect(), low, nums, sums, counts }
     }
 
     fn has(&self, kind: Kind, text: &str) -> bool {
@@ -439,8 +456,12 @@ impl Evidence {
                 let (dir, base) = t.rsplit_once('/').unwrap_or(("", t));
                 let folder = dir.rsplit('/').next().unwrap_or("");
                 let vague = |f: &str| matches!(f, "" | "." | ".." | "~");
+                let named: Vec<usize> =
+                    self.low.match_indices(base).map(|(i, _)| i).filter(|i| ends_here(&self.low, *i, base.len())).collect();
+                // "Where is main.rs?" doesn't tell where it is.
+                let shown = named.iter().any(|i| *i >= self.asked);
                 base.len() > 2
-                    && self.low.match_indices(base).filter(|(i, _)| ends_here(&self.low, *i, base.len())).any(|(i, _)| {
+                    && named.into_iter().filter(|i| !shown || *i >= self.asked).any(|i| {
                         // If both name a folder, it has to be the same one.
                         self.low[..i].strip_suffix('/').is_none_or(|d| {
                             let there =
@@ -567,6 +588,29 @@ pub fn made_up(tool: &str, args: &str, known: &str, proofs: &[Proof]) -> Option<
     })
 }
 
+/// Small models lose a letter or two when they copy something long. What a result really shows.
+fn meant(wrong: &str, outs: &[&str]) -> Option<String> {
+    let wrong: Vec<char> = wrong.to_lowercase().chars().collect();
+    let alike = |word: &str| {
+        let word: Vec<char> = word.to_lowercase().chars().collect();
+        let start = word.iter().zip(&wrong).take_while(|(a, b)| a == b).count();
+        let end =
+            word[start..].iter().rev().zip(wrong[start.min(wrong.len())..].iter().rev()).take_while(|(a, b)| a == b).count();
+        let (same, long) = (start + end, word.len().max(wrong.len()));
+        (long >= 8 && same < long && same * 4 >= long * 3).then_some(same)
+    };
+    // "54 65 78" is also 546578.
+    let words = outs
+        .iter()
+        .flat_map(|o| o.lines())
+        .flat_map(|l| l.split_whitespace().map(String::from).chain([l.split_whitespace().collect()]));
+    words
+        .map(|w| w.trim_matches(|c: char| "\"'`,;:()[]".contains(c)).to_string())
+        .filter_map(|w| alike(&w).map(|same| (same, w)))
+        .max_by_key(|(same, _)| *same)
+        .map(|(_, w)| w)
+}
+
 /// Checks one answer. `background` is what was already known: earlier turns, the folder, the date.
 pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) -> Vec<Problem> {
     if answer.trim().is_empty() {
@@ -581,7 +625,7 @@ pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) ->
     let counting = asked_for.windows(2).any(|w| w == ["how", "many"] || w == ["number", "of"]) || asked_for.contains(&"count");
     let low_prose = prose.to_lowercase().replace('’', "'");
     let admits = admits(&low_prose, &low_request);
-    let asked = !admits && asked_for.iter().any(|w| CHANGES.contains(w));
+    let asked = !admits && asked_for.iter().any(|w| CHANGES.contains(w) || REPAIRS.contains(w));
     let boast = |changes_only: bool| {
         let hit = |s: &&str| claims(s, asked).is_some_and(|change| change || !changes_only);
         sentences(&prose).into_iter().find(hit).map(|s| Problem::FalseAction(one_line(s, 100)))
@@ -707,8 +751,11 @@ pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) ->
                 }
                 k => ev.has(k, &f.text),
             };
-            if !ok && !missing.contains(&f.text) {
-                missing.push(f.text);
+            if !ok && !missing.iter().any(|m| m.starts_with(&f.text)) {
+                missing.push(match meant(&f.text, &outs) {
+                    Some(real) => format!("{} (a result shows {real})", f.text),
+                    None => f.text,
+                });
             }
         }
     }
@@ -781,15 +828,37 @@ mod tests {
         let seen = [looked("settings.json", "{\"tags\": [\"a\",]")];
         let advice = "It has a trailing comma, which is invalid. The corrected JSON should be:\n```\n{\"tags\": [\"a\"]}\n```";
         assert_eq!(check(q, advice, &seen, ""), vec![Problem::OnlyLooked]);
+        // The word "already" explains nothing here.
+        let lie = "The text is already given. I will now edit it. The file has been successfully repaired. The trailing comma in the \"tags\" array has been removed.";
+        assert!(matches!(&check(q, lie, &seen, "")[..], [Problem::FalseAction(_)]));
         for fine in ["The file could not be repaired.", "No repair is needed, it is valid.", "Shall I remove the comma?"] {
             assert_eq!(check(q, fine, &seen, ""), vec![], "{fine}");
         }
         assert_eq!(check(q, "The trailing comma is gone.", &[seen[0].clone(), ran("settings.json", "Edited")], ""), vec![]);
         let q = "Write a summary of notes.txt";
         assert_eq!(check(q, "It is about cats.", &[looked("notes.txt", "Cats.")], ""), vec![]);
+        let big = [looked("find /work -size +1k", "/work/a.c")];
+        let q = "locate and remove large files in /work";
+        assert_eq!(check(q, "/work/a.c is large.", &big, ""), vec![Problem::OnlyLooked]);
+        let plan = "/work/a.c is large. I will now remove it. Proceeding with deletion.";
+        assert_eq!(check(q, plan, &big, ""), vec![Problem::OnlyAnnounced("I will now remove it.".into())]);
+        assert_eq!(check("How do I find and remove large files in /work?", "Use rm /work/a.c.", &big, ""), vec![]);
         // An ending is not a file that somebody has to open.
         let q = "Rename every .jpeg file in this folder so that it ends in .jpg instead.";
         assert_eq!(check(q, "There are no .jpeg files here.", &[looked("*.jpeg", "No entries.")], ""), vec![]);
+    }
+
+    #[test]
+    fn knows_what_was_miscopied() {
+        let hex = [looked("od -An -tx1 -N16 a.txt", " 54 65 78 74 20 66 69 6c 65 20 37 20 77 69 74 68")];
+        let p = check("give me a.txt as hex", "It is 546578742066696c653777697468.", &hex, "");
+        let shown = "546578742066696c653777697468 (a result shows 546578742066696c6520372077697468)";
+        assert_eq!(p, vec![Problem::Unsupported(vec![shown.into()])]);
+        let there = [looked("find .", "./src/deep/main.rs\n./src/lib.rs")];
+        let p = check("where is main.rs in this folder?", "It is ./src/dep/main.rs.", &there, "");
+        assert!(matches!(&p[..], [Problem::Unsupported(f)] if f[0].ends_with("(a result shows ./src/deep/main.rs)")), "{p:?}");
+        assert_eq!(meant("20017", &["20064 open"]), None);
+        assert_eq!(meant("192.168.1.77", &["10.0.0.5 up"]), None);
     }
 
     #[test]

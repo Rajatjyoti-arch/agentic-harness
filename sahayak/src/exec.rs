@@ -1,7 +1,7 @@
 //! Runs commands: with a time limit, an output limit, no leftovers, and fenced in on Linux.
 
 use crate::cancel::Cancel;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -63,6 +63,8 @@ pub enum End {
 #[derive(Clone, Debug)]
 pub struct Out {
     pub text: String,
+    /// Its result, apart from messages, is empty or nothing but a zero.
+    pub nothing: bool,
     pub end: End,
     pub ms: u64,
 }
@@ -441,7 +443,8 @@ pub async fn run(job: &Job<'_>, cancel: &Cancel, on_text: &dyn Fn(&str)) -> Out 
     if let Fence::Folder { tmp, .. } | Fence::Look { tmp } = &job.fence {
         let _ = std::fs::create_dir_all(tmp);
     }
-    let done = |text: String, end| Out { text, end, ms: begin.elapsed().as_millis() as u64 };
+    let nothing = Cell::new(true);
+    let done = |text: String, end| Out { text, nothing: nothing.get(), end, ms: begin.elapsed().as_millis() as u64 };
     let mut child = match build(job).spawn() {
         Ok(c) => c,
         Err(e) => return done(format!("could not start the shell: {e}"), End::NotStarted),
@@ -450,8 +453,12 @@ pub async fn run(job: &Job<'_>, cancel: &Cancel, on_text: &dyn Fn(&str)) -> Out 
 
     let kept = RefCell::new(Kept::default());
     let (out, err) = (child.stdout.take(), child.stderr.take());
+    let on_result = |t: &str| {
+        nothing.set(nothing.get() && t.chars().all(|c| c.is_whitespace() || c == '0'));
+        on_text(t);
+    };
     let io = async {
-        tokio::join!(pump(out, &kept, on_text), pump(err, &kept, on_text));
+        tokio::join!(pump(out, &kept, &on_result), pump(err, &kept, on_text));
     };
     tokio::pin!(io);
     let limit = tokio::time::sleep(job.limit);

@@ -431,6 +431,20 @@ fn what_a_command_deletes_can_be_brought_back() {
 }
 
 #[test]
+fn says_why_there_is_nothing_and_what_was_left_out() {
+    on(async {
+        let files = [("a.php", "1"), ("sub/b.php", "2")];
+        let script = vec![run("ls -l *.php | grep '^[0-9]' | wc -l"), run("ls *.php"), say("There are 2: a.php and sub/b.php.")];
+        let w = World::new(Mode::Auto, 8192, script).await.with(&files);
+        let t = w.agent().turn("how many .php files are in this folder?").await.unwrap();
+        assert!(clean(&t), "{:?}", t.problems);
+        let first = w.msgs(1).last().unwrap()["content"].as_str().unwrap().to_string();
+        assert!(first.starts_with("0\n[`grep '^[0-9]'` let nothing through. It got 1 line(s), such as: -rw"), "{first}");
+        assert!(w.last().ends_with("a.php\n[*.php leaves out 1 more with such a name: sub/b.php]"), "{}", w.last());
+    });
+}
+
+#[test]
 fn what_worked_is_repeated_without_the_model_and_with_fresh_results() {
     on(async {
         let w = World::new(Mode::Ask, 8192, vec![run("ls *.txt"), say("There is 1 .txt file."), say("There are 2 .txt files.")])

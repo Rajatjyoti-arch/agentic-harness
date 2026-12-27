@@ -95,7 +95,16 @@ fn built_in() -> Vec<Item> {
             "by": {"type": "string", "description": "column to group by"}
         }, "required": ["path", "do"]}),
     );
+    let ports = ToolDef::new(
+        "scan_ports",
+        "Find the open TCP ports of a computer",
+        json!({"type": "object", "properties": {
+            "target": {"type": "string", "description": "its name or address"},
+            "ports": {"type": "string", "description": "such as 22,80 or 1-1000. All if left out"}
+        }, "required": ["target"]}),
+    );
     vec![
+        Item::new(ports, Source::Builtin, ""),
         Item::new(table, Source::Builtin, "csv tsv column spreadsheet total average"),
         Item::new(browser, Source::Builtin, "browser website click login form button sign"),
         Item::new(delegate, Source::Builtin, "swarm agents helpers subagents parallel delegate"),

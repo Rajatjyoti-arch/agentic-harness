@@ -90,7 +90,7 @@ impl Agent {
         let detail = detail(name, &args);
         self.ui.step(name, &one_line(&detail, 110));
         // Files may hold any address as an example. Everything else would use it.
-        if !matches!(name, "write" | "edit" | "read" | "find" | "table")
+        if !matches!(name, "write" | "edit" | "read" | "table")
             && let Some(what) = verify::made_up(name, &flat(&args), &format!("{}\n{}", run.request, run.background), &run.proofs)
         {
             run.repeats += 1;
@@ -243,22 +243,14 @@ impl Agent {
                 text.map(|t| page(&t, start, self.budget(), &s("path"), asked)).into()
             }
             "table" => self.text_of(&s("path"), detail).await.and_then(|t| crate::table::ask(&t, args)).into(),
-            "find" => {
-                let given = |k: &str| Some(s(k)).filter(|v| !v.is_empty() && v != "*");
-                let (text, file_name) = (given("text"), given("name"));
-                if let Some(all) = self.saved(&s("path")) {
-                    let Some(t) = text else { return failed("say which text to look for") };
-                    return all.map(|all| files::find_in(&all, &t, 200)).into();
-                }
-                let root = files::resolve(&self.cwd, args["path"].as_str().unwrap_or("."));
-                if let Err(e) = self.allowed(self.rule(false, |r| r.read_file(&root)), detail).await {
+            "scan_ports" => {
+                if let Err(e) = self.may_open(&s("target")).await {
                     return failed(e);
                 }
-                let cancel = self.shared.cancel.clone();
-                let search =
-                    tokio::task::spawn_blocking(move || files::find(&root, text.as_deref(), file_name.as_deref(), 200, &cancel));
+                self.ui.status("scanning…");
+                let (target, ports) = (s("target"), s("ports"));
                 tokio::select! {
-                    r = search => r.unwrap_or_else(|e| Err(e.to_string())).into(),
+                    r = crate::ports::scan(&target, &ports) => r.into(),
                     () = self.shared.cancel.wait() => failed("stopped by the user"),
                 }
             }
@@ -436,8 +428,9 @@ impl Agent {
             format!("log{}", self.logs)
         });
         let alone = matches!(fence, Fence::Folder { .. }) && policy::lists_programs(command);
-        let mut out = self.execute(command, fence.clone(), minutes, log.as_deref()).await;
-        if let (Fence::Folder { tmp, network }, End::Exited(1..)) = (fence, out.end) {
+        let limit = Duration::from_secs(minutes * 60);
+        let mut out = self.execute(command, fence.clone(), limit, log.as_deref()).await;
+        if let (Fence::Folder { tmp, network }, End::Exited(1..)) = (fence.clone(), out.end) {
             let retry = if exec::needs_outside(&out.text) {
                 Some((
                     "the sandbox stopped this, because it needs something outside the working folder. Run it without the sandbox?",
@@ -455,7 +448,7 @@ impl Agent {
             };
             if let Some((why, keys, fence)) = retry {
                 match self.allowed(Verdict::Ask { why: why.into(), keys }, command).await {
-                    Ok(_) => out = self.execute(command, fence, minutes, log.as_deref()).await,
+                    Ok(_) => out = self.execute(command, fence, limit, log.as_deref()).await,
                     Err(e) => out.text.push_str(&format!("\n[the sandbox only allows changes in the working folder. {e}]")),
                 }
             }
@@ -472,12 +465,27 @@ impl Agent {
             End::TimedOut => (false, format!("\n[stopped after {minutes} minutes]")),
             End::Cancelled => (false, "\n[stopped by the user]".into()),
         };
+        let quickly_nothing = looks && ok && out.nothing && out.ms < 2000;
         let mut text = out.text + &note;
         if let Some(changes) = before.map(|b| b.after(&mut self.undo)) {
             // "No output" alone would tell the model nothing about a pattern that fits no file.
             let nothing = ok && text.trim().is_empty() && changes.is_empty();
             text = [text.trim_end(), if nothing { "(no output, and no file here has changed)" } else { &changes }].join("\n");
             text = text.trim().to_string();
+        }
+        if quickly_nothing && let Some(why) = self.why_nothing(command, &fence).await {
+            text.push_str(&format!("\n{why}"));
+        }
+        if looks {
+            let mut at = self.cwd.clone();
+            for words in policy::parts(command) {
+                if words.first().is_some_and(|w| w == "cd") {
+                    at = files::resolve(&at, words.get(1).map_or("~", String::as_str));
+                } else if let Some(more) = files::left_out(&at, &words) {
+                    text.push_str(&format!("\n{more}"));
+                    break;
+                }
+            }
         }
         if alone {
             text.push_str("\n[the sandbox hides all other programs. To see them, list them in a command that does nothing else]");
@@ -488,11 +496,29 @@ impl Agent {
         Did { ok, looks, content: looks, out: text, ms: out.ms }
     }
 
-    async fn execute(&self, command: &str, fence: Fence, minutes: u64, log: Option<&str>) -> exec::Out {
+    /// Which part of a pipeline let nothing through, and what it got. Small models take an empty
+    /// result for "there is none", when often only the filter is wrong.
+    async fn why_nothing(&self, command: &str, fence: &Fence) -> Option<String> {
+        for (before, after) in policy::cuts(command) {
+            let out = self.execute(&before, fence.clone(), Duration::from_secs(5), None).await;
+            if !out.nothing && out.ok() {
+                let filter = policy::cuts(&after).pop().map_or(after, |(first, _)| first);
+                let lines: Vec<&str> = out.text.lines().filter(|l| !l.trim().is_empty()).collect();
+                let such = one_line(lines[0], 200);
+                // It counts line ends, and the only line may have none.
+                let counts = filter.starts_with("wc");
+                return (!counts)
+                    .then(|| format!("[`{filter}` let nothing through. It got {} line(s), such as: {such}]", lines.len()));
+            }
+        }
+        None
+    }
+
+    async fn execute(&self, command: &str, fence: Fence, limit: Duration, log: Option<&str>) -> exec::Out {
         let job = Job {
             command,
             cwd: &self.cwd,
-            limit: Duration::from_secs(minutes * 60),
+            limit,
             attached: fence == Fence::None && self.ui.has_person() && command.contains("sudo"),
             log: log.map(|l| self.session.dir.join(format!("{l}.txt"))),
             fence,
@@ -661,9 +687,7 @@ fn detail(name: &str, args: &Value) -> String {
     let mark = |sign: &str, t: &str| t.lines().map(|l| format!("  {sign} {l}")).collect::<Vec<_>>().join("\n");
     match name {
         "run" => s("command").to_string(),
-        "read" | "find" => {
-            [s("path"), s("name"), s("text")].iter().filter(|x| !x.is_empty()).copied().collect::<Vec<_>>().join("  ")
-        }
+        "read" => [s("path"), s("text")].join("  ").trim().to_string(),
         "write" => format!("{}\n{}", s("path"), mark("+", s("content"))),
         "edit" => format!("{}\n{}\n{}", s("path"), mark("-", s("old")), mark("+", s("new"))),
         "web" => s("target").to_string(),

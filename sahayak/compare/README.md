@@ -48,4 +48,5 @@ sahayak bench --model qwen3:4b-instruct --minutes 30 --jobs jobs.json --with ope
 ```
 
 The workflow [`compare.yml`](../../.github/workflows/compare.yml) does all of this on GitHub's
-computers. It starts by hand, or when that file changes.
+computers. [`round.json`](round.json) says who gets which jobs. It starts by hand, or when that file
+changes.

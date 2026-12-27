@@ -1,9 +1,9 @@
 //! File tools. Every change keeps the previous version, so it can be undone.
 
-use crate::cancel::Cancel;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::fs::Metadata;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -383,13 +383,17 @@ pub fn edit(path: &Path, old: &str, new: &str, line: Option<u64>, undo: &mut Und
         [i] => (*i, i + old.len(), new),
         [] => loose_match(&flat, &old, &new).ok_or_else(|| no_match(&flat, &old, path))?,
         many => {
-            let row = |n: usize| crate::text::one_line(flat.lines().nth(n - 1).unwrap_or(""), 120);
-            let lines: Vec<String> = many.iter().take(6).map(|i| number(*i)).map(|n| format!("{n}: {}", row(n))).collect();
-            return Err(format!(
-                "that text occurs {} times. Say which one is meant with \"line\":\n{}",
-                many.len(),
-                lines.join("\n")
-            ));
+            let row = |n: usize| flat.lines().nth(n - 1).unwrap_or("").trim();
+            let mut lines: Vec<usize> = many.iter().map(|i| number(*i)).collect();
+            lines.dedup();
+            let how = if lines.iter().all(|n| row(*n) == old.trim()) {
+                "Say with \"line\" which one is meant."
+            } else {
+                "Give the whole line as \"old\", and the whole corrected line as \"new\"."
+            };
+            let shown: Vec<String> =
+                lines.iter().take(6).map(|n| format!("{n}: {}", crate::text::one_line(row(*n), 120))).collect();
+            return Err(format!("that text occurs {} times:\n{}\n{how}", many.len(), shown.join("\n")));
         }
     };
     let mut out = format!("{}{}{}", &flat[..start], new, &flat[end..]);
@@ -460,79 +464,79 @@ fn no_match(text: &str, old: &str, path: &Path) -> String {
 /// Folders full of files nobody wrote. They are looked into only when asked for by name.
 const SKIP: &[&str] = &[".git", "node_modules", "target", ".venv", "venv", "__pycache__", ".cache", "dist", ".idea"];
 
-/// Lists files, or finds lines that contain `text`. It can take a while, so it runs in its own
-/// thread and watches `cancel`.
-pub fn find(root: &Path, text: Option<&str>, name: Option<&str>, max: usize, cancel: &Cancel) -> Result<String, String> {
-    let what = if text.is_some() { "matching lines" } else { "entries" };
-    let (mut out, mut total) = (Vec::new(), 0);
-    if root.is_file() {
-        let Some(t) = text else {
-            return Ok(root.display().to_string());
+/// Everything in a folder, and whether all of it could be seen. `None` if it is too much.
+pub fn walk(folder: &Path, many: usize, long: Duration) -> Option<(BTreeMap<PathBuf, Metadata>, bool)> {
+    let (own, begin) = (real(&crate::sys::home()), Instant::now());
+    let (mut found, mut complete, mut open) = (BTreeMap::new(), true, vec![folder.to_path_buf()]);
+    while let Some(dir) = open.pop() {
+        let Ok(list) = std::fs::read_dir(&dir) else {
+            complete = false;
+            continue;
         };
-        total = search_file(root, "", t, max, &mut out).map_err(|why| format!("{} was not searched: {why}", root.display()))?;
-        return Ok(finish(&out, total, what));
-    }
-    if !root.is_dir() {
-        return Err(not_found(root));
-    }
-    let mut w = Walk {
-        root,
-        deep: text.is_some() || name.is_some(),
-        cancel,
-        until: Instant::now() + Duration::from_secs(60),
-        files: Vec::new(),
-        skipped: BTreeMap::new(),
-        cut: false,
-    };
-    w.go(root, 0);
-    let mut files = std::mem::take(&mut w.files);
-    files.sort();
-    let names = name.map(|n| braces(n.trim_start_matches("./")));
-    let wanted = |rel: &str| {
-        let base = rel.trim_end_matches('/').rsplit('/').next().unwrap_or(rel);
-        names.as_ref().is_none_or(|all| {
-            all.iter().any(|n| {
-                if n.contains(['*', '?']) {
-                    crate::text::glob(n, rel) || crate::text::glob(n, base)
-                } else {
-                    rel.to_lowercase().contains(&n.to_lowercase())
-                }
-            })
-        })
-    };
-    for rel in files.iter().filter(|r| wanted(r)) {
-        if let Some(t) = text {
-            if w.over() {
-                break;
+        for entry in list.flatten().filter(|e| Some(e.path()) != own) {
+            let Ok(meta) = entry.metadata() else {
+                complete = false;
+                continue;
+            };
+            if meta.is_dir() {
+                open.push(entry.path());
             }
-            match search_file(&root.join(rel), rel, t, max, &mut out) {
-                Ok(n) => total += n,
-                Err(why) => w.skip(why),
-            }
-        } else {
-            total += 1;
-            if out.len() < max {
-                out.push(rel.clone());
+            found.insert(entry.path(), meta);
+            if found.len() > many || begin.elapsed() > long {
+                return None;
             }
         }
     }
-    let mut s = finish(&out, total, what);
-    // Small models give a name as `text`, and take "no matching lines" for "no such files".
-    if let Some(t) = text.filter(|_| total == 0) {
-        let t = t.trim_matches('*').to_lowercase();
-        let named: Vec<&str> = files.iter().filter(|f| f.to_lowercase().contains(&t)).map(String::as_str).collect();
-        if !named.is_empty() {
-            let _ = write!(s, "\n[but {} names contain it: {}]", named.len(), named[..named.len().min(20)].join(", "));
+    Some((found, complete))
+}
+
+/// `ls` and `ls *.txt` leave out subfolders, and small models take what they show for everything.
+/// Says what else there is. `words` are those of one command.
+pub fn left_out(cwd: &Path, words: &[String]) -> Option<String> {
+    let descends = |w: &String| {
+        let flags = w.starts_with('-') && !w.starts_with("--") && w.contains(['r', 'R']);
+        flags || w.contains("**") || w == "--recursive" || ["find", "fd", "rg", "tree", "locate"].contains(&w.as_str())
+    };
+    let named = |w: &&String| {
+        let name = w.rsplit('/').next().unwrap_or(w);
+        name.contains('*') && name.contains(char::is_alphanumeric)
+    };
+    if words.iter().any(descends) {
+        return None;
+    }
+    let much = |root: &Path| walk(root, 20_000, Duration::from_millis(500)).map(|(all, _)| all);
+    let skipped = |rel: &str| rel.split('/').any(|part| part.starts_with('.') || SKIP.contains(&part));
+    let Some(pattern) = words.iter().find(named) else {
+        let (flags, folders): (Vec<&String>, Vec<&String>) = words.get(1..)?.iter().partition(|w| w.starts_with('-'));
+        if words[0] != "ls" || flags.iter().any(|f| f.contains('d')) || folders.len() > 1 {
+            return None;
         }
-    }
-    if !w.skipped.is_empty() {
-        let list: Vec<String> = w.skipped.iter().map(|(what, n)| format!("{n} {what}")).collect();
-        let _ = write!(s, "\n[not searched: {}]", list.join(", "));
-    }
-    if w.cut {
-        s.push_str("\n[stopped before everything was searched. Give a smaller folder.]");
-    }
-    Ok(s)
+        let root = real(&resolve(cwd, folders.first().map_or(".", |f| f.as_str())))?;
+        let mut inside: BTreeMap<String, usize> = BTreeMap::new();
+        for (path, _) in much(&root)?.iter().filter(|(_, m)| !m.is_dir()) {
+            let rel = path.strip_prefix(&root).unwrap_or(path).to_string_lossy().replace('\\', "/");
+            if let Some((top, _)) = rel.split_once('/').filter(|_| !skipped(&rel)) {
+                *inside.entry(top.to_string()).or_default() += 1;
+            }
+        }
+        let list: Vec<String> = inside.iter().take(8).map(|(top, n)| format!("{top}/ ({n})")).collect();
+        return (!list.is_empty())
+            .then(|| format!("[ls leaves out {} more files inside {}]", inside.values().sum::<usize>(), list.join(", ")));
+    };
+    // The folder is what comes before the first part with a `*`.
+    let start = pattern[..pattern.find('*')?].rfind('/').map_or(0, |i| i + 1);
+    let root = real(&resolve(cwd, if start == 0 { "." } else { &pattern[..start] }))?;
+    let (below, name) = (braces(&pattern[start..]), braces(pattern.rsplit('/').next()?));
+    let fits = |patterns: &[String], s: &str| patterns.iter().any(|p| crate::text::glob(p, s));
+    let more: Vec<String> = much(&root)?
+        .iter()
+        .map(|(p, m)| (p.strip_prefix(&root).unwrap_or(p).to_string_lossy().replace('\\', "/"), m.is_dir()))
+        .filter(|(rel, _)| !fits(&below, rel) && fits(&name, rel.rsplit('/').next().unwrap_or(rel)))
+        .filter(|(rel, _)| !skipped(rel))
+        .map(|(rel, folder)| if folder { rel + "/" } else { rel })
+        .collect();
+    let shown = more[..more.len().min(5)].join(", ");
+    (!more.is_empty()).then(|| format!("[{pattern} leaves out {} more with such a name: {shown}]", more.len()))
 }
 
 /// "*.{txt,md}" means "*.txt" or "*.md".
@@ -544,102 +548,17 @@ pub fn braces(p: &str) -> Vec<String> {
     }
 }
 
-fn finish(out: &[String], total: usize, what: &str) -> String {
-    if total == 0 {
-        return format!("No {what}.");
-    }
-    let shown = out.len();
-    let mut s = out.join("\n");
-    if total > shown {
-        let _ = write!(s, "\n[{total} {what} in total, first {shown} shown]");
-    } else {
-        let _ = write!(s, "\n[{total} {what}]");
-    }
-    s
-}
-
-/// One walk through a folder. It counts what it leaves out, so that "nothing found" is never
-/// said about files nobody looked at.
-struct Walk<'a> {
-    root: &'a Path,
-    deep: bool,
-    cancel: &'a Cancel,
-    until: Instant,
-    files: Vec<String>,
-    skipped: BTreeMap<String, usize>,
-    cut: bool,
-}
-
-impl Walk<'_> {
-    fn over(&mut self) -> bool {
-        self.cut |= self.files.len() >= 50_000 || self.cancel.is_set() || Instant::now() > self.until;
-        self.cut
-    }
-
-    fn skip(&mut self, what: &str) {
-        *self.skipped.entry(what.to_string()).or_default() += 1;
-    }
-
-    fn go(&mut self, dir: &Path, depth: usize) {
-        let entries = match std::fs::read_dir(dir) {
-            Ok(e) if depth <= 24 => e,
-            _ => return self.skip("folders that can't be opened"),
-        };
-        for e in entries.flatten() {
-            if self.over() {
-                return;
-            }
-            let Ok(kind) = e.file_type() else { continue };
-            let (path, name) = (e.path(), e.file_name().to_string_lossy().into_owned());
-            let rel = path.strip_prefix(self.root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
-            if !kind.is_dir() {
-                self.files.push(rel);
-            } else if !self.deep {
-                self.files.push(format!("{rel}/"));
-            } else if !SKIP.contains(&name.as_str()) {
-                self.go(&path, depth + 1);
-            } else if name != ".git" {
-                self.skip(&format!("{name}/"));
-            }
-        }
-    }
-}
-
-/// Counts the lines with `text` and shows the first ones. The error says why it didn't look.
-fn search_file(path: &Path, rel: &str, text: &str, max: usize, out: &mut Vec<String>) -> Result<usize, &'static str> {
-    // For a file named directly, the user has been asked already.
-    if !rel.is_empty() && is_private(path) {
-        return Err("private");
-    }
-    let meta = std::fs::symlink_metadata(path).map_err(|_| "unreadable")?;
-    if !rel.is_empty() && !meta.is_file() {
-        return Err("links or pipes");
-    }
-    if meta.len() > LARGE {
-        return Err("over 20 MB");
-    }
-    let body = read_text(path).map_err(|_| "not text")?;
-    Ok(matches(&body, rel, text, max, out))
-}
-
-fn matches(body: &str, rel: &str, text: &str, max: usize, out: &mut Vec<String>) -> usize {
-    let want = text.to_lowercase();
-    let mut n = 0;
-    for (i, line) in body.lines().enumerate().filter(|(_, l)| l.to_lowercase().contains(&want)) {
-        n += 1;
-        if out.len() < max {
-            let sep = if rel.is_empty() { "" } else { ":" };
-            out.push(format!("{rel}{sep}{}: {}", i + 1, crate::text::one_line(line, 200)));
-        }
-    }
-    n
-}
-
-/// Finds lines in a text that is not a file.
+/// The lines of a text that contain another, with their numbers.
 pub fn find_in(body: &str, text: &str, max: usize) -> String {
-    let mut out = Vec::new();
-    let total = matches(body, "", text, max, &mut out);
-    finish(&out, total, "matching lines")
+    let want = text.to_lowercase();
+    let hits: Vec<(usize, &str)> = body.lines().enumerate().filter(|(_, l)| l.to_lowercase().contains(&want)).collect();
+    let shown: Vec<String> =
+        hits.iter().take(max).map(|(i, l)| format!("{}: {}", i + 1, crate::text::one_line(l, 200))).collect();
+    match hits.len() {
+        0 => "No matching lines.".into(),
+        n if n > max => format!("{}\n[{n} matching lines in total, first {max} shown]", shown.join("\n")),
+        n => format!("{}\n[{n} matching lines]", shown.join("\n")),
+    }
 }
 
 #[cfg(test)]
@@ -650,6 +569,33 @@ mod tests {
         let d = std::env::temp_dir().join(format!("sahayak-files-{}", crate::sys::new_id()));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn says_what_a_pattern_leaves_out() {
+        let d = dir();
+        for f in ["a.php", "sub/b.php", "sub/deep/c.php", "sub/d.txt", ".git/e.php", "node_modules/x/f.php"] {
+            std::fs::create_dir_all(d.join(f).parent().unwrap()).unwrap();
+            std::fs::write(d.join(f), "").unwrap();
+        }
+        let ask = |cmd: &str| left_out(&d, &cmd.split(' ').map(String::from).collect::<Vec<_>>()).unwrap_or_default();
+        assert_eq!(ask("ls *.php"), "[*.php leaves out 2 more with such a name: sub/b.php, sub/deep/c.php]");
+        assert_eq!(ask("wc -l *.{md,txt}"), "[*.{md,txt} leaves out 1 more with such a name: sub/d.txt]");
+        assert_eq!(ask("ls d*"), "[d* leaves out 2 more with such a name: sub/d.txt, sub/deep/]");
+        let full = format!("{}/*/*.php", d.display());
+        assert_eq!(
+            ask(&format!("for f in {full}")),
+            format!("[{full} leaves out 2 more with such a name: a.php, sub/deep/c.php]")
+        );
+        assert_eq!(ask("ls -la"), "[ls leaves out 3 more files inside sub/ (3)]");
+        assert_eq!(ask("ls sub"), "[ls leaves out 1 more files inside deep/ (1)]");
+        for fine in [
+            "find . -name *.php", "grep -rn x *.php", "ls -R *.php", "ls sub/deep/*.php", "ls *", "ls -R", "ls sub/deep",
+            "ls -d sub", "awk $1*$2", "du",
+        ] {
+            assert_eq!(ask(fine), "", "{fine}");
+        }
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
@@ -743,33 +689,20 @@ mod tests {
     }
 
     #[test]
-    fn searches_and_says_what_it_left_out() {
-        let d = dir();
-        let get = |text, name| find(&d, text, name, 50, &Cancel::default()).unwrap();
+    fn searches_a_text() {
         let body: String = (1..=100).map(|i| format!("row {i}\n")).collect();
-        std::fs::write(d.join("t.log"), &body).unwrap();
-        let hits = get(Some("ROW 10"), None);
-        assert!(hits.contains("t.log:10: row 10") && hits.ends_with("[2 matching lines]"), "{hits}");
-        assert!(get(None, Some("*.log")).contains("t.log"));
-        assert!(get(None, Some("./*.{txt,log}")).contains("t.log"));
-        assert_eq!(get(None, Some("*.zip")), "No entries.");
+        assert_eq!(find_in(&body, "ROW 10", 50), "10: row 10\n100: row 100\n[2 matching lines]");
+        assert_eq!(find_in(&body, "ROW 10", 1), "10: row 10\n[2 matching lines in total, first 1 shown]");
+        assert_eq!(find_in(&body, "ROW x", 1), "No matching lines.");
+    }
 
-        std::fs::write(d.join(".env"), "PASSWORD=row 10").unwrap();
-        std::fs::write(d.join("a.bin"), b"\0row 10").unwrap();
-        std::fs::create_dir(d.join("node_modules")).unwrap();
-        let hits = get(Some("password"), None);
-        assert_eq!(hits, "No matching lines.\n[not searched: 1 node_modules/, 1 not text, 1 private]");
-        std::fs::write(d.join("cat.JPEG"), "").unwrap();
-        let hits = get(Some(".jpeg"), None);
-        assert!(hits.starts_with("No matching lines.\n[but 1 names contain it: cat.JPEG]"), "{hits}");
-        #[cfg(unix)]
-        {
-            // Reading a pipe would wait for ever.
-            let pipe = d.join("pipe");
-            assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
-            assert!(get(Some("password"), None).contains("1 links or pipes"));
-            assert!(read_text(&pipe).is_err());
-        }
+    #[cfg(unix)]
+    #[test]
+    fn reading_a_pipe_would_wait_for_ever() {
+        let d = dir();
+        let pipe = d.join("pipe");
+        assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+        assert!(read_text(&pipe).is_err());
         std::fs::remove_dir_all(d).unwrap();
     }
 

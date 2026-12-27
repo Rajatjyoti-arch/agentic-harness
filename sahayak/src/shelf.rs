@@ -92,7 +92,13 @@ pub fn rank<'a>(items: &'a [Item], request: &str) -> Vec<(f64, &'a Item)> {
 
 /// The few tools worth showing for this request, within a token budget.
 pub fn pick<'a>(items: &'a [Item], request: &str, budget: usize) -> Vec<&'a Item> {
-    let ranked = rank(items, request);
+    let mut ranked = rank(items, request);
+    let words = keywords(request);
+    let named = |i: &Item| matches!(&i.source, Source::Mcp { server, .. } if keywords(server).iter().any(|k| words.contains(k)));
+    if ranked.iter().any(|(_, i)| named(i)) {
+        // "Use the kali mcp" means that one, and not something of ours that does the same.
+        ranked.retain(|(_, i)| i.source != Source::Builtin);
+    }
     let best = ranked.first().map_or(0.0, |(s, _)| *s);
     let mut left = budget;
     let mut out = Vec::new();
@@ -301,10 +307,16 @@ mod tests {
 
     #[test]
     fn picks_the_port_scanner_for_a_port_scan() {
-        let items = kali();
+        let mut items = kali();
+        items.push(Item::new(
+            ToolDef::new("scan_ports", "Find the open TCP ports of a computer", json!({})),
+            Source::Builtin,
+            "",
+        ));
         let got = pick(&items, "use the kali mcp and scan all open ports", 400);
         assert_eq!(got[0].def.name, "kali_nmap_scan");
         assert!(got.iter().all(|i| i.def.name.starts_with("kali")));
+        assert_eq!(pick(&items, "which ports are open on 10.0.0.5?", 400)[0].def.name, "scan_ports");
         assert_eq!(pick(&items, "find emails about the invoice", 400)[0].def.name, "mail_search");
         assert!(pick(&items, "write a poem about the sea", 400).is_empty());
     }

@@ -249,11 +249,8 @@ pub fn fit_args(def: &ToolDef, args: Value) -> Value {
         }
         let near = m
             .iter()
-            .find(|(k, v)| {
-                // "pattern" is a file name with a wildcard, or the text to look for.
-                let glob = v.as_str().is_some_and(|v| v.contains(['*', '?']));
+            .find(|(k, _)| {
                 !props.contains_key(*k)
-                    && !(want == "name" && *k == "pattern" && !glob && props.contains_key("text"))
                     && (k.eq_ignore_ascii_case(want)
                         || ALIASES.iter().any(|(name, alts)| name == want && alts.contains(&k.to_lowercase().as_str())))
             })
@@ -325,13 +322,6 @@ const NAME_ALIASES: &[(&str, &[&str])] = &[
     ("read", &["read_file", "cat", "open_file", "view", "view_file", "get_file", "file_read", "type"]),
     ("write", &["write_file", "create_file", "save_file", "file_write", "create", "save"]),
     ("edit", &["edit_file", "replace", "str_replace", "modify", "update_file", "replace_in_file", "file_edit"]),
-    (
-        "find",
-        &[
-            "search", "grep", "list", "ls", "dir", "list_dir", "list_files", "list_directory", "glob", "search_files",
-            "find_files",
-        ],
-    ),
     ("web", &["fetch", "web_fetch", "http_get", "get_url", "open_url", "browse", "curl"]),
     ("browser", &["browser_navigate", "navigate", "browser_open", "browser_click"]),
     ("delegate", &["spawn", "subagent", "sub_agent", "task", "swarm", "agents"]),
@@ -465,9 +455,6 @@ mod tests {
         let many = def(j!({"properties": {"tasks": {"type": "array"}}, "required": ["tasks"]}));
         assert_eq!(fit_args(&many, j!({"tasks": "one"})), j!({"tasks": ["one"]}));
         assert_eq!(fit_args(&run, j!({"command": ["grep", "it's two", "a.txt"]})), j!({"command": r"grep 'it'\''s two' a.txt"}));
-        let find = def(j!({"properties": {"path": {"type": "string"}, "name": {"type": "string"}, "text": {"type": "string"}}}));
-        assert_eq!(fit_args(&find, j!({"pattern": "TODO"})), j!({"text": "TODO"}));
-        assert_eq!(fit_args(&find, j!({"pattern": "*.rs"})), j!({"name": "*.rs"}));
         // Which of two it was meant to be can't be told, so the model is asked.
         let edit = def(j!({"properties": {"path": {"type": "string"}, "old": {"type": "string"}}, "required": ["path", "old"]}));
         assert_eq!(fit_args(&edit, j!({"path": "a", "note": "x"})), j!({"path": "a", "note": "x"}));
@@ -475,7 +462,7 @@ mod tests {
 
     #[test]
     fn resolves_near_miss_tool_names() {
-        let have: Vec<String> = ["run", "read", "find", "kali_nmap_scan"].map(String::from).to_vec();
+        let have: Vec<String> = ["run", "read", "kali_nmap_scan"].map(String::from).to_vec();
         let get = |n: &str| tool_name(n, &have);
         assert_eq!(get("bash").as_deref(), Some("run"));
         assert_eq!(get("read_file").as_deref(), Some("read"));

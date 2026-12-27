@@ -6,7 +6,7 @@
 //! that name, and everything else loses it again. Writing into a file changes all of its names, so
 //! small files and those that the command names are copied instead.
 
-use crate::files::{Undo, Was, real};
+use crate::files::{Undo, Was, real, walk};
 use std::collections::BTreeMap;
 use std::fs::{self, File, Metadata};
 use std::path::{Path, PathBuf};
@@ -54,36 +54,10 @@ fn mode(m: &Metadata) -> u32 {
     return u32::from(m.permissions().readonly());
 }
 
-/// Everything in a folder, and whether all of it could be seen. `None` if it is too much.
-fn walk(folder: &Path) -> Option<(BTreeMap<PathBuf, Metadata>, bool)> {
-    let (own, begin) = (real(&crate::sys::home()), Instant::now());
-    let (mut found, mut complete, mut open) = (BTreeMap::new(), true, vec![folder.to_path_buf()]);
-    while let Some(dir) = open.pop() {
-        let Ok(list) = fs::read_dir(&dir) else {
-            complete = false;
-            continue;
-        };
-        for entry in list.flatten().filter(|e| Some(e.path()) != own) {
-            let Ok(meta) = entry.metadata() else {
-                complete = false;
-                continue;
-            };
-            if meta.is_dir() {
-                open.push(entry.path());
-            }
-            found.insert(entry.path(), meta);
-            if found.len() > MANY || begin.elapsed() > LONG {
-                return None;
-            }
-        }
-    }
-    Some((found, complete))
-}
-
 impl Before {
     pub fn look(folder: &Path, undo: &Undo, command: &str) -> Option<Self> {
         let (folder, begin) = (real(folder)?, Instant::now());
-        let (found, complete) = walk(&folder)?;
+        let (found, complete) = walk(&folder, MANY, LONG)?;
         let mut new = Self { folder, place: undo.place()?, all: BTreeMap::new(), complete };
         let (few, mut room) = (found.len() < FEW, ROOM);
         for (i, (path, meta)) in found.into_iter().enumerate() {
@@ -118,7 +92,7 @@ impl Before {
     /// Says what is different now. All of it can then be undone in one step.
     pub fn after(mut self, undo: &mut Undo) -> String {
         let (mut removed, mut changed, mut step, mut size) = (vec![], vec![], vec![], 0);
-        let new = walk(&self.folder).map(|(found, _)| found).unwrap_or_default();
+        let new = walk(&self.folder, MANY, LONG).map(|(found, _)| found).unwrap_or_default();
         let new: Vec<PathBuf> = new.into_keys().filter(|p| !self.all.contains_key(p)).collect();
         for (path, (before, was)) in std::mem::take(&mut self.all) {
             let now = fs::symlink_metadata(&path).ok().map(|m| state(&m));

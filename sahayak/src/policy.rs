@@ -109,6 +109,8 @@ struct Line {
     background: bool,
     /// Where the last pipeline begins. Its exit code is the one that comes back.
     last: usize,
+    /// Where each `|` is, counted in characters.
+    pipes: Vec<usize>,
 }
 
 /// Whether `${...}` or `$x` just inserts a value. `${x@P}` and `${x:=y}` do more than that.
@@ -122,6 +124,23 @@ fn plain_expansion(rest: &[char]) -> bool {
         Some('(' | '\'' | '[') => false,
         _ => true,
     }
+}
+
+/// The words of each command in a line.
+pub fn parts(cmd: &str) -> Vec<Vec<String>> {
+    let plain = |part: Vec<String>| part.into_iter().map(|w| w.replace(OPEN, "")).collect();
+    split(cmd).parts.into_iter().map(plain).collect()
+}
+
+/// Cuts a pipeline in two at each `|`, the last one first. Empty if it is more than one pipeline.
+pub fn cuts(cmd: &str) -> Vec<(String, String)> {
+    let line = split(cmd);
+    if line.parts[..line.last].iter().any(|p| p[0] != "cd") {
+        return vec![];
+    }
+    let c: Vec<char> = cmd.chars().collect();
+    let text = |part: &[char]| part.iter().collect::<String>().trim_matches(['&', ' ']).to_string();
+    line.pipes.iter().rev().map(|i| (text(&c[..*i]), text(&c[i + 1..]))).collect()
 }
 
 fn split(cmd: &str) -> Line {
@@ -240,6 +259,7 @@ fn split(cmd: &str) -> Line {
                 line.last = line.parts.len();
             }
             '|' if next != Some('|') && c[..i - 1].last() != Some(&'|') => {
+                line.pipes.push(i - 1);
                 i += usize::from(next == Some('&')); // "|&" is a pipe too
                 end_part!();
             }
@@ -743,8 +763,14 @@ impl Setting<'_> {
     fn touches_private(&self, cmd: &str) -> bool {
         split(cmd).parts.iter().any(|part| {
             // These print names and sizes, so a pattern shows nothing private.
-            let names_only = program(part).is_some_and(|p| ["ls", "du", "stat", "wc", "file"].contains(&p.name.as_str()));
-            part.iter().any(|w| {
+            let is = |names: &[&str]| program(part).is_some_and(|p| names.contains(&p.name.as_str()));
+            let (names_only, find) = (is(&["ls", "du", "stat", "wc", "file"]), is(&["find"]));
+            part.iter().enumerate().any(|(i, w)| {
+                // `! -path "*/.*"` and `--exclude=.env` leave them out.
+                let before = |n: usize| i.checked_sub(n).map_or("", |j| part[j].as_str());
+                if w.starts_with("--exclude=") || find && before(1).starts_with('-') && matches!(before(2), "!" | "-not") {
+                    return false;
+                }
                 let w = w.trim_start_matches(OPEN);
                 let w = w.split_once('=').map_or(w, |(_, v)| v);
                 files::braces(w).iter().any(|w| self.stands_for_private(w, names_only))
@@ -882,6 +908,16 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn cuts_a_pipeline() {
+        let cut = |cmd: &str| cuts(cmd).into_iter().map(|(a, b)| format!("{a} / {b}")).collect::<Vec<_>>();
+        assert_eq!(cut("ls -l | grep '^a|b' | wc -l"), ["ls -l | grep '^a|b' / wc -l", "ls -l / grep '^a|b' | wc -l"]);
+        assert_eq!(cut("cd /tmp && nc -z a 1 |& grep x"), ["cd /tmp && nc -z a 1 / grep x"]);
+        for none in ["ls", "ls; ls | wc", "a || b", "for f in *; do cat $f; done | wc -l"] {
+            assert!(cuts(none).is_empty(), "{none}");
+        }
+    }
+
     #[test]
     fn everyday_looking_runs_without_a_question() {
         let cases = [
@@ -1223,7 +1259,10 @@ mod tests {
         assert_eq!(set(Mode::Auto, true, true).command("make"), Verdict::Allow, "the sandbox holds it");
         assert!(asks(set(Mode::Auto, false, false).command("make")), "no sandbox, so ask");
         assert!(asks(set(Mode::Full, false, false).command("rm -rf /")), "even full mode asks");
-        for c in ["cat .env", "cat ~/.ssh/id_ed25519", "head ~/.s*/id*", "grep x --file=.env", "cat {a,.env}", "cp .env x"] {
+        for c in [
+            "cat .env", "cat ~/.ssh/id_ed25519", "head ~/.s*/id*", "grep x --file=.env", "cat {a,.env}", "cp .env x",
+            "find . ! -name a -name .env",
+        ] {
             assert!(asks(set(Mode::Auto, true, false).command(c)), "{c}");
             assert!(asks(set(Mode::Full, false, false).command(c)), "{c}");
         }
@@ -1234,7 +1273,10 @@ mod tests {
         }
         let there = Setting { cwd: &work, ..set(Mode::Auto, true, false) };
         assert!(asks(there.command("cat config/*")) && asks(there.command("head */*.key")));
-        for c in ["cat config/*.txt", "cat ./*.py", "ls -l config/*", "git checkout main", "git checkout -b config"] {
+        for c in [
+            "cat config/*.txt", "cat ./*.py", "ls -l config/*", "git checkout main", "git checkout -b config",
+            "find . -name '*.txt' ! -path '*/.*'", "grep -r x --exclude=.env config",
+        ] {
             assert_eq!(there.command(c), Verdict::Allow, "{c}");
         }
         assert!(asks(there.command("git checkout main.py")) && asks(there.command("git checkout HEAD~1 config")));

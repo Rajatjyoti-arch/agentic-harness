@@ -61,6 +61,10 @@ same error comes up. Neither costs model time. `sahayak learned` shows what it k
 **Looking is safe.** Commands that only look run at once, and Linux itself stops them from changing
 anything. Commands that change files run in a sandbox that covers only the folder you are in.
 
+**Nothing found is not the end.** "No open ports" is what a small model says when its command was wrong.
+Sahayak looks which part of a command let nothing through and shows the model what was there. It has
+a port scanner of its own, and an answer that leaves out that a computer didn't respond is sent back.
+
 **What it deletes comes back.** Small models get a pattern wrong now and then, and `rm` says nothing.
 So Sahayak keeps whatever a command deletes or replaces in the folder, tells the model what really
 changed ("removed 3: a.txt, b.txt, c.log"), and `/undo` brings it back.

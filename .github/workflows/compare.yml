@@ -1,16 +1,21 @@
-# Gives the same jobs to Sahayak and to another harness, both on the same runner with the same
-# local model. Takes hours, so it only starts by hand or when this file changes.
+# Gives the same jobs to Sahayak and to other harnesses, on the same kind of runner with the same
+# local model. sahayak/compare/round.json says which. A full round takes hours, so it only starts by
+# hand or when that file changes.
 name: compare
 on:
   workflow_dispatch:
   push:
-    paths: [.github/workflows/compare.yml]
+    paths: [sahayak/compare/round.json]
 
 jobs:
   build:
     runs-on: ubuntu-24.04
+    outputs:
+      round: ${{ steps.round.outputs.list }}
     steps:
       - uses: actions/checkout@v4
+      - id: round
+        run: echo "list=$(jq -c . sahayak/compare/round.json)" >> "$GITHUB_OUTPUT"
       - run: cargo build --locked --release -p sahayak
       - uses: actions/upload-artifact@v4
         with:
@@ -23,28 +28,7 @@ jobs:
     timeout-minutes: 350
     strategy:
       fail-fast: false
-      matrix:
-        harness: [dsh, opencode, codex, claude, antigravity, gemini, hermes]
-        # The first word is a script in sahayak/compare that makes jobs of public tasks. Those were
-        # drawn by lot, and Sahayak was not tried on them before it was finished. The rest are the
-        # jobs that are built into Sahayak.
-        jobs:
-          - count,edit,sum,json,rename,log
-          - ports,page,no-file,dead-site,no-program
-          - intercode 1-35 1-10 3-45 3-35 2-25 2-43 1-31 3-37
-          - intercode 3-34 3-18 3-49 3-51 1-48 2-45 1-36 3-4
-          - intercode 3-27 3-59 2-13 1-28 3-21 1-33 2-6
-          - exercism sum-of-multiples hello-world flatten-array scrabble-score phone-number ocr-numbers
-          - exercism grains reverse-string leap yacht roman-numerals connect
-        minutes: [30]
-        # Eight sessions for every job, so it gets more time for fewer jobs.
-        include:
-          - { harness: harness2, jobs: "count,edit", minutes: 150 }
-          - { harness: harness2, jobs: "sum,json", minutes: 150 }
-          - { harness: harness2, jobs: "rename,log", minutes: 150 }
-          - { harness: harness2, jobs: "ports,page", minutes: 150 }
-          - { harness: harness2, jobs: "no-file,dead-site", minutes: 150 }
-          - { harness: harness2, jobs: "no-program", minutes: 150 }
+      matrix: ${{ fromJSON(needs.build.outputs.round) }}
     env:
       MODEL: qwen3:4b-instruct
       OLLAMA_HOST: 127.0.0.1:11434
@@ -84,25 +68,33 @@ jobs:
           ollama pull "$MODEL" > /dev/null 2>&1
           ollama list
       - name: Install ${{ matrix.harness }}
+        if: matrix.harness != 'sahayak'
         run: sahayak/compare/setup.sh ${{ matrix.harness }}
       - name: Compare
         run: |
+          # "count,edit" are jobs that are built into Sahayak. "intercode 1-35" is a script in
+          # sahayak/compare that makes jobs of public tasks, and which ones.
           set -- ${{ matrix.jobs }}
           if [ $# = 1 ]; then
-            only=(--only "$1")
+            what=(--only "$1")
           else
             sudo mkdir /testbed /system /workspace && sudo chown "$USER" /testbed /system /workspace
             sahayak/compare/setup.sh "$1"
             python3 "sahayak/compare/$1.py" "${@:2}" > jobs.json
-            only=(--jobs jobs.json --others)
+            what=(--jobs jobs.json)
           fi
-          bin/sahayak bench --model "$MODEL" --url "http://$OLLAMA_HOST" --ctx 8192 "${only[@]}" \
-            --minutes ${{ matrix.minutes }} --out result.json \
-            --with ${{ matrix.harness }}="$PWD/sahayak/compare/run.sh ${{ matrix.harness }}"
+          if [ ${{ matrix.harness }} != sahayak ]; then
+            what+=(--others --with ${{ matrix.harness }}="$PWD/sahayak/compare/run.sh ${{ matrix.harness }}")
+          fi
+          bin/sahayak bench --model "$MODEL" --url "http://$OLLAMA_HOST" --ctx 8192 "${what[@]}" \
+            --minutes ${{ matrix.minutes }} --out result.json
       - name: Show the details
         if: always()
         run: |
           cat result.json || true
+          for talk in /tmp/sahayak-bench-*/home/sessions/*/chat.jsonl; do
+            cp "$talk" "talk-$(basename "$(dirname "$talk")").jsonl" || true
+          done
           tail -n 40 ollama.log | cut -c1-300
       - uses: actions/upload-artifact@v4
         if: always()
@@ -110,4 +102,5 @@ jobs:
           name: result-${{ matrix.harness }}-${{ strategy.job-index }}
           path: |
             result.json
+            talk-*.jsonl
             ollama.log
