@@ -87,14 +87,18 @@ impl Agent {
         steps
     }
 
-    /// Whether these calls have been made before, and nothing has changed since. A quick look may
-    /// be worth it, because something may have changed by itself.
+    /// Whether these calls make no difference: they have been made before and nothing has changed
+    /// since, or what they write is there already. A quick look may be worth it, because something
+    /// may have changed by itself.
     pub(super) fn repeats(&self, calls: &[Call], run: &Run) -> bool {
         calls.iter().all(|c| {
             let Ok((name, args)) = self.resolve(&c.name, c.args.clone()) else { return false };
             if name == "write" {
                 let there = std::fs::read_to_string(files::resolve(&self.cwd, &flat(&args["path"]))).unwrap_or_default();
                 return !there.is_empty() && there.trim_end() == flat(&args["content"]).trim_end();
+            }
+            if name == "edit" && args["old"] == args["new"] {
+                return true;
             }
             run.seen.get(&format!("{name} {args}")).is_some_and(|s| !s.quick && s.changes == run.changes && (s.ok || s.tries > 1))
         })
@@ -377,7 +381,7 @@ impl Agent {
                 }
             }
             "write" | "edit" => {
-                let path = files::resolve(&self.cwd, &s("path"));
+                let (path, own) = self.place(&s("path"), name == "write");
                 if self.helper {
                     let mine = self.session.dir.clone();
                     if *self.shared.written.borrow_mut().entry(path.clone()).or_insert(mine.clone()) != mine {
@@ -387,7 +391,8 @@ impl Agent {
                 if path.exists() && !self.spared(std::slice::from_ref(&path)).is_empty() {
                     return failed(format!("not done: the user wants {} left alone", path.display()));
                 }
-                if let Err(e) = self.allowed(self.rule(false, |r| r.change_file(&path)), detail).await {
+                let may = self.rule(false, |r| if own { r.change_here() } else { r.change_file(&path) });
+                if let Err(e) = self.allowed(may, detail).await {
                     return failed(e);
                 }
                 let r = if name == "write" {
@@ -395,7 +400,9 @@ impl Agent {
                 } else {
                     files::edit(&path, &s("old"), &s("new"), args["line"].as_u64(), &mut self.undo)
                 };
-                let r = r.map(|did| did.replacen(&*path.to_string_lossy(), &s("path"), 1));
+                let r = r.map(|did| {
+                    did.replacen(&*path.to_string_lossy(), &s("path"), 1) + if own { self.own_tmp_note() } else { "" }
+                });
                 Did { looks: false, content: false, ..Did::from(r) }
             }
             "web" => self.web(&s("target")).await,
@@ -423,9 +430,48 @@ impl Agent {
         if let Some(text) = self.saved(name) {
             return text;
         }
-        let path = files::resolve(&self.cwd, name);
-        self.allowed(self.rule(false, |r| r.read_file(&path)), detail).await?;
+        let (path, own) = self.place(name, false);
+        if !own {
+            self.allowed(self.rule(false, |r| r.read_file(&path)), detail).await?;
+        }
         files::read_text(&path)
+    }
+
+    /// Whether the user talks about something in /tmp.
+    fn means_real_tmp(&self) -> bool {
+        let there = |p: &Path| p.starts_with("/tmp") && !files::inside(&self.cwd, p);
+        self.last_request.split_whitespace().any(|w| there(Path::new(bare(w))))
+    }
+
+    /// Commands in the sandbox have a /tmp of their own, and small models like to put things there.
+    /// Everything else has to use the same one, or it wouldn't find them.
+    fn own_tmp(&self) -> Option<PathBuf> {
+        let on = {
+            let c = self.shared.cfg.borrow();
+            c.sandbox && c.mode != Mode::Full
+        };
+        (on && exec::sandbox_available() && !self.means_real_tmp()).then(|| self.session.dir.join("tmp"))
+    }
+
+    /// Where a file is that the model names, and whether that is in its own /tmp.
+    fn place(&self, name: &str, new: bool) -> (PathBuf, bool) {
+        let path = files::resolve(&self.cwd, name);
+        if let Ok(rest) = path.strip_prefix("/tmp")
+            && !files::inside(&self.cwd, &path)
+            && let Some(tmp) = self.own_tmp()
+            && let own = tmp.join(rest)
+            && files::inside(&tmp, &own)
+            && (new || own.exists())
+        {
+            return (own, true);
+        }
+        (path, false)
+    }
+
+    /// Said once, so that nobody is told to look there.
+    fn own_tmp_note(&self) -> &'static str {
+        const NOTE: &str = "\n[only you can see this /tmp. What the user should get belongs into the working folder]";
+        if self.msgs.iter().any(|m| m.text().contains(NOTE)) { "" } else { NOTE }
     }
 
     /// The text behind a name like "r3", a result, or "log1", a program in the background.
@@ -524,7 +570,8 @@ impl Agent {
             let fenced = c.sandbox && (c.mode != Mode::Full || matches!(risk, Risk::Deletes(_)));
             (c.command_minutes, c.sandbox_network, fenced, trusted)
         };
-        let boxed = fenced && exec::sandbox_available();
+        let tmp = command.contains("/tmp");
+        let boxed = fenced && exec::sandbox_available() && !(tmp && risk != Risk::Reads && self.means_real_tmp());
         let background = policy::in_background(command);
         // Another agent may be at work in the same folder, and a program in the background goes on.
         let keep = risk != Risk::Reads && !self.helper && !background;
@@ -539,8 +586,12 @@ impl Agent {
             // The user may have changed something while thinking about it.
             before = look(self);
         }
+        let own = self.own_tmp().filter(|_| tmp);
+        let own_tmp = if own.is_some() && risk != Risk::Reads { self.own_tmp_note() } else { "" };
         let tmp = self.session.dir.join("tmp");
         let fence = match &risk {
+            // Only the sandbox shows what is in there.
+            Risk::Reads if !asked && own.is_some_and(|own| names_one_of(command, &own)) => Fence::Folder { tmp, network: false },
             // Asked about reading, the user has allowed to show what the fence would hide.
             Risk::Reads if fenced && !asked => Fence::Look { tmp },
             // Without network after reading web text: it may have asked to send something out.
@@ -628,6 +679,12 @@ impl Agent {
         {
             text.push_str(&format!("\n{more}"));
         }
+        if ok {
+            text.push_str(own_tmp);
+        }
+        if let Some(why) = files::split_name(&self.works_in(command), &result) {
+            text.push_str(&format!("\n{why}"));
+        }
         if alone {
             text.push_str("\n[the sandbox hides all other programs. To see them, list them in a command that does nothing else]");
         }
@@ -681,14 +738,15 @@ impl Agent {
 
     /// What there is in subfolders that a command doesn't see.
     fn left_out(&self, command: &str) -> Option<String> {
-        let mut at = self.cwd.clone();
-        policy::parts(command).iter().find_map(|words| {
-            if words.first().is_some_and(|w| w == "cd") {
-                at = files::resolve(&at, words.get(1).map_or("~", String::as_str));
-                return None;
-            }
-            files::left_out(&at, words)
-        })
+        let at = self.works_in(command);
+        policy::parts(command).iter().find_map(|words| files::left_out(&at, words))
+    }
+
+    /// The folder that a command changes to.
+    fn works_in(&self, command: &str) -> PathBuf {
+        let parts = policy::parts(command);
+        let changes = parts.iter().filter(|p| p[0] == "cd");
+        changes.fold(self.cwd.clone(), |at, p| files::resolve(&at, p.get(1).map_or("~", String::as_str)))
     }
 
     /// Which part of a pipeline let nothing through, and what it got. Small models take an empty
@@ -697,7 +755,7 @@ impl Agent {
         let cuts = policy::cuts(command);
         for (before, after) in cuts.into_iter().filter(|(before, _)| policy::risk(before) == Risk::Reads) {
             let out = self.look(&before).await;
-            if !out.nothing && out.ok() {
+            if !out.nothing && matches!(out.end, End::Exited(_)) {
                 let filter = policy::cuts(&after).pop().map_or(after, |(first, _)| first);
                 let lines: Vec<&str> = out.text.lines().filter(|l| !l.trim().is_empty()).collect();
                 let few = lines.len() < 7 && lines.iter().map(|l| l.len()).sum::<usize>() < 700;
@@ -878,6 +936,18 @@ impl Agent {
         }
         Did { looks, ..Did::from(r) }
     }
+}
+
+/// Whether a command names something that is in this folder, which it knows as /tmp.
+fn names_one_of(command: &str, tmp: &Path) -> bool {
+    let there = std::fs::read_dir(tmp).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned());
+    let there: Vec<String> = there.collect();
+    command.split(|c: char| c.is_whitespace() || "'\"`;|&<>()=".contains(c)).any(|word| {
+        let Some(rest) = word.strip_prefix("/tmp").filter(|r| r.is_empty() || r.starts_with('/')) else { return false };
+        let name = rest.trim_start_matches('/').split('/').next().unwrap_or("");
+        let fixed = name.split(['*', '?', '[', '{', '$']).next().unwrap_or("");
+        there.iter().any(|t| if name.is_empty() || fixed != name { t.starts_with(fixed) } else { t == name })
+    })
 }
 
 /// All values of a call as plain text, without JSON quoting.

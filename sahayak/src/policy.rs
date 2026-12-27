@@ -877,9 +877,15 @@ impl Setting<'_> {
         if !files::inside(self.cwd, path) {
             return ask("this file is outside the working folder");
         }
+        self.change_here()
+    }
+
+    /// For files in the working folder, and in the /tmp that the sandbox has.
+    pub fn change_here(&self) -> Verdict {
         match self.mode {
-            Mode::Auto => Verdict::Allow,
-            _ => self.known("write:inside", ""),
+            Mode::Read => Verdict::Deny("read-only mode".into()),
+            Mode::Auto | Mode::Full => Verdict::Allow,
+            Mode::Ask => self.known("write:inside", ""),
         }
     }
 

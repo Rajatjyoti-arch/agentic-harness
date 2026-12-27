@@ -582,10 +582,16 @@ pub fn left_out(cwd: &Path, words: &[String]) -> Option<String> {
     let skipped = |rel: &str| rel.split('/').any(|part| part.starts_with('.') || SKIP.contains(&part));
     let Some(pattern) = words.iter().find(named) else {
         let (flags, folders): (Vec<&String>, Vec<&String>) = words.get(1..)?.iter().partition(|w| w.starts_with('-'));
-        if words[0] != "ls" || flags.iter().any(|f| f.contains('d')) || folders.len() > 1 {
-            return None;
-        }
-        let root = real(&resolve(cwd, folders.first().map_or(".", |f| f.as_str())))?;
+        let (what, folder) = match words[0].as_str() {
+            "ls" if flags.iter().any(|f| f.contains('d')) || folders.len() > 1 => return None,
+            "ls" => ("ls", folders.first().map_or(".", |f| f.as_str())),
+            "du" | "rm" | "mv" | "tar" | "git" => return None,
+            // `for f in a/*` sees no more than `ls a`.
+            _ => folders
+                .iter()
+                .find_map(|w| Some((w.as_str(), w.strip_suffix('*').filter(|f| f.is_empty() || f.ends_with('/'))?)))?,
+        };
+        let root = real(&resolve(cwd, folder))?;
         let mut inside: BTreeMap<String, usize> = BTreeMap::new();
         for (path, _) in much(&root)?.iter().filter(|(_, m)| !m.is_dir()) {
             let rel = path.strip_prefix(&root).unwrap_or(path).to_string_lossy().replace('\\', "/");
@@ -595,7 +601,7 @@ pub fn left_out(cwd: &Path, words: &[String]) -> Option<String> {
         }
         let list: Vec<String> = inside.iter().take(8).map(|(top, n)| format!("{top}/ ({n})")).collect();
         return (!list.is_empty())
-            .then(|| format!("[ls leaves out {} more files inside {}]", inside.values().sum::<usize>(), list.join(", ")));
+            .then(|| format!("[{what} leaves out {} more files inside {}]", inside.values().sum::<usize>(), list.join(", ")));
     };
     // The folder is what comes before the first part with a `*`.
     let start = pattern[..pattern.find('*')?].rfind('/').map_or(0, |i| i + 1);
@@ -611,6 +617,23 @@ pub fn left_out(cwd: &Path, words: &[String]) -> Option<String> {
         .collect();
     let shown = more[..more.len().min(5)].join(", ");
     (!more.is_empty()).then(|| format!("[{pattern} leaves out {} more with such a name: {shown}]", more.len()))
+}
+
+/// `xargs` and `$(...)` take "my file.txt" for two names, and what comes out is hard to understand.
+/// Finds the real one behind "my: No such file or directory".
+pub fn split_name(cwd: &Path, out: &str) -> Option<String> {
+    let failed = out.lines().filter_map(|l| l.split_once(": No such file or directory").map(|(before, _)| before));
+    failed.take(20).find_map(|l| {
+        // "ls: cannot access 'my'", "cat: my"
+        let name = l.split('\'').nth(1).or(l.rsplit(": ").next())?;
+        let path = resolve(cwd, name);
+        let start = format!("{} ", path.file_name()?.to_str()?);
+        let there = path.parent()?.read_dir().ok()?.flatten().map(|e| e.file_name().to_string_lossy().into_owned());
+        let whole = there.into_iter().find(|n| n.starts_with(&start))?;
+        Some(format!(
+            "[\"{whole}\" has a blank in its name and was taken for several files. This copes with it: find ... -exec COMMAND {{}} +]"
+        ))
+    })
 }
 
 /// "*.{txt,md}" means "*.txt" or "*.md".
@@ -646,6 +669,21 @@ mod tests {
     }
 
     #[test]
+    fn a_name_with_a_blank_is_one_name() {
+        let d = std::env::temp_dir().join(format!("sahayak-blank-{}", crate::sys::new_id()));
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        std::fs::write(d.join("sub/my file.txt"), "").unwrap();
+        for said in ["ls: cannot access './sub/my': No such file or directory", "cat: sub/my: No such file or directory"] {
+            let out = format!("fine\n{said}\ncat: file.txt: No such file or directory");
+            assert!(split_name(&d, &out).unwrap().starts_with("[\"my file.txt\" has a blank"), "{said}");
+        }
+        for other in ["cat: my: No such file or directory", "cat: sub/m: No such file or directory", "sub/my"] {
+            assert_eq!(split_name(&d, other), None, "{other}");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
     fn says_what_a_pattern_leaves_out() {
         let d = dir();
         for f in ["a.php", "sub/b.php", "sub/deep/c.php", "sub/d.txt", ".git/e.php", "node_modules/x/f.php"] {
@@ -663,6 +701,9 @@ mod tests {
         );
         assert_eq!(ask("ls -la"), "[ls leaves out 3 more files inside sub/ (3)]");
         assert_eq!(ask("ls sub"), "[ls leaves out 1 more files inside deep/ (1)]");
+        assert_eq!(ask("wc -l *"), "[* leaves out 3 more files inside sub/ (3)]");
+        assert_eq!(ask("for f in sub/*"), "[sub/* leaves out 1 more files inside deep/ (1)]");
+        assert_eq!((ask("du -s *"), ask("cp -r * x"), ask("grep .* a.php"), ask("echo 2 3")), Default::default());
         for fine in [
             "find . -name *.php", "grep -rn x *.php", "ls -R *.php", "ls sub/deep/*.php", "ls *", "ls -R", "ls sub/deep",
             "ls -d sub", "awk $1*$2", "du",

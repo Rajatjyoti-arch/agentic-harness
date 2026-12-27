@@ -231,6 +231,10 @@ more dangerous class.
   `/tmp`. The hooks and settings of every git repository in it stay read-only and can't be moved
   away, or a later `git` command would run what was put there outside. Without Bubblewrap, `auto`
   asks.
+- **`/tmp`**: small models like to put things there. All tools use the private one, so a file that one
+  command wrote is there for the next and for `read`. The model is told that nobody else sees it. If the
+  request itself names something in `/tmp`, the real one is meant. It is outside the folder, so
+  changing it needs a yes.
 - Keys, browser profiles, mail and shell history can't be read without a yes, in any mode.
 - MCP tools ask, unless they say that they only read or are listed under `"allow"`.
 - "Always" remembers one program or tool, never a whole line.

@@ -351,11 +351,51 @@ fn a_model_that_goes_in_circles_is_stopped() {
     });
 }
 
+#[cfg(unix)] // for its commands
+#[test]
+fn all_tools_share_one_tmp() {
+    on(async {
+        if !exec::sandbox_available() {
+            eprintln!("skipped: no sandbox here");
+            return;
+        }
+        let a = format!("/tmp/{}", sys::new_id());
+        let script = vec![
+            run(&format!("echo one > {a}")),
+            run(&format!("cat {a}*")),
+            call("read", json!({"path": a})),
+            call("edit", json!({"path": a, "old": "one", "new": "two"})),
+            call("write", json!({"path": format!("{a}.b"), "content": "three"})),
+            run(&format!("cat {a} {a}.b > both.txt")),
+            say("both.txt has two lines."),
+        ];
+        let w = World::new(Mode::Auto, 8192, script).await;
+        let t = w.agent().turn("put the words together in both.txt").await.unwrap();
+        assert!(clean(&t), "{:?}", t.problems);
+        assert_eq!(std::fs::read_to_string(w.dir.join("both.txt")).unwrap(), "two\nthree");
+        let all = Value::from(w.msgs(6)).to_string();
+        assert_eq!((all.matches("only you can see this /tmp").count(), std::path::Path::new(&a).exists()), (1, false), "{all}");
+        // What the user calls /tmp is the real one, and outside of the folder.
+        for step in [run(&format!("echo one > {a}")), call("write", json!({"path": a, "content": "one"}))] {
+            let w = World::new(Mode::Auto, 8192, vec![step, say("It needs a yes.")]).await;
+            w.agent().turn(&format!("write one into {a}")).await.unwrap();
+            assert!(w.msgs(1).last().unwrap()["content"].as_str().unwrap().contains("needs a yes from the user"));
+        }
+        std::fs::write(&a, "real").unwrap();
+        let script = vec![run(&format!("cat {a}")), say("It says real.")];
+        let w = World::new(Mode::Auto, 8192, script).await;
+        w.agent().turn(&format!("what is in {a}?")).await.unwrap();
+        assert_eq!(w.msgs(1).last().unwrap()["content"], "real");
+        std::fs::remove_file(&a).unwrap();
+    });
+}
+
 #[test]
 fn copies_stay_out_of_the_conversation() {
     on(async {
         let write = |text: &str| call("write", json!({"path": "a.txt", "content": text}));
-        let script = vec![write("one"), write("one"), write("one"), write("two"), say("a.txt says two.")];
+        let same = call("edit", json!({"path": "a.txt", "old": "one", "new": "one"}));
+        let script = vec![write("one"), write("one"), same, write("two"), say("a.txt says two.")];
         let w = World::new(Mode::Auto, 8192, script).await;
         let t = w.agent().turn("write a.txt until it says two").await.unwrap();
         assert!(clean(&t) && t.calls == 5 && t.receipts.len() == 2, "{:?}", t.problems);
@@ -513,10 +553,12 @@ fn says_why_there_is_nothing_and_what_was_left_out() {
 fn explains_what_a_result_does_not_show() {
     on(async {
         let long = "ab ".repeat(1000);
-        let files = [("a.log", "Error: disk\nok"), ("sub/b.log", "ok"), ("long.txt", &long)];
+        let files = [("a.log", "Error: disk\nok"), ("sub/b.log", "ok"), ("long.txt", &long), ("a blank", "")];
         for (command, hint) in [
             ("cat long.txt | grep '^x'", "It got 1 line(s), such as: ab ab "),
             ("seq 20 | grep '^x'", "It got 20 line(s), such as: 2 | 11 | 20]"),
+            ("cat a.log none | grep '^x'", "[`grep '^x'` let nothing through. It got "),
+            ("ls | grep blank | xargs cat", "[\"a blank\" has a blank in its name"),
             ("find . -name '*.log' -exec ls -l {} \\; | grep '^[0-9]'", "[`grep '^[0-9]'` let nothing through. It got 2 line(s)"),
             ("cat a.log | grep '^x' | xargs -I {} sh -c 'echo {}'", "[`grep '^x'` let nothing through. It got 2 line(s)"),
             ("for f in *.log; do echo \"$(wc -l < $f)\"; done", "[*.log leaves out 1 more with such a name: sub/b.log]"),
@@ -525,7 +567,8 @@ fn explains_what_a_result_does_not_show() {
         ] {
             let w = World::new(Mode::Auto, 8192, vec![run(command), say("Done.")]).await.with(&files);
             w.agent().turn("look at the logs").await.unwrap();
-            assert!(w.last().contains(hint), "{command}: {}", w.last());
+            let result = w.msgs(1).last().unwrap()["content"].as_str().unwrap().to_string();
+            assert!(result.contains(hint), "{command}: {result}");
         }
         // Exactly what was asked for needs no second opinion.
         let w = World::new(Mode::Auto, 8192, vec![run("grep -c Error a.log"), say("1")]).await.with(&files);
