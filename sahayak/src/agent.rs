@@ -222,6 +222,8 @@ struct Run {
     first: bool,
     /// What failed when tests last ran.
     failures: Option<String>,
+    /// The last of these that shows what the tests expect.
+    telling: Option<String>,
     /// How it was before the first change.
     start: Option<Start>,
     /// How often the tests have failed since then. A change without effect counts twice.

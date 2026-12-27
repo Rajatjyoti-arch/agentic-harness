@@ -242,7 +242,7 @@ impl Agent {
         self.known = self.msgs.iter().zip(&start.msgs).take_while(|(a, b)| a == b).count().min(self.known);
         (self.msgs, self.earlier, self.steps) = (start.msgs, start.earlier, start.steps);
         let last = || run.proofs.last().map_or(String::new(), |p| clip(&p.out, 1500, p.n, ""));
-        let failures = run.failures.clone().unwrap_or_else(last);
+        let failures = run.telling.clone().or(run.failures.clone()).unwrap_or_else(last);
         self.push(Msg::automatic(format!("{UNDONE}, because its tests failed like this:\n{failures}\nNow do it right.")));
         // What was undone is no proof for the answer. The tests did fail, though.
         let tests = run.proofs.iter().rposition(|p| p.test).map(|i| (run.done.remove(i), run.proofs.remove(i)));
@@ -395,6 +395,10 @@ impl Agent {
             if did.ok {
                 (run.start, run.failed) = (None, 0);
             }
+            // That something can't be read says nothing about what it should do.
+            if failures.as_ref().is_some_and(|f| !f.contains("SyntaxError") && !f.contains("IndentationError")) {
+                run.telling.clone_from(&failures);
+            }
             run.failures = failures;
         }
         run.done.push((name.to_string(), args, tainted));
@@ -525,11 +529,21 @@ impl Agent {
                 if let Err(e) = self.allowed(may, detail).await {
                     return failed(e);
                 }
-                let r = if name == "write" {
+                // A mistake that was there before is for the user to know, and maybe to keep.
+                let own_text = name == "write" || files::broken(&path).is_none();
+                let mut r = if name == "write" {
                     files::write(&path, &s("content"), &mut self.undo)
                 } else {
                     files::edit(&path, &s("old"), &s("new"), args["line"].as_u64(), &mut self.undo)
                 };
+                if let Ok(did) = &mut r
+                    && let Some(at) = did.find(files::SYNTAX)
+                    && own_text
+                    && !verify::wants_mistakes(&self.last_request)
+                    && let Some(how) = files::mend(&path)
+                {
+                    did.replace_range(at.., &how);
+                }
                 let note = if own { self.own_tmp_note() } else { None };
                 let r = r.map(|did| {
                     did.replacen(&*path.to_string_lossy(), &s("path"), 1) + &note.map_or(String::new(), |n| format!("\n{n}"))

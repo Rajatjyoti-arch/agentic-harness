@@ -343,6 +343,12 @@ pub fn real_lines(text: &str) -> Option<String> {
     typed_breaks(text).filter(|(_, breaks)| *breaks > 1).map(|(lines, _)| lines)
 }
 
+/// The same for a file of which only some lines arrived like that.
+pub fn real_breaks(text: &str) -> String {
+    let real = |l: &str| typed_breaks(l).filter(|(_, breaks)| *breaks > 0).map_or(l.to_string(), |(lines, _)| lines);
+    text.split('\n').map(real).collect::<Vec<_>>().join("\n")
+}
+
 /// Whether a line of a text has `\n` in it where a new line may be meant.
 pub fn has_typed_breaks(text: &str) -> bool {
     text.lines().any(|l| typed_breaks(l).is_some_and(|(_, breaks)| breaks > 0))
@@ -380,8 +386,11 @@ fn typed_breaks(text: &str) -> Option<(String, usize)> {
             }
         }
     }
-    // Those in C:\new;D:\new are folders.
-    let drive = c.windows(4).any(|w| w[0].is_ascii_alphabetic() && w[1] == ':' && w[2] == '\\' && w[3].is_alphanumeric());
+    // Those in C:\new;D:\new are folders. The ones in `else:\n` and `if x:\n    y` are not.
+    let drive = (0..c.len()).any(|i| {
+        let alnum = |at: usize| c.get(at).is_some_and(|c| c.is_alphanumeric());
+        c[i].is_ascii_alphabetic() && c[i + 1..].starts_with(&[':', '\\']) && alnum(i + 4) && (i == 0 || !alnum(i - 1))
+    });
     (!drive).then_some((out, breaks))
 }
 
@@ -695,6 +704,8 @@ y = z
         let wrote = r#"def f(x):\n    # don't\n    print("a\nb", 'c')\n\treturn x\n"#;
         assert!(has_typed_breaks("a\\nb") && has_typed_breaks("one\ntwo\\nthree") && !has_typed_breaks("print(\"a\\nb\")"));
         assert_eq!(real_lines(wrote).unwrap(), "def f(x):\n    # don't\n    print(\"a\\nb\", 'c')\n\treturn x\n");
+        let class = r"class A:\n    def f(self, x):\n        if x:\n            return x\n        else:\n            return 0\n";
+        assert_eq!(real_lines(class).unwrap().lines().count(), 6);
         for fine in [r#"printf "a\nb\n""#, "a\nb \\n c", "one line", r"C:\new", r"set PATH=%PATH%;C:\nodejs;C:\nginx"] {
             assert_eq!(real_lines(fine), None, "{fine}");
         }

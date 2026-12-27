@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::Metadata;
+use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -440,6 +441,8 @@ fn json(path: &Path) -> Option<Result<(), String>> {
     (!comments).then(|| Err(format!("not valid JSON: {why}")))
 }
 
+pub const SYNTAX: &str = "[a syntax error in it:";
+
 /// Why the program that a file is for can't read it.
 pub fn broken(path: &Path) -> Option<String> {
     let (program, args): (&str, &[&str]) = match path.extension()?.to_str()? {
@@ -458,7 +461,61 @@ pub fn broken(path: &Path) -> Option<String> {
         return None;
     }
     let lines: Vec<&str> = said.lines().filter(|l| !l.trim().is_empty() && !l.starts_with("Node.js")).collect();
-    Some(format!("a syntax error in it:\n{}", lines[lines.len().saturating_sub(4)..].join("\n")))
+    Some(format!("{}\n{}", &SYNTAX[1..], lines[lines.len().saturating_sub(4)..].join("\n")))
+}
+
+/// Prints a program with up to three brackets or colons put right, if Python can read it then.
+const MEND: &str = r#"
+import ast, re, sys
+closing = {'(': ')', '[': ']', '{': '}'}
+lines = sys.stdin.buffer.read().decode().split('\n')
+did = []
+for _ in range(4):
+    try:
+        ast.parse('\n'.join(lines))
+    except SyntaxError as e:
+        n, at, msg = e.lineno, e.offset - 1, e.msg
+    else:
+        sys.stdout.buffer.write('\n'.join(lines).encode())
+        sys.exit('; '.join(did))
+    line, which = lines[n - 1], re.findall("'(.)'", msg)
+    end = len(line.rstrip().rstrip(':'))
+    if msg.startswith('unmatched'):
+        lines[n - 1] = line[:at] + line[at + 1:]
+        did.append(f'line {n} had one {which[0]} too many')
+    elif 'does not match' in msg:
+        lines[n - 1] = line[:at] + closing[which[1]] + line[at + 1:]
+        did.append(f'line {n} had {which[0]} instead of {closing[which[1]]}')
+    elif 'never closed' in msg:
+        lines[n - 1] = line[:end] + closing[which[0]] + line[end:]
+        did.append(f'line {n} had no {closing[which[0]]} at its end')
+    elif msg == "expected ':'":
+        lines[n - 1] = line[:at] + ':' + line[at:]
+        did.append(f'line {n} had no :')
+    else:
+        sys.exit()
+"#;
+
+/// Puts wrong brackets and typed `\n` in a Python file right, which small models have trouble with, and
+/// says what it did.
+pub fn mend(path: &Path) -> Option<String> {
+    let python = crate::sys::which("python3").filter(|_| path.extension().is_some_and(|e| e == "py"))?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let real = crate::repair::real_breaks(&text);
+    let (right, did) = [&text, &real].into_iter().find_map(|text| {
+        let mut mend = std::process::Command::new(&python);
+        mend.args(["-I", "-W", "ignore", "-c", MEND]);
+        let piped = std::process::Stdio::piped;
+        let mut mend = mend.stdin(piped()).stdout(piped()).stderr(piped()).spawn().ok()?;
+        mend.stdin.take()?.write_all(text.as_bytes()).ok()?;
+        let out = mend.wait_with_output().ok()?;
+        (!out.stdout.is_empty()).then(|| (out.stdout, String::from_utf8_lossy(&out.stderr).trim().to_string()))
+    })?;
+    put(path, &right).ok()?;
+    let breaks = (right.iter().filter(|b| **b == b'\n').count() > text.matches('\n').count())
+        .then(|| r"it had \n typed in place of line breaks".to_string());
+    let did: Vec<String> = breaks.into_iter().chain((!did.is_empty()).then_some(did)).collect();
+    Some(format!("[Python could not read it, so this was put right: {}]", did.join("; ")))
 }
 
 /// What would close all quotes and brackets that are still open at the end of a JSON text.
@@ -902,6 +959,45 @@ mod tests {
             assert!(!inside(&work, &work.join("link/x.txt")));
             std::os::unix::fs::symlink(d.join("nowhere"), work.join("dangling")).unwrap();
             assert!(!inside(&work, &work.join("dangling")));
+        }
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn puts_wrong_brackets_right() {
+        if crate::sys::which("python3").is_none() {
+            return;
+        }
+        let d = dir();
+        let file = d.join("a.py");
+        let mended = |text: &str| {
+            std::fs::write(&file, text).unwrap();
+            let said = mend(&file).unwrap_or_default();
+            (std::fs::read_to_string(&file).unwrap(), said)
+        };
+        // All of these were written by a small model.
+        let (now, said) = mended("a = 1\nif a:\n    a = f\"for {a}.\")\nelse:\n    a = f\"want {a}.\")\n");
+        assert_eq!(now, "a = 1\nif a:\n    a = f\"for {a}.\"\nelse:\n    a = f\"want {a}.\"\n");
+        assert_eq!(
+            said,
+            "[Python could not read it, so this was put right: line 3 had one ) too many; line 5 had one ) too many]"
+        );
+        for (wrong, right, said) in [
+            ("a = \"\\n\".join(b}", "a = \"\\n\".join(b)", "line 1 had } instead of )"),
+            ("a = b + c(d=e\r\n", "a = b + c(d=e)\r\n", "line 1 had no ) at its end"),
+            ("def f(a, b:\n    d()\n", "def f(a, b):\n    d()\n", "line 1 had no ) at its end"),
+            ("if a in \"[{(\"\n    b()\n", "if a in \"[{(\":\n    b()\n", "line 1 had no :"),
+            (
+                "class A:\\n\n    def b(self):\\n        # don't\\n        return [\\n            \"\\n\", 'c')\\n",
+                "class A:\n\n    def b(self):\n        # don't\n        return [\n            \"\\n\", 'c']\n",
+                "it had \\n typed in place of line breaks",
+            ),
+        ] {
+            let (now, how) = mended(wrong);
+            assert!(now == right && how.contains(said), "{now} {how}");
+        }
+        for text in ["a = 1 +\n", "a = 'b\n", "a = ((((((((1\n", "print \"Python 2\"\n", "a = 1)  # \u{e9}\nb = = 2\n"] {
+            assert_eq!(mended(text), (text.to_string(), String::new()));
         }
         std::fs::remove_dir_all(d).unwrap();
     }

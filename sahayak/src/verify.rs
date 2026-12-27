@@ -136,7 +136,20 @@ const ACTIONS: &[&str] = &[
 /// As the first word, these ask for something to be done, whatever follows.
 const ORDERS: &[&str] = &[
     "install", "uninstall", "scan", "run", "delete", "rename", "download", "kill", "restart", "execute", "launch", "visit",
-    "browse", "clone", "commit", "ping", "compile",
+    "browse", "clone", "commit", "ping", "compile", "reboot", "shutdown",
+];
+/// These do if a file or something else on this computer follows.
+const ORDERS_HERE: &[&str] = &[
+    "back", "set", "turn", "shut", "lock", "unlock", "hide", "undo", "revert", "organize", "organise", "tidy", "free", "tail",
+    "watch", "lint", "encrypt", "decrypt", "refactor", "format", "mount", "unmount", "eject", "connect", "disconnect",
+    "translate", "proofread", "shorten", "improve", "review", "describe", "explain",
+];
+const DEVICES: &[&str] = &["volume", "brightness", "bluetooth", "screen", "usb", "space", "internet", "commit"];
+/// Nobody can answer these from memory.
+const ONLY_HERE: &[&str] = &[
+    "the readme", "last commit", "in the log", "in my log", "the most memory", "the most ram", "the most cpu", "so much space",
+    "space is left", " in use", "logged in", "where is my ", "where's my ", "where are my ", "where did i ", "find my ",
+    "connected to the ", "access to the internet", "search the web", "look up ",
 ];
 
 /// Requests with these words want something on the computer to be different afterwards.
@@ -159,7 +172,7 @@ const LOCAL: &[&str] = &[
     "database", "mcp", "command", "terminal", "config", "spreadsheet", "csv", "excel", "pdf", "document", "documents", "ip",
     "host", "kernel", "battery", "uptime", "username", "screenshot", "download", "downloads", "desktop", "instance", "container",
     "docker", "project", "photos", "images", "drive", "users", "gateway", "commits", "branch", "app", "apps", "version",
-    "backup", "backups",
+    "backup", "backups", "containers", "programs",
 ];
 
 /// Words that make a question about this computer instead of computers in general.
@@ -176,7 +189,7 @@ const QUESTION: &[&str] = &[
 /// These ask for an explanation, which needs no tool.
 const HOW_TO: &[&str] = &[
     "how do i", "how do you", "how to", "how can i", "how would", "how should", "should i", "define ", "teach me",
-    "what do you think", "what can you do", "who are you",
+    "what do you think", "what can you do", "who are you", "why should", "when should", "what should", "what can i",
 ];
 
 /// These do too, unless they are about something here.
@@ -584,20 +597,35 @@ pub fn needs_action(request: &str) -> bool {
     }
     let words = words(low);
     let has = |list: &[&str]| words.iter().any(|w| list.contains(w));
+    let first = |list: &[&str]| words.first().is_some_and(|w| list.contains(w));
+    let last = |list: &[&str]| words.last().is_some_and(|w| list.contains(w));
     let asks = |i: usize| words.get(i).is_some_and(|w| QUESTION.contains(w));
     let question = asks(0) || low.starts_with("tell me ") && asks(2);
     let target = scan::facts(request).iter().any(|f| matches!(f.kind, Kind::Ip | Kind::Url | Kind::Path | Kind::Host));
+    if !target && ONLY_HERE.iter().any(|p| low.contains(p)) {
+        return true;
+    }
+    // "Explain this code: ..." has all that it takes in it.
+    let brings = |sep: &str| low.split_once(sep).is_some_and(|(_, text)| text.split_whitespace().count() > 1);
+    let itself =
+        first(&["explain", "summarize", "summarise", "review", "translate", "improve", "describe", "analyze", "analyse"])
+            && (brings(": ") || brings("\n"));
     if !target
-        && (has(&["poem", "story", "joke", "essay", "haiku", "song"])
+        && (itself
+            || has(&["poem", "story", "joke", "essay", "haiku", "song"])
             || EXPLAIN.iter().any(|p| low.starts_with(p)) && !has(&["my", "this", "here", "these", "our"]))
     {
         return false;
     }
-    let here = target || has(HERE) || low.starts_with("how m") || asks_which(request);
-    // The last two ask for what nobody can know from memory.
-    words.first().is_some_and(|w| ORDERS.contains(w))
+    let state = &["running", "installed", "listening", "mounted"];
+    let switched = first(&["is", "are"]) && last(&["on", "off", "up", "down", "online", "offline"]);
+    let here = target || has(HERE) || low.starts_with("how m") || asks_which(request) || switched;
+    let ordered = || sentences(request).into_iter().any(|s| order(s, ORDERS_HERE).is_some());
+    // The last ones ask for what nobody can know from memory.
+    first(ORDERS)
         || (target || has(LOCAL)) && if question { here } else { has(ACTIONS) }
-        || question && (has(&["latest", "currently", "today", "now"]) || low.starts_with("what time"))
+        || (target || has(LOCAL) || has(DEVICES)) && (ordered() || switched)
+        || question && (has(&["latest", "currently", "today", "now", "yesterday"]) || low.starts_with("what time") || last(state))
         || has(&["price", "weather", "news"])
 }
 
@@ -807,6 +835,15 @@ fn announces(prose: &str) -> Option<String> {
     let begins = ["i'll ", "i will "].iter().any(|p| low.starts_with(p)) && !promise;
     let plans = !talks && (begins || plan.iter().any(|p| low.contains(p)));
     (plans && !offers && !low.contains("let me know") && !low.ends_with('?')).then(|| one_line(last, 120))
+}
+
+/// Whether a file is to have a mistake in it, for example to try out a program that finds them.
+pub fn wants_mistakes(request: &str) -> bool {
+    let low = request.to_lowercase();
+    let words = words(&low);
+    let has = |these: &[&str]| these.iter().any(|w| words.contains(w));
+    has(&["error", "errors", "mistake", "mistakes", "bug", "bugs", "broken", "invalid", "wrong"])
+        && !has(&["fix", "repair", "correct", "debug", "solve", "without", "no"])
 }
 
 pub fn asks_how_many(request: &str) -> bool {
@@ -2057,6 +2094,37 @@ mod tests {
         for (answer, right) in [("Their average age is 29.", true), ("Their average age is 38.", false)] {
             let p = check("what is the average age of the people in Berlin?", answer, &[looked("people.csv", people)], "");
             assert_eq!(p.is_empty(), right, "{answer}");
+        }
+    }
+
+    #[test]
+    fn knows_what_nobody_can_answer_from_memory() {
+        for request in [
+            "What does the readme file say?", "Explain the code in this project", "Explain what main.py does",
+            "Back up this folder", "Do I have python installed?", "Am I connected to the internet?",
+            "Which program uses the most memory?", "Is ssh running?", "Is the server up?", "Where is my resume?",
+            "Turn off the wifi", "Set the volume to 50%", "What changed in the last commit?", "Any errors in the log?",
+            "Search the web for cheap flights", "Update all programs",
+        ] {
+            assert!(needs_action(request), "{request}");
+        }
+        for request in [
+            "What can you do?",
+            "Explain how a hash map works",
+            "Explain this code: for i in range(3): print(i)",
+            "Summarize this document:\nThe numbers went up by five percent.",
+            "What is the command to list files?",
+            "What is the volume of a sphere?",
+            "How many stars are in space?",
+            "Is running healthy?",
+            "What's up?",
+            "Why should I back up my files?",
+            "Turn this sentence into a question: You like tea.",
+            "I finally set up my computer",
+            "Is vue.js better than react?",
+            "Are you sure?",
+        ] {
+            assert!(!needs_action(request), "{request}");
         }
     }
 

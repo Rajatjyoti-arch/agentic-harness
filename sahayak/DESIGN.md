@@ -131,9 +131,15 @@ Each of these answers a failure that was seen with a 4B model:
 - When it copies code out of a file, a 4B model garbles short texts such as `", "`, `","` and `"</"`, because it
   writes them inside of JSON, where they look like the end of a text: `split(",")` comes back as `split("|")`. If
   the line is otherwise as it was, it is put right. Next to the right line, one like it is new and stays.
-- A file that arrives as one long line with `\n` in it gets its line breaks. A file with a syntax error
+- A file that arrives as one long line with `\n` in it gets its line breaks, and so does a Python file with some of
+  each. That happened in one of twelve files. A file with a syntax error
   (Python, JSON, shell, JavaScript) is saved, but the result says where the error is. If functions that
   were in it are gone, they are named.
+- One in ten Python files that a 4B model wrote for the exercises could not be read. If it isn't the line breaks, it
+  is mostly a bracket: one too many, none at the end, or the wrong kind. It often makes the same slip again when it is asked to
+  correct it. Python says which one it is, so up to three of them (or a missing `:`) are put right at once if the
+  whole file can be read then. The result says which lines had them. A mistake that was there before an `edit` stays,
+  and so does one that the user has asked for.
 - A file that is only shown in the answer, although the user named it and wants it made or changed, is
   saved as if `write` had been called, and the reply is stopped there: what follows would be explanations
   and guesses. Not if the user wants to see it first, or if the new version lacks something: a name that
@@ -182,8 +188,8 @@ spoken of ("I run `python3 report.py` every night, fix the typo in it") stays al
 as if it could do harm, such as `make clean` or anything with "deploy" in it.
 
 **Starting over.** After three failed runs of the tests, the changes are undone and the conversation goes back to
-where nothing was changed yet, together with what went wrong. A run before the first change doesn't count, and a
-change after which the same tests fail in the same way counts twice. This happens three times at most, with a
+where nothing was changed yet, together with what went wrong: the last failure that shows what the tests expect,
+because a syntax error says nothing about that. A run before the first change doesn't count, and a change after which the same tests fail in the same way counts twice. This happens three times at most, with a
 higher temperature. A small model seldom finds a mistake that it has missed twice, but often gets it right on a
 new try. The model server still knows the conversation up to there, so it costs no time: 3 more of 52 exercises
 were solved, and each took 17 seconds less. Steps that were undone prove nothing any more. If the user has worked
@@ -218,8 +224,8 @@ Private keys and tokens with a known beginning are masked before anything is wri
 model. A file can't be overwritten with such a mask. Ordinary passwords can't be recognised. The last
 100 conversations are kept, and the last 100 of scripts. What they deleted is kept for ten.
 
-Before an answer is shown, plain code looks for: nothing was run although the request needs it; the
-target the user named was never touched; a failure or a warning ("host seems down") that the answer
+Before an answer is shown, plain code looks for: nothing was run although the request needs it ("Is ssh running?",
+but not "What is ssh?" or "Explain this code: ..."); the target the user named was never touched; a failure or a warning ("host seems down") that the answer
 leaves out; "nothing found" after seeing only a part; a claimed change that never happened, also if a command
 such as `sed` ended well but found nothing to change; no name in the answer to "which files"; numbers,
 addresses, paths and names that appear in no output. Sums, averages, shares, counts, rounding and units are

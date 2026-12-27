@@ -1126,6 +1126,38 @@ fn what_does_not_work_is_tried_first_and_after_each_change() {
 }
 
 #[test]
+fn a_bracket_too_many_is_taken_out() {
+    on(async {
+        if sys::which("python3").is_none() || !exec::sandbox_available() {
+            eprintln!("skipped: no Python or no sandbox here");
+            return;
+        }
+        let test = "import unittest\nfrom hi import hi\nclass T(unittest.TestCase):\n    def test_hi(self):\n        self.assertEqual(hi('Ann'), 'Hi Ann.')\n";
+        let files = [("hi.py", "def hi():\n    pass\n"), ("hi_test.py", test)];
+        let write =
+            call("write", json!({"path": "hi.py", "content": "def hi(name):\n    text = f\"Hi {name}.\")\n    return text\n"}));
+        let script = vec![write.clone(), say("The tests pass.")];
+        let w = World::new(Mode::Auto, 8192, script).await.with(&files);
+        let mut agent = w.agent();
+        let t = agent.turn("Finish hi.py. The tests run with: python3 -m unittest hi_test").await.unwrap();
+        let told = w.msgs(1).last().unwrap()["content"].as_str().unwrap().to_string();
+        assert!(clean(&t) && t.calls == 2 && told.contains("line 2 had one ) too many]"), "{told}");
+        assert!(!told.contains("SyntaxError") && agent.undo.pop().unwrap().contains("hi.py"));
+        assert_eq!(std::fs::read_to_string(w.dir.join("hi.py")).unwrap(), files[0].1);
+        // It was there before.
+        let edit = call("edit", json!({"path": "old.py", "old": "a = 1", "new": "a = 2"}));
+        let w =
+            World::new(Mode::Auto, 8192, vec![edit, say("a is 2 in old.py now.")]).await.with(&[("old.py", "a = 1\nb = (3))\n")]);
+        w.agent().turn("Set a to 2 in old.py").await.unwrap();
+        assert_eq!(std::fs::read_to_string(w.dir.join("old.py")).unwrap(), "a = 2\nb = (3))\n");
+        // Here the mistake is what the user wants.
+        let w = World::new(Mode::Auto, 8192, vec![write, say("I wrote bad.py.")]).await;
+        w.agent().turn("Write hi.py, which greets somebody, with one syntax error in it for my students").await.unwrap();
+        assert!(std::fs::read_to_string(w.dir.join("hi.py")).unwrap().contains(".\")"));
+    });
+}
+
+#[test]
 fn starts_over_when_the_tests_keep_failing() {
     on(async {
         if sys::which("python3").is_none() || !exec::sandbox_available() {
@@ -1157,6 +1189,13 @@ fn starts_over_when_the_tests_keep_failing() {
         let t = w.agent().turn(ask).await.unwrap();
         assert!(matches!(&t.problems[..], [Problem::TestsFail(why), ..] if why.contains("5 != 1")), "{:?}", t.problems);
         assert_eq!(std::fs::read_to_string(w.dir.join("one.py")).unwrap(), files[0].1);
+        // That something could not be read is no news for the new try. What the tests expect is.
+        let typo = |s: &str| call("write", json!({"path": "one.py", "content": format!("def one():\n    return 1 {s}\n")}));
+        let script = vec![write(4), typo("+"), typo("-"), write(1), say("The tests pass.")];
+        let w = World::new(Mode::Auto, 8192, script).await.with(&files);
+        let t = w.agent().turn(ask).await.unwrap();
+        let told = w.msgs(3).last().unwrap().to_string();
+        assert!(clean(&t) && told.contains("4 != 1") && !told.contains("SyntaxError"), "{told}");
         // The first of two steps alone makes no difference to the tests.
         let test = "import unittest\nfrom shop import total\nclass T(unittest.TestCase):\n    def test_total(self):\n        self.assertEqual(total(['1,5', '2']), 3.5)\n";
         let shop = "from num import number\ndef total(rows):\n    return sum(float(r) for r in rows)\n";
