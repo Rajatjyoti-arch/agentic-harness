@@ -1,0 +1,128 @@
+//! Python's report on failed tests in a form that a small model can use: what the test does, and
+//! what went wrong. The original spends most of its lines on frames and markers.
+//!
+//! shortcut: only `unittest`; pytest shows the code by itself, and most others are short.
+
+use crate::text::one_line;
+use std::path::{Path, PathBuf};
+
+struct Failure {
+    name: String,
+    /// Where the test is, to begin with the first one. They are usually the simplest.
+    line: usize,
+    code: String,
+    /// The line of the program that failed.
+    place: String,
+    error: String,
+}
+
+/// How many are shown in full.
+const FULL: usize = 3;
+
+pub fn digest(out: &str, cwd: &Path) -> Option<String> {
+    let (mut all, mut name, mut lines) = (Vec::<Failure>::new(), "", out.lines().peekable());
+    while let Some(l) = lines.next() {
+        name = l.strip_prefix("ERROR: ").or(l.strip_prefix("FAIL: ")).unwrap_or(name);
+        if l != "Traceback (most recent call last):" {
+            continue;
+        }
+        let mut own = Vec::new();
+        while let Some(l) = lines.next_if(|l| l.starts_with(' ')) {
+            own.extend(frame(l).filter(|(p, _)| crate::files::inside(cwd, p)));
+        }
+        let mut error = one_line(lines.next().unwrap_or(""), 400);
+        if error.contains(" chars]") {
+            // It is too long to be shown, so this is what counts.
+            let first =
+                lines.by_ref().take_while(|l| !l.starts_with("====")).skip_while(|l| !l.starts_with("First diff")).take(3);
+            error.push_str(&first.map(|l| format!("\n{}", one_line(l, 300))).collect::<String>());
+        }
+        let (Some((test, line)), Some((last, at))) = (own.first(), own.last()) else { continue };
+        let place = match std::fs::read_to_string(last).ok().filter(|_| last != test) {
+            Some(text) => {
+                let file = last.strip_prefix(cwd).unwrap_or(last).display();
+                format!("{file} line {at}: {}\n", text.lines().nth(at - 1).unwrap_or("").trim())
+            }
+            None => String::new(),
+        };
+        let name = name.split_once(" (").map_or(name.to_string(), |(n, rest)| {
+            // What follows the class tells the cases of one test apart.
+            format!("{n}{}", rest.split_once(") ").map_or(String::new(), |(_, case)| format!(" {}", one_line(case, 150))))
+        });
+        // The later one of two for the same test happened while the first was handled.
+        all.retain(|f| f.name != name);
+        all.push(Failure { name, line: *line, code: body(test, *line), place, error });
+    }
+    if all.is_empty() {
+        return None;
+    }
+    all.sort_by_key(|f| f.line);
+    let mut text = String::new();
+    for f in all.iter().take(FULL) {
+        text.push_str(&format!("{} fails:\n{}{}{}\n\n", f.name, f.code, f.place, f.error));
+    }
+    if all.len() > FULL {
+        let names: Vec<&str> = all[FULL..].iter().map(|f| f.name.as_str()).collect();
+        text.push_str(&format!("These fail too: {}\n\n", one_line(&names.join(", "), 400)));
+    }
+    let ran = out.lines().rev().find(|l| l.starts_with("Ran ")).unwrap_or("");
+    Some(format!("{text}{} failed. {ran}", all.len()).trim_end().to_string())
+}
+
+/// The file and line in `  File "/a/b.py", line 3, in f`.
+fn frame(l: &str) -> Option<(PathBuf, usize)> {
+    let (path, rest) = l.trim().strip_prefix("File \"")?.split_once("\", line ")?;
+    let line = rest.split(',').next()?.trim().parse().ok().filter(|n| *n > 0)?;
+    Some((path.into(), line))
+}
+
+/// What a test does up to the line where it failed.
+fn body(file: &Path, line: usize) -> String {
+    let text = std::fs::read_to_string(file).unwrap_or_default();
+    let all: Vec<&str> = text.lines().collect();
+    let Some(failed) = all.get(line - 1) else { return String::new() };
+    let deep = |l: &str| l.len() - l.trim_start().len();
+    let begins = |l: &&str| l.trim_start().starts_with("def ") && deep(l) < deep(failed);
+    let from = all[..line - 1].iter().rposition(begins).map_or(line - 1, |i| i + 1).max(line.saturating_sub(12));
+    // A call may go on for some lines.
+    let open = |l: &str| l.matches(['(', '[', '{']).count() as i32 - l.matches([')', ']', '}']).count() as i32;
+    let (mut to, mut depth) = (line, open(failed));
+    while depth > 0 && to < all.len().min(line + 12) {
+        depth += open(all[to]);
+        to += 1;
+    }
+    let left = all[from..to].iter().filter(|l| !l.trim().is_empty()).map(|l| deep(l)).min().unwrap_or(0);
+    all[from..to].iter().map(|l| format!("    {}\n", l.get(left..).unwrap_or(""))).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shows_what_the_test_does_and_what_went_wrong() {
+        let dir = std::env::temp_dir().join(format!("sahayak-fail-{}", crate::sys::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let test = "import unittest\n\nclass T(unittest.TestCase):\n    def test_b(self):\n        m = Matrix(\"1 2\\n3 4\")\n        self.assertEqual(\n            m.row(2),\n            [3, 4],\n        )\n\n    def test_c(self):\n        self.assertEqual(f(1), 2)\n";
+        std::fs::write(dir.join("m_test.py"), test).unwrap();
+        std::fs::write(dir.join("m.py"), "class Matrix:\n    def row(self, i):\n        return self.rows[i]\n").unwrap();
+        let d = dir.display();
+        let out = format!(
+            "FE\n======\nFAIL: test_c (m_test.T.test_c)\n------\nTraceback (most recent call last):\n  File \"{d}/m_test.py\", line 12, in test_c\n    self.assertEqual(f(1), 2)\n    ~~~^^^\nAssertionError: 1 != 2\n\n======\nERROR: test_b (m_test.T.test_b) [case 1] (s='1')\n------\nTraceback (most recent call last):\n  File \"/usr/lib/python3.13/unittest/case.py\", line 58, in run\n    x\n  File \"{d}/m_test.py\", line 6, in test_b\n    self.assertEqual(\n    ~~~^^^\n  File \"{d}/m.py\", line 3, in row\n    return self.rows[i]\n           ~~~~~~~~~^^^\nIndexError: list index out of range\n\n------\nRan 5 tests in 0.002s\n\nFAILED (failures=1, errors=1)\n"
+        );
+        let want = "test_b [case 1] (s='1') fails:\n    m = Matrix(\"1 2\\n3 4\")\n    self.assertEqual(\n        m.row(2),\n        [3, 4],\n    )\nm.py line 3: return self.rows[i]\nIndexError: list index out of range\n\ntest_c fails:\n    self.assertEqual(f(1), 2)\nAssertionError: 1 != 2\n\n2 failed. Ran 5 tests in 0.002s";
+        assert_eq!(digest(&out, &dir).as_deref(), Some(want));
+        // An error before any test can run.
+        std::fs::write(dir.join("m.py"), "def f(:\n").unwrap();
+        let out = format!(
+            "Traceback (most recent call last):\n  File \"{d}/m_test.py\", line 1, in <module>\n    import unittest\n  File \"{d}/m.py\", line 1\n    def f(:\n          ^\nSyntaxError: invalid syntax\n"
+        );
+        assert!(
+            digest(&out, &dir).unwrap().ends_with("m.py line 1: def f(:\nSyntaxError: invalid syntax\n\n1 failed."),
+            "{:?}",
+            digest(&out, &dir)
+        );
+        assert_eq!(digest("test result: FAILED. 1 passed; 1 failed", &dir), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

@@ -48,7 +48,7 @@ you asked.
 **It can't quietly make things up.** Each action gets a receipt (`r1`, `r2`, …) that the model can't
 write to. Plain code, not another model, then checks the answer: was anything run at all? On the
 machine you named? Did a tool fail and the answer hide it? Do the numbers, names and paths appear in
-a result? The model gets one chance to correct itself. After that you see the answer with a warning.
+a result? The model gets a chance to correct itself. After that you see the answer with a warning.
 
 **It asks instead of guessing a target.** Small models fill in an address like `192.168.1.100` when
 you name none. Sahayak doesn't run that. The model has to ask you.
@@ -68,6 +68,15 @@ a port scanner of its own, and an answer that leaves out that a computer didn't 
 **What it deletes comes back.** Small models get a pattern wrong now and then, and `rm` says nothing.
 So Sahayak keeps whatever a command deletes or replaces in the folder, tells the model what really
 changed ("removed 3: a.txt, b.txt, c.log"), and `/undo` brings it back.
+
+**What you want spared is spared.** "Delete everything except the .txt files", "don't touch
+config.ini", "but not in subfolders": small models overlook such words. A command that goes against them
+is taken back at once, and the model has to do it again.
+
+**It tests what it writes.** Name the command for your tests, and it runs by itself after every change:
+"finish bob.py so that the tests pass, they run with `python3 -m unittest bob_test`". The model sees what the
+failing test does and what went wrong, and it isn't finished while tests fail. Python, JSON, shell and
+JavaScript files are checked for syntax errors as soon as they are written.
 
 **It can measure itself against others.** See [Compare harnesses](#compare-harnesses).
 

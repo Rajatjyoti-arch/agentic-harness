@@ -22,7 +22,21 @@
     "intercode 3-47 1-27 1-49 1-52 1-9 1-5 2-5 1-26",
     "intercode 1-16 1-47 3-43 1-29 1-8 1-25 2-7",
     "intercode 1-19 2-24 3-25 2-22 1-44 1-20 2-17",
+    "exercism armstrong-numbers square-root rna-transcription",
+    "exercism proverb kindergarten-garden transpose",
+    "exercism high-scores grade-school pig-latin",
+    "exercism two-fer run-length-encoding matching-brackets",
+    "exercism allergies word-count bob",
+    "exercism darts gigasecond list-ops",
+    "exercism acronym etl",
     "count,edit,sum,json,rename,log",
     "ports,page,no-file,dead-site,no-program"
-  ]
+  ],
+  "include": [
+    {"harness": "harness2", "minutes": 150, "jobs": "count,edit"},
+    {"harness": "harness2", "minutes": 150, "jobs": "sum,json"},
+    {"harness": "harness2", "minutes": 150, "jobs": "rename,log"},
+    {"harness": "harness2", "minutes": 150, "jobs": "ports,page"}
+  ],
+  "again": [2]
 }

@@ -8,7 +8,8 @@ use tokio::net::TcpStream;
 
 /// The usual limit on open files is 1024.
 const AT_ONCE: usize = 500;
-const WAIT: Duration = Duration::from_millis(1000);
+/// Windows tries a closed port for two seconds before it says so.
+const WAIT: Duration = Duration::from_millis(if cfg!(windows) { 3000 } else { 1000 });
 
 /// Above 1024, but often in use. If none of these and none below answers, the rest won't either.
 const COMMON: &[u16] = &[

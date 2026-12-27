@@ -55,9 +55,10 @@ impl Agent {
         self.push(Msg::Assistant { text, calls: calls.clone() });
         let budget = if calls.len() > 1 { self.budget() * 2 / calls.len() } else { self.budget() };
         let mut all_ok = true;
-        for (c, m) in calls.into_iter().zip(meant) {
+        let last = calls.len() - 1;
+        for (i, (c, m)) in calls.into_iter().zip(meant).enumerate() {
             // Every call needs an answer, or the server refuses the whole conversation.
-            let (text, receipt) = match m {
+            let (mut text, receipt) = match m {
                 _ if self.shared.cancel.is_set() => ("Stopped by the user before it ran.".into(), 0),
                 Ok((name, args)) => self.act(&name, args, budget, run).await,
                 Err(why) => {
@@ -66,9 +67,29 @@ impl Agent {
                 }
             };
             all_ok &= receipt > 0 && run.proofs.last().is_some_and(|p| p.ok);
+            if i == last {
+                text.push_str(&self.test(budget, run).await);
+            }
             self.push(Msg::Tool { id: c.id, name: c.name, text, receipt });
         }
         all_ok
+    }
+
+    /// Runs the tests that the request names if something has changed since. Small models forget
+    /// to, and say that the tests "should pass".
+    async fn test(&mut self, budget: usize, run: &mut Run) -> String {
+        let Some(command) = run.tests.clone().filter(|_| verify::untested(&run.proofs)) else { return String::new() };
+        let boxed = self.shared.cfg.borrow().sandbox && exec::sandbox_available();
+        // Asking for a yes after every change would be a nuisance.
+        if self.shared.cancel.is_set() || self.rule(boxed, |r| r.command(&command)) != Verdict::Allow {
+            return String::new();
+        }
+        let begin = Instant::now();
+        let (text, _) = self.act("run", json!({"command": command}), budget / 2, run).await;
+        if begin.elapsed() > Duration::from_secs(20) {
+            run.tests = None;
+        }
+        format!("\n\nThen `{command}` ran by itself:\n{text}")
     }
 
     /// Runs one call and records it. Returns what the model is told, and the receipt.
@@ -128,11 +149,22 @@ impl Agent {
         let quick = did.looks && ms < 5000;
         run.seen
             .insert(key, Seen { receipt: n, changes: run.changes, ok: did.ok, quick, tries: before.map_or(0, |s| s.tries) + 1 });
+        let test = name == "run" && (verify::is_test(&said) || run.tests.as_ref().is_some_and(|t| said.contains(t)));
+        let failures = (test && !did.ok).then(|| crate::failures::digest(&out, &self.cwd)).flatten();
         let mut text = match same {
             Some(s) => {
                 format!("This is exactly the same as r{}. Nothing has changed. Use that result, or do something else.", s.receipt)
             }
             None if name == "read" => out.clone(),
+            None if failures.is_some() => {
+                // A change that makes no difference is hard to notice for a small model.
+                let still = if failures == run.failures {
+                    "\nThese are the same failures as before, so the last change missed the cause."
+                } else {
+                    ""
+                };
+                format!("{}{still}\n[all of the output: read path=\"r{n}\"]", failures.as_deref().unwrap_or(""))
+            }
             None => clip(&out, budget, n, &run.request),
         };
         let proof = Proof {
@@ -140,6 +172,7 @@ impl Agent {
             ok: did.ok,
             looks: did.looks,
             content: did.content,
+            test,
             cut: match name {
                 "read" => out.contains("For more: start=").then(|| flat(&args["path"])),
                 _ => (same.is_none() && text != out).then(|| format!("r{n}")),
@@ -164,6 +197,9 @@ impl Agent {
         }
         if text.trim().is_empty() {
             text = "(done, no output)".into();
+        }
+        if test {
+            run.failures = failures;
         }
         run.done.push((name.to_string(), args, tainted));
         run.proofs.push(proof);
@@ -194,7 +230,12 @@ impl Agent {
             return Ok(("run".into(), json!({"command": args["command"]})));
         }
         let Some(def) = def else { return Err(self.no_such_tool(&wanted)) };
-        let args = repair::fit_args(def, args);
+        let mut args = repair::fit_args(def, args);
+        if def.name == "write"
+            && let Some(lines) = args["content"].as_str().and_then(repair::real_lines)
+        {
+            args["content"] = lines.into();
+        }
         for r in def.params["required"].as_array().into_iter().flatten().filter_map(Value::as_str) {
             if args[r].is_null() {
                 return Err(format!("{} needs \"{r}\". {}", def.name, shelf::describe(def)));
@@ -261,6 +302,9 @@ impl Agent {
                     if *self.shared.written.borrow_mut().entry(path.clone()).or_insert(mine.clone()) != mine {
                         return failed(format!("another agent already wrote {}. Use a different file.", path.display()));
                     }
+                }
+                if path.exists() && !self.spared(std::slice::from_ref(&path)).is_empty() {
+                    return failed(format!("not done: the user wants {} left alone", path.display()));
                 }
                 if let Err(e) = self.allowed(self.rule(false, |r| r.change_file(&path)), detail).await {
                     return failed(e);
@@ -454,6 +498,7 @@ impl Agent {
             }
         }
         let looks = risk == Risk::Reads;
+        out.text = policy::without_itself(&out.text, command, &self.last_request);
         let empty = out.text.trim().is_empty();
         let (ok, note) = match out.end {
             End::NotStarted => (false, String::new()),
@@ -465,27 +510,30 @@ impl Agent {
             End::TimedOut => (false, format!("\n[stopped after {minutes} minutes]")),
             End::Cancelled => (false, "\n[stopped by the user]".into()),
         };
-        let quickly_nothing = looks && ok && out.nothing && out.ms < 2000;
+        let (result, mut same) = (out.text.clone(), looks);
         let mut text = out.text + &note;
-        if let Some(changes) = before.map(|b| b.after(&mut self.undo)) {
+        let steps = self.undo.steps();
+        if let Some((changes, touched)) = before.map(|b| b.after(&mut self.undo)) {
+            let hit = self.spared(&touched);
+            if !hit.is_empty() && self.undo.steps() > steps {
+                let back = self.undo.pop().unwrap_or_default();
+                let lost: Vec<&str> = back.lines().filter(|l| l.starts_with("couldn't")).collect();
+                return Did {
+                    ms: out.ms,
+                    ..failed(format!(
+                        "Taken back, so nothing is changed now: this removed or changed {hit}, which the user wants left alone. Do it again without that.{}",
+                        lost.iter().map(|l| format!("\n{l}")).collect::<String>()
+                    ))
+                };
+            }
+            same = changes.is_empty();
             // "No output" alone would tell the model nothing about a pattern that fits no file.
             let nothing = ok && text.trim().is_empty() && changes.is_empty();
             text = [text.trim_end(), if nothing { "(no output, and no file here has changed)" } else { &changes }].join("\n");
             text = text.trim().to_string();
         }
-        if quickly_nothing && let Some(why) = self.why_nothing(command, &fence).await {
-            text.push_str(&format!("\n{why}"));
-        }
-        if looks {
-            let mut at = self.cwd.clone();
-            for words in policy::parts(command) {
-                if words.first().is_some_and(|w| w == "cd") {
-                    at = files::resolve(&at, words.get(1).map_or("~", String::as_str));
-                } else if let Some(more) = files::left_out(&at, &words) {
-                    text.push_str(&format!("\n{more}"));
-                    break;
-                }
-            }
+        if ok && same {
+            text.push_str(&self.hints(command, &result, out.nothing, out.ms).await);
         }
         if alone {
             text.push_str("\n[the sandbox hides all other programs. To see them, list them in a command that does nothing else]");
@@ -496,11 +544,64 @@ impl Agent {
         Did { ok, looks, content: looks, out: text, ms: out.ms }
     }
 
+    /// Names those of the files that the user wants left alone.
+    fn spared(&self, touched: &[PathBuf]) -> String {
+        let spared = crate::spare::spared(&self.last_request, &self.cwd);
+        let hit = spared.hit(&self.cwd, touched);
+        let names: Vec<String> =
+            hit.iter().take(6).map(|p| p.strip_prefix(&self.cwd).unwrap_or(p).display().to_string()).collect();
+        let more = if hit.len() > 6 { format!(" and {} more", hit.len() - 6) } else { String::new() };
+        names.join(", ") + &more
+    }
+
+    /// What the output of a command that changed nothing doesn't say by itself.
+    async fn hints(&self, command: &str, result: &str, nothing: bool, ms: u64) -> String {
+        let mut hints = Vec::new();
+        if nothing && ms < 2000 {
+            hints.extend(self.why_nothing(command).await);
+        }
+        for (before, after) in policy::cuts(command) {
+            let once = after.starts_with("xargs ") && !after.starts_with("xargs -r") && ms < 1000;
+            if once && policy::risk(&before) == Risk::Reads && self.look(&before).await.nothing {
+                hints.push(format!(
+                    "[`{before}` found nothing. Then xargs runs its command once without a name, so this is no result]"
+                ));
+                break;
+            }
+        }
+        let low = self.last_request.to_lowercase();
+        let any_case = ["insensitiv", "any case", "any-case", "ignoring case", "ignore case", "regardless of case"];
+        if (nothing || any_case.iter().any(|w| low.contains(w)))
+            && ms < 1000
+            && let Some(other) = policy::ignoring_case(command)
+        {
+            let with = self.look(&other).await;
+            let new = |l: &&str| !l.trim().is_empty() && !result.lines().any(|o| o == *l);
+            if with.ok()
+                && !with.nothing
+                && let Some(such) = with.text.lines().find(new)
+            {
+                hints.push(format!("[grep minds capital letters. With -i it also finds: {}]", one_line(such, 200)));
+            }
+        }
+        let mut at = self.cwd.clone();
+        for words in policy::parts(command) {
+            if words.first().is_some_and(|w| w == "cd") {
+                at = files::resolve(&at, words.get(1).map_or("~", String::as_str));
+            } else if let Some(more) = files::left_out(&at, &words) {
+                hints.push(more);
+                break;
+            }
+        }
+        hints.iter().map(|h| format!("\n{h}")).collect()
+    }
+
     /// Which part of a pipeline let nothing through, and what it got. Small models take an empty
     /// result for "there is none", when often only the filter is wrong.
-    async fn why_nothing(&self, command: &str, fence: &Fence) -> Option<String> {
-        for (before, after) in policy::cuts(command) {
-            let out = self.execute(&before, fence.clone(), Duration::from_secs(5), None).await;
+    async fn why_nothing(&self, command: &str) -> Option<String> {
+        let cuts = policy::cuts(command);
+        for (before, after) in cuts.into_iter().filter(|(before, _)| policy::risk(before) == Risk::Reads) {
+            let out = self.look(&before).await;
             if !out.nothing && out.ok() {
                 let filter = policy::cuts(&after).pop().map_or(after, |(first, _)| first);
                 let lines: Vec<&str> = out.text.lines().filter(|l| !l.trim().is_empty()).collect();
@@ -512,6 +613,12 @@ impl Agent {
             }
         }
         None
+    }
+
+    /// Runs something that only looks, to explain what another command didn't show.
+    async fn look(&self, command: &str) -> exec::Out {
+        let fence = Fence::Look { tmp: self.session.dir.join("tmp") };
+        self.execute(command, fence, Duration::from_secs(5), None).await
     }
 
     async fn execute(&self, command: &str, fence: Fence, limit: Duration, log: Option<&str>) -> exec::Out {

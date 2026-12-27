@@ -89,8 +89,9 @@ impl Before {
         Some(new)
     }
 
-    /// Says what is different now. All of it can then be undone in one step.
-    pub fn after(mut self, undo: &mut Undo) -> String {
+    /// Says what is different now, and which files are gone or changed. All of it can then be undone
+    /// in one step.
+    pub fn after(mut self, undo: &mut Undo) -> (String, Vec<PathBuf>) {
         let (mut removed, mut changed, mut step, mut size) = (vec![], vec![], vec![], 0);
         let new = walk(&self.folder, MANY, LONG).map(|(found, _)| found).unwrap_or_default();
         let new: Vec<PathBuf> = new.into_keys().filter(|p| !self.all.contains_key(p)).collect();
@@ -122,7 +123,8 @@ impl Before {
         }
         step.extend(new.into_iter().map(|p| (p, Was::Nothing)));
         undo.push(step);
-        said.join("\n")
+        removed.append(&mut changed);
+        (said.join("\n"), removed)
     }
 
     /// "[removed 13: a.out, build/ and 11 more]". A folder stands for everything in it.
@@ -173,7 +175,7 @@ mod tests {
 
         let before = Before::look(&dir, &undo, "").unwrap();
         assert!(before.complete);
-        assert_eq!(before.after(&mut undo), "");
+        assert_eq!(before.after(&mut undo).0, "");
         assert!(undo.pop().is_none());
 
         let before = Before::look(&dir, &undo, "").unwrap();
@@ -183,7 +185,7 @@ mod tests {
         fs::write(at("a.txt"), "new").unwrap();
         fs::create_dir(at("out")).unwrap();
         fs::write(at("out/f.txt"), "f").unwrap();
-        let said = before.after(&mut undo);
+        let said = before.after(&mut undo).0;
         assert_eq!(said, "[removed 3: b.txt, big.bin, sub/]\n[changed 1: a.txt]\n[new 2: e.txt, out/]");
         // Another process can do it too.
         let mut undo = Undo::new(base.join("undo"));
@@ -219,7 +221,7 @@ mod tests {
             // This writes into the file that is there.
             fs::write(dir.join(name), "\n").unwrap();
         }
-        assert_eq!(before.after(&mut undo), "[changed 2: data.csv, other.csv]");
+        assert_eq!(before.after(&mut undo).0, "[changed 2: data.csv, other.csv]");
         undo.pop().unwrap();
         assert!(fs::read(dir.join("data.csv")).unwrap() == data);
         // shortcut: this one is lost. Copy all if disks get faster.
@@ -238,10 +240,10 @@ mod tests {
         for name in [".git/index", ".git/refs/new", "code.rs"] {
             fs::write(dir.join(name), "22").unwrap();
         }
-        assert_eq!(before.after(&mut undo), "[changed 1: .git/]\n[new 2: .git/, code.rs]");
+        assert_eq!(before.after(&mut undo).0, "[changed 1: .git/]\n[new 2: .git/, code.rs]");
         let before = Before::look(&dir, &undo, "").unwrap();
         fs::remove_file(dir.join("film.iso")).unwrap();
-        let said = before.after(&mut undo);
+        let said = before.after(&mut undo).0;
         assert!(said.starts_with("[removed 1: film.iso]\n[kept for undo, so the disk has no more room yet."), "{said}");
         fs::remove_dir_all(base).unwrap();
     }

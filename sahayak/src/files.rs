@@ -345,7 +345,56 @@ pub fn write(path: &Path, content: &str, undo: &mut Undo) -> Result<String, Stri
     keeps_what_was_hidden(content, &old)?;
     undo.keep(path)?;
     put(path, content.as_bytes())?;
-    Ok(format!("{} {} ({} lines)", if existed { "Replaced" } else { "Created" }, path.display(), content.lines().count()))
+    let lost = lost(&String::from_utf8_lossy(&old), content);
+    let lost = if lost.is_empty() { String::new() } else { format!("\n[no longer in it: {}]", lost.join(", ")) };
+    let did = if existed { "Replaced" } else { "Created" };
+    Ok(format!("{did} {} ({} lines){lost}{}", path.display(), content.lines().count(), syntax(path)))
+}
+
+/// Functions and types that a new version no longer mentions. Small models write whole files anew
+/// and forget some, or never looked at what was there.
+fn lost(old: &str, new: &str) -> Vec<String> {
+    let name = |l: &str| {
+        let words: Vec<&str> = l.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).collect();
+        let kinds = ["def", "class", "fn", "function", "func", "struct", "enum", "trait", "interface", "impl"];
+        let at = words.iter().take(4).position(|w| kinds.contains(w))?;
+        words.get(at + 1).map(|w| (*w).to_string())
+    };
+    let known: Vec<&str> = new.split(|c: char| !(c.is_alphanumeric() || c == '_')).collect();
+    let mut gone: Vec<String> = old.lines().filter_map(name).filter(|n| !known.contains(&n.as_str())).collect();
+    gone.dedup();
+    gone.truncate(12);
+    gone
+}
+
+/// Says whether a file that was just written can be read by the program it is for.
+fn syntax(path: &Path) -> String {
+    let (program, args): (&str, &[&str]) = match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
+        "json" => {
+            let text = std::fs::read_to_string(path).unwrap_or_default();
+            // Some programs allow comments in their settings.
+            let comments = text.lines().any(|l| l.trim_start().starts_with("//") || l.trim_start().starts_with("/*"));
+            return match serde_json::from_str::<serde_json::Value>(&text) {
+                Ok(_) => "\n[it is valid JSON]".into(),
+                Err(_) if comments => String::new(),
+                Err(e) => format!("\n[not valid JSON: {e}]"),
+            };
+        }
+        // -I: nothing in the current folder may pose as a part of Python.
+        "py" => ("python3", &["-I", "-c", "import ast,sys; ast.parse(open(sys.argv[1],'rb').read())"]),
+        "sh" | "bash" => ("bash", &["-n"]),
+        "js" | "mjs" | "cjs" => ("node", &["--check"]),
+        _ => return String::new(),
+    };
+    let Some(program) = crate::sys::which(program) else { return String::new() };
+    match std::process::Command::new(program).args(args).arg(path).stdin(std::process::Stdio::null()).output() {
+        Ok(out) if !out.status.success() => {
+            let said = String::from_utf8_lossy(&out.stderr).into_owned();
+            let lines: Vec<&str> = said.lines().filter(|l| !l.trim().is_empty() && !l.starts_with("Node.js")).collect();
+            format!("\n[a syntax error in it:\n{}]", lines[lines.len().saturating_sub(4)..].join("\n"))
+        }
+        _ => String::new(),
+    }
 }
 
 /// `line` says which one is meant if the text occurs more than once.
@@ -404,10 +453,11 @@ pub fn edit(path: &Path, old: &str, new: &str, line: Option<u64>, undo: &mut Und
     undo.keep(path)?;
     put(path, out.as_bytes())?;
     Ok(format!(
-        "Changed {} at line {line}: {} line(s) became {}",
+        "Changed {} at line {line}: {} line(s) became {}{}",
         path.display(),
         flat[start..end].lines().count(),
-        new.lines().count()
+        new.lines().count(),
+        syntax(path)
     ))
 }
 
@@ -685,6 +735,25 @@ mod tests {
             std::os::unix::fs::symlink(d.join("nowhere"), work.join("dangling")).unwrap();
             assert!(!inside(&work, &work.join("dangling")));
         }
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn says_what_got_lost_and_what_cannot_be_read() {
+        let d = dir();
+        let mut undo = Undo::new(d.join("undo"));
+        let mut put = |name: &str, text: &str| write(&d.join(name), text, &mut undo).unwrap();
+        put("a.py", "import os\n\ndef one():\n    pass\n\nclass Two:\n    async def three(self): pass\n");
+        let said = put("a.py", "def one():\n    return 1\n");
+        assert!(said.ends_with("(2 lines)\n[no longer in it: Two, three]"), "{said}");
+        if crate::sys::which("python3").is_some() {
+            let said = put("a.py", "def one()\n    return 1\n");
+            assert!(said.contains("[a syntax error in it:") && said.contains("SyntaxError"), "{said}");
+        }
+        let said = put("s.json", "{\"a\": [1, 2,]}");
+        assert!(said.ends_with("[not valid JSON: trailing comma at line 1 column 13]"), "{said}");
+        assert!(put("s.json", "{\"a\": [1, 2]}").ends_with("[it is valid JSON]"));
+        assert!(put("t.json", "{\n// why\n\"a\": 1}").ends_with("lines)"));
         std::fs::remove_dir_all(d).unwrap();
     }
 

@@ -310,6 +310,42 @@ fn convert(v: &mut Value, want: &str) {
     }
 }
 
+/// Mends a file whose line breaks were escaped twice, so that it arrived as one line with `\n` in it.
+pub fn real_lines(text: &str) -> Option<String> {
+    let c: Vec<char> = text.chars().collect();
+    let (mut out, mut quote, mut breaks, mut i) = (String::new(), None, 0, 0);
+    while i < c.len() {
+        let (ch, next) = (c[i], c.get(i + 1).copied());
+        i += 1;
+        match (ch, next) {
+            ('\n', _) => return None,
+            // In quotes it is part of the program, as in printf "a\nb".
+            ('\\', Some('n' | 't')) if quote.is_none() => {
+                breaks += usize::from(next == Some('n'));
+                out.push(if next == Some('n') { '\n' } else { '\t' });
+                i += 1;
+            }
+            ('\\', Some(n)) => {
+                out.extend((!matches!(n, '\\' | '"')).then_some('\\').into_iter().chain([n]));
+                i += 1;
+            }
+            _ => {
+                // The one in "don't" begins nothing, the one in f'x' does.
+                let letter = |back: usize| i > back && c[i - back - 1].is_alphanumeric();
+                let inside = ch == '\'' && letter(1) && (letter(2) || !"frbu".contains(c[i - 2]));
+                if quote == Some(ch) {
+                    quote = None;
+                } else if quote.is_none() && matches!(ch, '"' | '\'') && !inside {
+                    quote = Some(ch);
+                }
+                out.push(ch);
+            }
+        }
+    }
+    // A single one may as well be the folder in C:\new.
+    (breaks > 1).then_some(out)
+}
+
 /// The names small models reach for, mapped to the tool that does it here.
 const NAME_ALIASES: &[(&str, &[&str])] = &[
     (
@@ -377,6 +413,15 @@ fn distance(a: &str, b: &str) -> usize {
 mod tests {
     use super::*;
     use serde_json::json as j;
+
+    #[test]
+    fn line_breaks_that_were_escaped_twice() {
+        let wrote = r#"def f(x):\n    # don't\n    print("a\nb", 'c')\n\treturn x\n"#;
+        assert_eq!(real_lines(wrote).unwrap(), "def f(x):\n    # don't\n    print(\"a\\nb\", 'c')\n\treturn x\n");
+        for fine in [r#"printf "a\nb\n""#, "a\nb \\n c", "one line", r"C:\new"] {
+            assert_eq!(real_lines(fine), None, "{fine}");
+        }
+    }
 
     #[test]
     fn mends_broken_json() {

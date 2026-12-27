@@ -143,6 +143,34 @@ pub fn cuts(cmd: &str) -> Vec<(String, String)> {
     line.pipes.iter().rev().map(|i| (text(&c[..*i]), text(&c[i + 1..]))).collect()
 }
 
+/// The same command with every `grep` ignoring case, unless one does already.
+pub fn ignoring_case(cmd: &str) -> Option<String> {
+    let ignores = |part: &Vec<String>| {
+        let flags = part.iter().skip_while(|w| !w.ends_with("grep")).skip(1).filter(|w| w.starts_with('-'));
+        flags.clone().any(|f| f.starts_with("--ignore") || !f.starts_with("--") && f.contains(['i', 'v']))
+    };
+    let other = cmd.replace("grep ", "grep -i ");
+    (other != cmd && !parts(cmd).iter().any(ignores) && risk(&other) == Risk::Reads).then_some(other)
+}
+
+/// The output of `ps aux | grep x` without this search itself, which small models take for the
+/// program that they look for.
+pub fn without_itself(out: &str, cmd: &str, request: &str) -> String {
+    let searches: Vec<String> = parts(cmd).iter().filter(|p| p[0].ends_with("grep")).map(|p| p.join(" ")).collect();
+    if searches.is_empty() || !lists_programs(cmd) {
+        return out.to_string();
+    }
+    // `sahayak -p "is x running?"` contains the x too.
+    let own = [cmd, request].map(|s| s.lines().next().unwrap_or("").trim());
+    let itself = |l: &str| searches.iter().map(String::as_str).chain(own).any(|s| s.len() > 3 && l.contains(s));
+    let rest: Vec<&str> = out.lines().filter(|l| !itself(l)).collect();
+    match rest.len() {
+        0 if !out.trim().is_empty() => "(nothing but this search itself)".into(),
+        n if n == out.lines().count() => out.to_string(),
+        _ => rest.join("\n"),
+    }
+}
+
 fn split(cmd: &str) -> Line {
     let c: Vec<char> = cmd.chars().collect();
     let mut line = Line::default();
@@ -634,6 +662,20 @@ pub fn risk(cmd: &str) -> Risk {
                     r => r,
                 })
             }
+            // A name that it puts in stays one word, and these are harmless whatever it is.
+            "find" if !p.altered => {
+                let (mut plain, mut args, mut harmless) = (vec![p.name.clone()], p.args.iter(), true);
+                while let Some(a) = args.next() {
+                    if a != "-exec" {
+                        plain.push(a.clone());
+                        continue;
+                    }
+                    let run: Vec<&String> = args.by_ref().take_while(|a| !matches!(a.as_str(), ";" | "+")).collect();
+                    harmless &= run.first().is_some_and(|n| HARMLESS.contains(&n.as_str()))
+                        && !run.iter().any(|a| a.starts_with(OPEN) && a[1..] != *"{}");
+                }
+                harmless.then(|| risk_of(&plain))
+            }
             _ => None,
         };
         match inner.unwrap_or_else(|| risk_of(part)) {
@@ -918,6 +960,26 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn searches_can_ignore_case_and_leave_themselves_out() {
+        assert_eq!(ignoring_case("cat a | grep Error").as_deref(), Some("cat a | grep -i Error"));
+        assert_eq!(
+            ignoring_case("find . -name '*.i' -exec grep x {} +").as_deref(),
+            Some("find . -name '*.i' -exec grep -i x {} +")
+        );
+        for none in ["ls -i", "grep -ri x .", "grep x a --ignore-case", "ps aux | grep -v root", "grep x a > b"] {
+            assert_eq!(ignoring_case(none), None, "{none}");
+        }
+        let cmd = "ps aux | grep 'nginx' | head";
+        let own = "me 1 sahayak -p is nginx running?\nme 2 /bin/bash -c ps aux | grep 'nginx' | head\nme 3 grep nginx";
+        let ask = "is nginx running?";
+        assert_eq!(without_itself(own, cmd, ask), "(nothing but this search itself)");
+        assert_eq!(without_itself(&format!("{own}\nwww 9 nginx: worker"), cmd, ask), "www 9 nginx: worker");
+        assert_eq!(without_itself("3 grep nginx", "ps aux", ask), "3 grep nginx");
+    }
+
+    #[cfg(unix)]
     #[test]
     fn everyday_looking_runs_without_a_question() {
         let cases = [
@@ -938,6 +1000,8 @@ mod tests {
             "bash -c 'ls | wc -l'",
             "sed -n '1,5p' a.txt",
             "ls | xargs wc -l",
+            "find . -name '*.c' -exec ls -l {} \\;",
+            "find . -type f -exec grep -l x {} + | sort",
             "ls 2>&1",
             "ls # it's fine",
             "command -v node",
@@ -1035,6 +1099,13 @@ mod tests {
             "ls | xargs -n 1 sort",
             "bash x.sh",
             "find . -exec touch {} ;",
+            "find . -exec ls {} \\; -exec touch x \\;",
+            "find . -exec ls {} + -delete",
+            "find . -exec ls $x \\;",
+            "find . -exec ls * \\;",
+            "find . -exec sort {} \\;",
+            "find . -exec ./ls {} \\;",
+            "find . -execdir ls {} \\;",
             // programs that look harmless
             "xxd a b",
             "xxd -r a b",

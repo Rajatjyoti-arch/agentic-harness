@@ -402,7 +402,6 @@ fn without_a_person_only_what_the_mode_allows_happens() {
 #[test]
 fn what_a_command_deletes_can_be_brought_back() {
     on(async {
-        // Meant to spare the .txt files, but it doesn't.
         let wrong = || run("rm -rf *[^.txt]*");
         let files = [("a.txt", "1"), ("b.txt", "2"), ("c.log", "3")];
         let there = |w: &World| files.iter().filter(|(f, _)| w.dir.join(f).exists()).count();
@@ -413,20 +412,45 @@ fn what_a_command_deletes_can_be_brought_back() {
         for mode in [Mode::Auto, Mode::Full] {
             let w = World::new(mode, 8192, vec![wrong(), say("It removed a.txt, b.txt and c.log.")]).await.with(&files);
             let mut a = w.agent();
-            let t = a.turn("delete all files but the .txt files").await.unwrap();
+            let t = a.turn("clean up here").await.unwrap();
             assert!(clean(&t) && !t.unapproved && there(&w) == 0, "{mode:?}: {:?}", t.problems);
             assert!(w.last().contains("[removed 3: a.txt, b.txt, c.log]"), "{}", w.last());
             assert_eq!(a.undo.pop().unwrap().matches("restored").count(), 3);
             assert_eq!(there(&w), 3);
         }
         let w = World::new(Mode::Ask, 8192, vec![wrong(), say("I was not allowed to.")]).await.with(&files);
-        assert!(w.agent().turn("delete all files but the .txt files").await.unwrap().unapproved && there(&w) == 3);
+        assert!(w.agent().turn("clean up here").await.unwrap().unapproved && there(&w) == 3);
         // Too much to keep, so somebody has to say yes.
         let w = World::new(Mode::Auto, 8192, vec![wrong(), say("I was not allowed to.")]).await;
         for i in 0..20_001 {
             std::fs::File::create(w.dir.join(format!("{i}.x"))).unwrap();
         }
-        assert!(w.agent().turn("delete all files but the .txt files").await.unwrap().unapproved);
+        assert!(w.agent().turn("clean up here").await.unwrap().unapproved);
+    });
+}
+
+#[test]
+fn what_the_user_wants_to_keep_comes_back_at_once() {
+    on(async {
+        if !exec::sandbox_available() {
+            eprintln!("skipped: no sandbox here");
+            return;
+        }
+        let files = [("a.txt", "1"), ("b.txt", "2"), ("c.log", "3")];
+        // Meant to spare the .txt files, but it doesn't.
+        let script = vec![run("rm -rf *[^.txt]*"), run("rm c.log"), say("It removed c.log.")];
+        let w = World::new(Mode::Auto, 8192, script).await.with(&files);
+        let mut a = w.agent();
+        let t = a.turn("delete all files but the .txt files").await.unwrap();
+        assert!(clean(&t), "{:?}", t.problems);
+        let told = w.msgs(1).last().unwrap()["content"].as_str().unwrap().to_string();
+        assert!(told.starts_with("Taken back, so nothing is changed now: this removed or changed a.txt, b.txt, which"), "{told}");
+        assert!(w.dir.join("a.txt").exists() && w.dir.join("b.txt").exists() && !w.dir.join("c.log").exists());
+        assert!(a.undo.pop().unwrap().contains("c.log") && a.undo.pop().is_none(), "only one step is left to undo");
+        let edit = call("write", json!({"path": "a.txt", "content": "x"}));
+        let w = World::new(Mode::Auto, 8192, vec![edit, say("a.txt was left alone.")]).await.with(&files);
+        w.agent().turn("tidy up these files, but don't touch a.txt").await.unwrap();
+        assert_eq!(std::fs::read_to_string(w.dir.join("a.txt")).unwrap(), "1");
     });
 }
 
@@ -441,6 +465,93 @@ fn says_why_there_is_nothing_and_what_was_left_out() {
         let first = w.msgs(1).last().unwrap()["content"].as_str().unwrap().to_string();
         assert!(first.starts_with("0\n[`grep '^[0-9]'` let nothing through. It got 1 line(s), such as: -rw"), "{first}");
         assert!(w.last().ends_with("a.php\n[*.php leaves out 1 more with such a name: sub/b.php]"), "{}", w.last());
+    });
+}
+
+#[test]
+fn explains_what_a_result_does_not_show() {
+    on(async {
+        let files = [("a.log", "Error: disk\nok"), ("sub/b.log", "ok")];
+        for (command, hint) in [
+            ("find . -name '*.log' -exec ls -l {} \\; | grep '^[0-9]'", "[`grep '^[0-9]'` let nothing through. It got 2 line(s)"),
+            ("cat a.log | grep '^x' | xargs -I {} sh -c 'echo {}'", "[`grep '^x'` let nothing through. It got 2 line(s)"),
+            ("for f in *.log; do echo \"$(wc -l < $f)\"; done", "[*.log leaves out 1 more with such a name: sub/b.log]"),
+            ("find . -name 'foo??' | xargs ls | wc -l", "found nothing. Then xargs runs its command once without a name"),
+            ("grep error a.log", "[grep minds capital letters. With -i it also finds: Error: disk]"),
+        ] {
+            let w = World::new(Mode::Auto, 8192, vec![run(command), say("Done.")]).await.with(&files);
+            w.agent().turn("look at the logs").await.unwrap();
+            assert!(w.last().contains(hint), "{command}: {}", w.last());
+        }
+        // Exactly what was asked for needs no second opinion.
+        let w = World::new(Mode::Auto, 8192, vec![run("grep -c Error a.log"), say("1")]).await.with(&files);
+        w.agent().turn("how many lines in a.log have Error in them?").await.unwrap();
+        assert_eq!(w.last(), "1");
+    });
+}
+
+#[test]
+fn steps_that_were_only_announced_get_done() {
+    on(async {
+        let files = [("a.php", "1\n"), ("b.php", "2\n")];
+        let plan = |f: &str| say(&format!("I will now count the lines in {f}."));
+        let script = vec![
+            run("ls *.php"),
+            plan("a.php"),
+            run("wc -l a.php"),
+            plan("b.php"),
+            run("wc -l b.php"),
+            say("a.php and b.php have 1 line each."),
+        ];
+        let w = World::new(Mode::Auto, 8192, script).await.with(&files);
+        let t = w.agent().turn("count the lines in a.php and b.php").await.unwrap();
+        assert!(clean(&t) && t.calls == 6, "{} {:?}", t.calls, t.problems);
+        // Without anything done in between, it is over.
+        let w = World::new(Mode::Auto, 8192, vec![run("ls"), plan("a.php"), plan("a.php"), say("never asked for")])
+            .await
+            .with(&files);
+        let t = w.agent().turn("count the lines in a.php").await.unwrap();
+        assert!(t.calls == 3 && matches!(t.problems[..], [Problem::OnlyAnnounced(_)]), "{} {:?}", t.calls, t.problems);
+        // A hint is no proof, so an answer that stays the same is accepted.
+        let none = "There are 0 lines.";
+        let script = vec![run("cat a.php | grep '^x' | wc -l"), say(none), say(none)];
+        let w = World::new(Mode::Auto, 8192, script).await.with(&files);
+        let t = w.agent().turn("count the lines in a.php that begin with x").await.unwrap();
+        assert!(clean(&t) && t.corrected && t.calls == 3, "{} {:?}", t.calls, t.problems);
+    });
+}
+
+#[test]
+fn tests_run_by_themselves_until_they_pass() {
+    on(async {
+        if sys::which("python3").is_none() || !exec::sandbox_available() {
+            eprintln!("skipped: no Python or no sandbox here");
+            return;
+        }
+        let test = "import unittest\nfrom one import one\nclass T(unittest.TestCase):\n    def test_one(self):\n        self.assertEqual(one(), 1)\n";
+        let files = [("one.py", "def one():\n    pass\n"), ("one_test.py", test)];
+        let ask = "Finish one.py so that the tests pass. They run with: python3 -m unittest one_test";
+        // Its line breaks are escaped twice, as small models do it now and then.
+        let write = |n: u32| call("write", json!({"path": "one.py", "content": format!("def one():\\n    return {n}\\n")}));
+        let script =
+            vec![write(3), say("one.py is finished."), write(2), say("Now it is finished."), write(1), say("The tests pass.")];
+        let w = World::new(Mode::Auto, 8192, script).await.with(&files);
+        let t = w.agent().turn(ask).await.unwrap();
+        assert!(clean(&t) && t.corrected && t.calls == 6, "{} {:?}", t.calls, t.problems);
+        assert_eq!(t.receipts.len(), 6, "each write and each test has a receipt");
+        assert!(
+            w.msgs(2).last().unwrap().to_string().contains("The tests still fail: \\\"AssertionError: 3 != 1"),
+            "{:?}",
+            w.msgs(2).last()
+        );
+        assert!(
+            w.last().contains("Then `python3 -m unittest one_test` ran by itself:") && w.last().contains("OK"),
+            "{}",
+            w.last()
+        );
+        // Somebody who can be asked is not asked after every change.
+        let w = World::new(Mode::Ask, 8192, vec![write(1), say("one.py is finished.")]).await.with(&files);
+        assert!(!w.agent().turn(ask).await.unwrap().problems.is_empty() && !w.last().contains("by itself"));
     });
 }
 

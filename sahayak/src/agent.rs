@@ -209,6 +209,10 @@ struct Run {
     repeats: usize,
     /// What needed a yes while nobody was there, and has not been done since.
     refused: Vec<String>,
+    /// The command that the request names for its tests, as long as it doesn't take too long.
+    tests: Option<String>,
+    /// What failed when tests last ran.
+    failures: Option<String>,
 }
 
 /// An earlier run of the same call.
@@ -348,7 +352,7 @@ impl Agent {
         text.push_str(&self.shorten(request));
         self.push(Msg::User { text, skip });
 
-        let mut run = Run { request: request.into(), background, ..Run::default() };
+        let mut run = Run { request: request.into(), background, tests: verify::test_command(request), ..Run::default() };
         let (mut t, steps) = (Turn::default(), self.undo.steps());
         let learn = self.shared.cfg.borrow().learn;
         if learn && let Some(known) = Learned::load(&home).recall(request, &self.cwd) {
@@ -398,6 +402,8 @@ impl Agent {
         let max_steps = self.shared.cfg.borrow().max_steps;
         let (mut closing, mut nudged, mut cut, mut unreadable) = (false, false, 0, 0);
         let mut first_try: Option<(String, Vec<Problem>)> = None;
+        // How often an answer was sent back, and how much had been changed and done by then.
+        let (mut sent_back, mut then) = (0, (0, 0));
         loop {
             if !closing && (t.calls >= max_steps || run.repeats >= 3 || cut >= 2) {
                 closing = true;
@@ -442,11 +448,21 @@ impl Agent {
                 self.push(Msg::automatic(format!("[automatic] {why}")));
                 continue;
             }
-            let problems = verify::check(&run.request, &r.text, &run.proofs, &run.background);
-            if problems.is_empty() || closing || first_try.is_some() {
+            let mut problems = verify::check(&run.request, &r.text, &run.proofs, &run.background);
+            if sent_back > 0 || closing {
+                // It has been told, and may be right.
+                problems.retain(|p| !matches!(p, Problem::Overlooked(_)));
+            }
+            // Code seldom works at once, and many steps can be announced one by one. As long as
+            // something is done about it, there are more chances.
+            let tests = problems.iter().any(|p| matches!(p, Problem::NotTested | Problem::TestsFail(_)));
+            let plan = matches!(problems[..], [Problem::OnlyAnnounced(_)]);
+            let now = (run.changes, run.proofs.len());
+            let more = sent_back == 0 || sent_back < 5 && (tests && now.0 > then.0 || plan && now.1 > then.1);
+            if problems.is_empty() || closing || !more {
                 // The second try can be worse than the first.
                 let (mut text, problems) = match first_try {
-                    Some((text, p)) if p.len() < problems.len() => (text, p),
+                    Some((text, p)) if p.len() < problems.len() && !tests => (text, p),
                     _ => (r.text, problems),
                 };
                 if r.cut {
@@ -468,6 +484,7 @@ impl Agent {
             self.push(Msg::Assistant { text: r.text.clone(), calls: vec![] });
             self.push(Msg::automatic(format!("[automatic check] {}", fix.join(" "))));
             first_try = Some((r.text, problems));
+            (sent_back, then) = (sent_back + 1, now);
         }
     }
 

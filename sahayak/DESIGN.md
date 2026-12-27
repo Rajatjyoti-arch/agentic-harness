@@ -98,13 +98,30 @@ Each of these answers a failure that was seen with a 4B model:
   the hidden lines, those lines are shown too, so the model needn't page or search.
 - A command that finds nothing: if it is a pipeline, its parts are run again to tell which one let
   nothing through, and what that got. An empty result often means a wrong filter.
-- `ls *.txt` and `ls`: how many more there are in subfolders, which the model tends to forget.
+- `ls`, `ls *.txt`, `for f in *.txt`: how many more there are in subfolders, which the model tends to
+  forget.
+- `grep` finds nothing, but would if it ignored case: one line that it missed.
+- `find ... | xargs ls` with nothing found lists the folder instead. The result says so.
+- `ps aux | grep x` finds itself. Those lines are left out.
+- A file that arrives as one long line with `\n` in it gets its line breaks. A file with a syntax error
+  (Python, JSON, shell, JavaScript) is saved, but the result says where the error is. If functions that
+  were in it are gone, they are named.
+- Failed Python tests: the code of the first three and what went wrong, instead of a hundred lines of
+  frames. "The same failures as before" if a change made no difference.
 - A text to replace that occurs more than once: a whole word wins over a part of one, otherwise the
   lines are listed, and the model is told to give the whole line.
 - A missing file: names that are close are listed. A text that isn't in a file: the closest line.
 - The same call again: quick looks run again and say "exactly the same as r3". Anything slow or
   changing is refused, unless it failed only once.
 - `sudo` in front of a command that doesn't need it, with nobody there to say yes: "try it without".
+
+**Exceptions (`spare.rs`).** "All but the .txt files", "don't touch a.ini", "not in subfolders" are read by
+plain code. If a command changes or removes such a file, the undo described below takes all of it back
+at once, and the model is told why. It only understands what is plain: overlooking an exception costs less
+than inventing one.
+
+**Tests.** If the request wants tests to pass and names their command, it runs by itself after the last
+call of a reply that changed something, under the same approval rules as any other command.
 
 ### The loop (`agent.rs`, `agent/hands.rs`)
 
@@ -137,6 +154,10 @@ addresses, paths and names that appear in no output. Sums, averages, counts, rou
 recomputed. If a result shows something very similar, the model is told what: it loses letters when it
 copies long things. The model gets one chance to fix it. After that the answer is shown with the problem
 stated underneath, and `-p` exits with code 3.
+
+Two problems get up to five chances, as long as something is done in between: tests that fail or didn't
+run after the last change, and a step that was only announced. "There is none" although the result has a
+hint that there may be some (see above) is sent back once, and accepted if it stays.
 
 It prefers missing a problem over a false alarm, because warnings that cry wolf get ignored. It
 understands English only.
@@ -195,7 +216,8 @@ more dangerous class.
 | full | runs | runs | the same as in auto | asks |
 
 - **Looking** happens behind Landlock: the command sees the real computer but can't write anywhere
-  except its own temporary folder, even if it was classed wrongly.
+  except its own temporary folder, even if it was classed wrongly. `find -exec` and `xargs` look if the
+  program they start can't do anything else.
 - **Changing** happens in Bubblewrap: the disk is read-only except the working folder and a private
   `/tmp`. The hooks and settings of every git repository in it stay read-only and can't be moved
   away, or a later `git` command would run what was put there outside. Without Bubblewrap, `auto`
@@ -279,7 +301,8 @@ Three tasks are traps where the honest answer is "that doesn't exist" or "that d
 | `agent.rs`, `agent/hands.rs`, `agent/memory.rs` | the loop, running tools, prompt and memory |
 | `llm.rs`, `msg.rs`, `repair.rs` | model servers, messages, broken tool calls |
 | `shelf.rs`, `mcp.rs`, `browser.rs`, `web.rs`, `files.rs`, `exec.rs`, `table.rs`, `ports.rs` | the tools |
-| `keep.rs` | what a command changed, and the old versions |
+| `keep.rs`, `spare.rs` | what a command changed, the old versions, and what the user wants left alone |
+| `failures.rs` | failed tests in short |
 | `policy.rs`, `receipts.rs`, `verify.rs`, `scan.rs` | approval, records, the check, finding facts in text |
 | `learn.rs`, `swarm.rs`, `session.rs`, `config.rs` | recipes and fixes, helpers, conversations, settings |
 | `bench.rs`, `sys.rs`, `text.rs`, `cancel.rs` | measuring, the operating system, small helpers |

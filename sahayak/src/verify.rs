@@ -19,6 +19,8 @@ pub struct Proof {
     pub looks: bool,
     /// The output is what a file or a page says, so words like "error" in it mean nothing.
     pub content: bool,
+    /// It ran tests.
+    pub test: bool,
     /// The model was shown only a part. This is the name under which it can search all of it.
     pub cut: Option<String>,
     pub args: String,
@@ -40,9 +42,15 @@ pub enum Problem {
     HidFailure(String),
     /// "Nothing found" after seeing only a part of this file or result.
     SawPart(String),
+    /// "There is none", although the result has this hint that there may be some. It can be right.
+    Overlooked(String),
     FalseAction(String),
     /// The user wants something changed, and got advice.
     OnlyLooked,
+    /// The tests have to pass, but nobody ran them after the last change,
+    NotTested,
+    /// or they failed with this.
+    TestsFail(String),
     Unsupported(Vec<String>),
 }
 
@@ -57,8 +65,11 @@ impl Problem {
             Problem::WrongTarget(t) => format!("The user asked about {t}, but no tool was used on it. Do that now."),
             Problem::HidFailure(l) => format!("A tool reported a problem: \"{l}\". Its result can't be trusted. Call it again with corrected arguments. Only if that is impossible, tell the user what went wrong."),
             Problem::SawPart(n) => format!("You saw only a part of {n}. Before you say that something is not there, search all of it: read path=\"{n}\" text=\"...\"."),
+            Problem::Overlooked(h) => format!("You say that there is none, but the result has this hint: {h} Look into that with a tool now, and then answer."),
             Problem::FalseAction(s) => format!("You wrote \"{s}\", but no tool did that. Do it with a tool now, or correct the answer."),
             Problem::OnlyLooked => "The user asked for a change, but you only looked and nothing was changed. Make the change with a tool now.".into(),
+            Problem::NotTested => "The tests have to pass, but they have not been run since the last change. Run them now.".into(),
+            Problem::TestsFail(l) => format!("The tests still fail: \"{l}\". Look at what they expect, fix the cause in the code, and run them again."),
             Problem::Unsupported(f) => {
                 let maths = f.iter().any(|f| f.parse::<f64>().is_ok());
                 let how = if maths { " Don't calculate in your head: run a command that prints the number." } else { "" };
@@ -76,8 +87,11 @@ impl Problem {
             Problem::WrongTarget(t) => format!("No tool was used on {t}."),
             Problem::HidFailure(l) => format!("The answer leaves out a problem: {l}"),
             Problem::SawPart(n) => format!("It says nothing was found, but saw only a part of {n}."),
+            Problem::Overlooked(h) => format!("There may be some after all: {h}"),
             Problem::FalseAction(s) => format!("The answer says \"{s}\", but no tool did that."),
             Problem::OnlyLooked => "Nothing was changed.".into(),
+            Problem::NotTested => "The tests were not run after the last change.".into(),
+            Problem::TestsFail(l) => format!("The tests fail: {l}"),
             Problem::Unsupported(f) => format!("Not found in any result: {}", f.join(", ")),
         }
     }
@@ -142,6 +156,72 @@ const EXPLAIN: &[&str] = &[
     "how does", "what is a ", "what is an ", "what are the difference", "what is the difference", "explain", "why ", "what does",
     "tell me about",
 ];
+
+/// Commands that run tests, by the words in them that never change.
+const RUNNERS: &[&str] = &[
+    "-m unittest", "-m pytest", "pytest", "cargo test", "cargo nextest", "npm test", "npm run test", "npx jest", "npx vitest",
+    "yarn test", "pnpm test", "bun test", "deno test", "go test", "make test", "make check", "ctest", "mvn test", "gradle test",
+    "gradlew test", "dotnet test", "rspec", "phpunit", "tox", "node --test", "zig test", "swift test", "mix test",
+];
+
+pub fn is_test(command: &str) -> bool {
+    RUNNERS.iter().any(|r| whole(command, r))
+}
+
+/// Whether a request is done only when tests pass. "Which tests fail?" is not.
+fn wants_tests(request: &str) -> bool {
+    let low = request.to_lowercase();
+    let has = |list: &[&str]| words(&low).iter().any(|w| list.contains(w));
+    let work = [
+        "fix", "make", "finish", "implement", "complete", "repair", "get", "until", "correct", "solve", "change", "write", "add",
+        "update", "refactor",
+    ];
+    has(&["test", "tests"])
+        && has(&["pass", "passes", "passing", "fail", "fails", "failing", "failed", "succeed", "green", "broken", "fix"])
+        && sentences(&low).into_iter().any(|s| {
+            let point = to_the_point(s);
+            let words = words(&point);
+            !words.first().is_some_and(|w| QUESTION.contains(w)) && words.iter().any(|w| work.contains(w))
+        })
+}
+
+/// The command for the tests that have to pass, if the request names it.
+pub fn test_command(request: &str) -> Option<String> {
+    if !wants_tests(request) {
+        return None;
+    }
+    let (line, at, runner) = request.lines().find_map(|l| {
+        let first = RUNNERS.iter().filter_map(|r| l.find(r).filter(|i| ends_here(l, *i, r.len())).map(|i| (i, *r)));
+        first.min_by_key(|(i, r)| (*i, std::cmp::Reverse(r.len()))).map(|(i, r)| (l, i, r))
+    })?;
+    // "python3" belongs to "-m unittest".
+    let start = if runner.starts_with('-') { line[..at].trim_end().rfind([' ', '`', '"', '\''])? + 1 } else { at };
+    if let Some(quote) = line[..start].chars().next_back().filter(|c| "`\"'".contains(*c)) {
+        return line[start..].split(quote).next().map(str::to_string);
+    }
+    // "pytest -q tests/ until it passes": only what looks like an argument belongs to it.
+    let (mut end, mut option) = (at + runner.len(), false);
+    for word in line[end..].split_inclusive(' ') {
+        let bare = word.trim();
+        // "./..." is an argument, "tests/." the end of a sentence.
+        let arg = bare.strip_suffix(['.', ',', ')', ';']).filter(|_| !bare.ends_with("...")).unwrap_or(bare);
+        if !(arg.is_empty() || option || arg.starts_with('-') || arg.contains(['.', '/', '_', ':', '=', '*'])) {
+            break;
+        }
+        end += word.trim_end().len() - (bare.len() - arg.len());
+        if arg != bare {
+            break;
+        }
+        end += word.len() - word.trim_end().len();
+        option = arg.starts_with('-') && arg.len() > 1;
+    }
+    Some(line[start..end].trim_end().to_string())
+}
+
+/// Whether something was changed after the tests last ran.
+pub fn untested(proofs: &[Proof]) -> bool {
+    proofs.iter().rposition(|p| p.ok && !p.looks && !p.test) > proofs.iter().rposition(|p| p.test)
+}
 
 fn words(low: &str) -> Vec<&str> {
     low.split(|c: char| !(c.is_alphanumeric() || c == '\'')).filter(|w| !w.is_empty()).collect()
@@ -245,6 +325,14 @@ pub fn warning(out: &str) -> Option<String> {
         WARNINGS.iter().any(|w| l.contains(w))
     };
     (out.len() < 4000).then(|| out.lines().find(hit)).flatten().map(|l| one_line(l, 160))
+}
+
+/// How the hints begin that a result may show less than there is.
+const HINTS: &[&str] =
+    &[" let nothing through. It got ", " leaves out ", "grep minds capital letters.", "` found nothing. Then xargs "];
+
+fn hint(p: &Proof) -> Option<&str> {
+    p.out.lines().rev().find(|l| l.starts_with('[') && HINTS.iter().any(|h| l.contains(h)))
 }
 
 const DONE_CHANGE: &[&str] = &[
@@ -479,7 +567,11 @@ impl Evidence {
                 let bare = t.split("://").nth(1).unwrap_or(t).trim_start_matches("www.");
                 self.low.contains(bare.split(['?', '#']).next().unwrap_or(bare))
             }
-            Kind::Hash => self.low.contains(t),
+            // Git shows only the start of its long ones.
+            Kind::Hash => self.low.match_indices(t).any(|(i, _)| {
+                let hex = |c: Option<char>| c.is_some_and(|c| c.is_ascii_hexdigit());
+                t.len() <= 12 || !hex(self.low[..i].chars().next_back()) && !hex(self.low[i + t.len()..].chars().next())
+            }),
             _ => false,
         }
     }
@@ -588,7 +680,8 @@ pub fn made_up(tool: &str, args: &str, known: &str, proofs: &[Proof]) -> Option<
     })
 }
 
-/// Small models lose a letter or two when they copy something long. What a result really shows.
+/// Small models lose a letter or two when they copy something long, or stop in the middle of it.
+/// What a result really shows.
 fn meant(wrong: &str, outs: &[&str]) -> Option<String> {
     let wrong: Vec<char> = wrong.to_lowercase().chars().collect();
     let alike = |word: &str| {
@@ -597,7 +690,8 @@ fn meant(wrong: &str, outs: &[&str]) -> Option<String> {
         let end =
             word[start..].iter().rev().zip(wrong[start.min(wrong.len())..].iter().rev()).take_while(|(a, b)| a == b).count();
         let (same, long) = (start + end, word.len().max(wrong.len()));
-        (long >= 8 && same < long && same * 4 >= long * 3).then_some(same)
+        let cut_off = start > 12 && start == wrong.len();
+        (long >= 8 && same < long && (same * 4 >= long * 3 || cut_off)).then_some(same)
     };
     // "54 65 78" is also 546578.
     let words = outs
@@ -670,6 +764,18 @@ pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) ->
     }
 
     let mut problems = Vec::new();
+    if wants_tests(request) {
+        let last = proofs.iter().rev().find(|p| p.test);
+        if last.is_none() && proofs.iter().all(|p| p.looks) {
+            problems.push(Problem::OnlyLooked);
+        } else if untested(proofs) || last.is_none() {
+            problems.push(Problem::NotTested);
+        } else if let Some(p) = last.filter(|p| !p.ok) {
+            let telling = |l: &&str| !l.trim().is_empty() && !l.starts_with('[');
+            let error = p.out.lines().rev().find(|l| l.contains("Error")).or(p.out.lines().rev().find(telling));
+            problems.push(Problem::TestsFail(one_line(error.unwrap_or("no output"), 160)));
+        }
+    }
     if !admits {
         let used: Vec<String> = proofs.iter().map(|p| format!("{}\n{}", p.args, p.out)).collect();
         let touched = Evidence::new(&used.iter().map(String::as_str).collect::<Vec<_>>(), &[], "");
@@ -691,11 +797,12 @@ pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) ->
             || ["success", "complete", "finished", "done", "passed", "works", "everything"].iter().any(|w| low.contains(w));
         let open = proofs.iter().rposition(|p| !p.ok && !p.looks).filter(|i| proud && proofs[i + 1..].iter().all(|p| p.looks));
         let last_ok = proofs.iter().rev().find(|p| p.ok);
-        if let Some(p) = proofs.last().filter(|p| !p.ok).or(open.map(|i| &proofs[i])).filter(|p| !p.out.starts_with(SAID_NO)) {
+        let failed = proofs.last().filter(|p| !p.ok).or(open.map(|i| &proofs[i]));
+        if let Some(p) = failed.filter(|p| !p.out.starts_with(SAID_NO) && !(p.test && !problems.is_empty())) {
             let said = |l: &&str| !l.trim().is_empty() && !l.starts_with('[');
             let line = p.out.lines().rev().find(said).unwrap_or("the tool failed");
             problems.push(Problem::HidFailure(one_line(line, 160)));
-        } else if says_nothing_found(&prose)
+        } else if (says_nothing_found(&prose) || words(&low_prose).contains(&"0"))
             && let Some(p) = last_ok
         {
             // Only the last run counts: an earlier one may have been put right.
@@ -703,6 +810,8 @@ pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) ->
                 problems.push(Problem::HidFailure(w));
             } else if let Some(name) = p.cut.as_ref().filter(|_| p.looks) {
                 problems.push(Problem::SawPart(name.clone()));
+            } else if let Some(h) = proofs.iter().rev().find(|p| p.ok && p.looks).and_then(hint) {
+                problems.push(Problem::Overlooked(h.to_string()));
             }
         }
     }
@@ -763,9 +872,10 @@ pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) ->
     for (_, block) in blocks.into_iter().filter(|(output, _)| *output) {
         let lines = block.iter().map(|l| l.trim_start().trim_start_matches(['$', '#', '>', ' '])).filter(|l| l.trim().len() > 3);
         let (real, other): (Vec<&str>, Vec<&str>) = lines.partition(|l| ev.quotes(l));
-        if real.iter().any(|l| l.len() > 5) {
-            missing.extend(other.into_iter().map(|l| one_line(l, 60)));
-        }
+        // Nobody knows a checksum by heart.
+        let sum = |l: &&str| scan::facts(l).iter().any(|f| f.kind == Kind::Hash && f.text.len() > 12 && !ev.has(f.kind, &f.text));
+        let shown = real.iter().any(|l| l.len() > 5);
+        missing.extend(other.into_iter().filter(|l| shown || sum(l)).map(|l| one_line(l, 60)));
     }
     if !missing.is_empty() {
         missing.truncate(6);
@@ -849,6 +959,44 @@ mod tests {
     }
 
     #[test]
+    fn finds_the_command_for_the_tests() {
+        for (request, command) in [
+            ("Finish a.py so that the tests pass. They run with: python3 -m unittest a_test", "python3 -m unittest a_test"),
+            ("make the failing test pass, it's `cargo test -p core parser`, thanks", "cargo test -p core parser"),
+            ("Run pytest -q tests/unit until the tests pass.", "pytest -q tests/unit"),
+            ("The tests fail.\nnpm test -- --run\nFix it", "npm test -- --run"),
+            ("go test ./... fails, fix the test", "go test ./..."),
+        ] {
+            assert_eq!(test_command(request).as_deref(), Some(command), "{request}");
+        }
+        let others = [
+            "run cargo test",
+            "fix the failing test",
+            "What does pytest do if a test fails?",
+            "run pytest and list the tests that fail",
+        ];
+        for none in others {
+            assert_eq!(test_command(none), None, "{none}");
+        }
+    }
+
+    #[test]
+    fn tests_that_have_to_pass_have_to_run_last() {
+        let q = "Finish a.py so that the tests pass.";
+        let test = |ok, out: &str| Proof { ok, test: true, ..ran("python3 -m unittest a_test", out) };
+        let write = || ran("a.py def f(): pass", "Replaced a.py");
+        let said = "a.py is finished.";
+        assert_eq!(check(q, said, &[write()], ""), vec![Problem::NotTested]);
+        assert_eq!(check(q, said, &[test(true, "OK"), write()], ""), vec![Problem::NotTested]);
+        assert_eq!(check(q, said, &[write(), test(true, "OK")], ""), vec![]);
+        let bad = [write(), test(false, "AssertionError: 1 != 2\n\nFAILED (failures=1)\n[failed with exit code 1]")];
+        assert_eq!(check(q, said, &bad, ""), vec![Problem::TestsFail("AssertionError: 1 != 2".into())]);
+        assert_eq!(check("write a.py", said, &[write()], ""), vec![]);
+        // "Put this into a.py: ..."
+        assert_eq!(check(q, said, &[looked("a.py", "def f(): pass")], ""), vec![Problem::OnlyLooked]);
+    }
+
+    #[test]
     fn knows_what_was_miscopied() {
         let hex = [looked("od -An -tx1 -N16 a.txt", " 54 65 78 74 20 66 69 6c 65 20 37 20 77 69 74 68")];
         let p = check("give me a.txt as hex", "It is 546578742066696c653777697468.", &hex, "");
@@ -859,6 +1007,31 @@ mod tests {
         assert!(matches!(&p[..], [Problem::Unsupported(f)] if f[0].ends_with("(a result shows ./src/deep/main.rs)")), "{p:?}");
         assert_eq!(meant("20017", &["20064 open"]), None);
         assert_eq!(meant("192.168.1.77", &["10.0.0.5 up"]), None);
+    }
+
+    #[test]
+    fn an_empty_result_may_have_a_reason() {
+        let hint = "[`grep -E '^[0-9]+'` let nothing through. It got 2 line(s), such as: -rw-r--r-- a.php]";
+        let run = [looked("find . -name '*.php' | xargs ls -l | grep -E '^[0-9]+' | wc -l", &format!("0\n{hint}"))];
+        let q = "count the lines in all php files";
+        assert_eq!(check(q, "There are 0 lines in all PHP files.", &run, ""), vec![Problem::Overlooked(hint.into())]);
+        assert_eq!(check(q, "I could not count them.", &run, ""), vec![]);
+        assert_eq!(check(q, "There are 0 lines in all PHP files.", &[looked("cat *.php | wc -l", "0")], ""), vec![]);
+        let hint = "[ls leaves out 16 more files inside a/ (12), b/ (4)]";
+        let run = [looked("ls -A", &format!(".x\na\nb\n{hint}")), ran("rm .x", "[removed 1: .x]")];
+        let p = check("delete all hidden files here", "Deleted .x. There were no other hidden files.", &run, "");
+        assert_eq!(p, vec![Problem::Overlooked(hint.into())]);
+    }
+
+    #[test]
+    fn a_checksum_is_copied_whole_or_not_at_all() {
+        let sums = [looked("md5sum *", "7f913e21eb0ecb91b39943f2016dc7a3  a\nd033b9c133f546e229de4b7022546aad  b")];
+        let ask = |a: &str| check("md5 of a and b", a, &sums, "");
+        assert_eq!(ask("a: 7f913e21eb0ecb91b39943f2016dc7a3"), vec![]);
+        assert_eq!(ask("The commit is 7f913e2."), vec![]);
+        assert!(matches!(&ask("a: 7f913e21eb0ecb91b3")[..], [Problem::Unsupported(f)] if f[0].contains("(a result shows 7f91")));
+        let glued = "Together:\n```\n7f913e21eb0ecb91b39943f2016dc7a3d033b9c133f546e229de4b7022546aad\n```";
+        assert!(matches!(&ask(glued)[..], [Problem::Unsupported(_)]));
     }
 
     #[test]

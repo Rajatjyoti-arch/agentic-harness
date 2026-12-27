@@ -288,6 +288,8 @@ fn build(job: &Job<'_>) -> Command {
         ("GIT_PAGER", "cat"),
         ("GIT_TERMINAL_PROMPT", "0"),
         ("PYTHONUNBUFFERED", "1"),
+        // Python takes its compiled copy for current if a file changed twice within a second.
+        ("PYTHONDONTWRITEBYTECODE", "1"),
         ("DEBIAN_FRONTEND", "noninteractive"),
     ] {
         cmd.env(k, v);
