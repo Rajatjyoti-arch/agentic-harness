@@ -160,6 +160,11 @@ impl Ui {
             }
             Live::Waiting { .. } => {}
             Live::Thinking(s) => {
+                // What it has written so far was no answer yet.
+                if self.open.get() == Open::Text {
+                    self.close();
+                    self.reply.borrow_mut().clear();
+                }
                 let (since, mut words) = self.thinking.get().unwrap_or((Instant::now(), 0));
                 words += s.split_whitespace().count();
                 self.thinking.set(Some((since, words)));

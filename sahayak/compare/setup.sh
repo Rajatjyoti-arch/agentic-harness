@@ -16,6 +16,7 @@ case $1 in
   claude) from_npm @anthropic-ai/claude-code@2.1.358 ;;
   dsh) from_npm @deepseek-ai/dsh@0.3.0-rc.5 ;;
   gemini) from_npm @google/gemini-cli@0.74.1 ;;
+  openclaw) from_npm openclaw@2026.12.22 ;;
   # Always the newest: Google offers no other. It was 1.6.4.
   antigravity) curl -fsSL https://antigravity.google/cli/install.sh | HOME=$PWD bash -s -- --dir "$PWD/node_modules/.bin" ;;
   hermes)

@@ -90,6 +90,15 @@ model:
 T
     clean HERMES_HOME="$home/.hermes" HERMES_YOLO_MODE=1 HERMES_LOCAL_STREAM_STALE_TIMEOUT=1800 hermes -z "$PROMPT"
     ;;
+  openclaw)
+    # 32k is what its own setup takes for a local model.
+    cat > "$home/openclaw.json" <<T
+{"agents": {"defaults": {"model": {"primary": "ollama/$MODEL"}}},
+ "models": {"providers": {"ollama": {"baseUrl": "$URL", "apiKey": "ollama-local", "api": "ollama", "timeoutSeconds": 1800,
+  "models": [{"id": "$MODEL", "name": "$MODEL", "input": ["text"], "contextTokens": 32768, "params": {"num_ctx": 32768}}]}}}}
+T
+    clean openclaw agent exec --config "$home/openclaw.json" "$PROMPT"
+    ;;
   # These two only speak Google's API, so gemini.py translates between them and the model server.
   gemini | antigravity)
     [ -n "${TRANSLATED:-}" ] || TRANSLATED=1 exec python3 -I "$here/gemini.py" "$0" "$name"

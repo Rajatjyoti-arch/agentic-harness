@@ -87,6 +87,11 @@ user's message. If none fits, only their names are given, once. Folder, date, th
 `AGENTS.md` also go into the first user message, never into the system prompt. So the prefix never
 changes and is read once.
 
+There is one exception. Ollama drops a call of a tool that it wasn't told about, and hands on an empty reply.
+When that happens, the described tools are declared like the core ones and the model is asked again, which costs
+100 to 280 tokens. Models that always think tend to call them that way, so for those they are declared at the
+start of a conversation.
+
 A tool call is repaired before it is refused: near-miss names, renamed arguments, broken JSON and
 calls written as plain text are accepted. A shelf tool called directly works as through `use_tool`,
 and a shell command given to the wrong tool goes to `run`.
@@ -137,7 +142,9 @@ Each of these answers a failure that was seen with a 4B model:
   model copies it from there. One that differs from the current folder by a slip is corrected, unless
   the user or a result has spoken of that other folder.
 - `sudo` in front of a command that doesn't need it, with nobody there to say yes: "try it without".
-- "my file.txt" taken for two files by `xargs` or `$(...)`: the real name, and what copes with it.
+- `find` and `ls` show names with a blank in quotes, because a 4B model took `./photo 5.jpeg` for a file in the
+  folder `photo`. If `xargs` or `for f in $(...)` takes one for two files, it gets the real name and, for the
+  loop, the same command written so that it copes with blanks.
 - A web search that brings back mostly the same pages: only what is new.
 - A reply that goes round in circles is stopped, and so is a call that hits the output limit. Half a
   file is never written.
@@ -172,7 +179,10 @@ At most 25 steps. The turn is closed after that, after three repeats without any
 two replies that hit the output limit: the model gets one last chance to answer, without tools.
 
 Thinking is off unless the settings say otherwise. Some models can only think (Ollama's `qwen3:4b`
-is one). Their thinking is shown as progress, and the user is told which model answers directly.
+is one). Their thinking is shown as progress, and the user is told which model answers directly. A thought is
+ended after 150 tokens, and the model goes on from there. If it goes on thinking in its answer ("Total: 8.
+Wait, let me count again"), which happened in 5 of 81 replies and cost up to 1,500 tokens, that is stopped too
+and becomes a part of the thought.
 
 ### Memory (`agent/memory.rs`, `llm.rs`)
 

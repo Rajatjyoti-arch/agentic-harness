@@ -19,11 +19,12 @@ sahayak bench --model qwen3:4b-instruct --minutes 30 --with opencode="$PWD/run.s
 | `antigravity` | [Google Antigravity CLI](https://antigravity.google/docs/cli/install) | the newest |
 | `gemini` | [Gemini CLI](https://github.com/google-gemini/gemini-cli) | 0.74.1 |
 | `hermes` | [Hermes Agent](https://github.com/NousResearch/hermes-agent) | 0.19.0 |
+| `openclaw` | [OpenClaw](https://github.com/openclaw/openclaw) | 2026.12.22 |
 | `harness2` | [Google Harness²](https://github.com/google-research/harness2) | 6868817 |
 
 `run.sh` shows the settings of each. They follow Ollama's own instructions for these harnesses where
 there are any. All of them may do everything without asking, which Sahayak may not: it runs in
-`auto` mode, with its sandbox.
+`auto` mode, with its sandbox. OpenClaw needs Node.js 24.16 or newer.
 
 - **Gemini CLI and Antigravity** only speak Google's API. `gemini.py` translates.
 - **Harness²** improves another agent instead of being one. `harness2_jobs.py` connects it through its

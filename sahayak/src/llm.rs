@@ -213,6 +213,20 @@ impl Llm {
             t.thought.push_str(ENOUGH);
         }
         let mut r = self.send(ask, &Part::Rest(&t.thought), cancel, live).await?;
+        for _ in 0..2 {
+            if r.thought.is_empty() || !r.text.is_empty() || !r.calls.is_empty() {
+                break;
+            }
+            // It went on thinking in its answer, so that belongs to the thought too.
+            live(Live::Thinking(&r.thought));
+            t.thought = format!("{} {}{ENOUGH}", t.thought.trim_end_matches(ENOUGH), r.thought);
+            t.stats.output += r.stats.output;
+            t.stats.total_ms += r.stats.total_ms;
+            r = self.send(ask, &Part::Rest(&t.thought), cancel, live).await?;
+        }
+        if r.text.is_empty() && r.calls.is_empty() {
+            r.text = std::mem::take(&mut r.thought);
+        }
         // To everybody else it was one request.
         let again = r.stats.prompt.saturating_sub(r.stats.cached);
         let (prompt, first_ms) = (t.stats.prompt, t.stats.first_ms);
@@ -403,6 +417,11 @@ impl Llm {
                 {
                     break 'reply;
                 }
+                if let (Part::Rest(_), Some(end)) = (part, doubts(&reply.text)) {
+                    reply.thought = reply.text[..end].trim().to_string();
+                    reply.text.clear();
+                    break 'reply;
+                }
                 // Small models can go round in circles until the output limit, which takes minutes.
                 // Leaving stops the server too.
                 for s in [&mut reply.text, &mut reply.thought] {
@@ -419,6 +438,10 @@ impl Llm {
             parse.line(line.trim(), &mut reply).map_err(Fail::Final)?;
         }
         parse.finish(&mut reply);
+        // Or it notices by itself that it was still thinking.
+        if let (Part::Rest(_), Some((thought, answer))) = (part, reply.text.rsplit_once("\n</think>")) {
+            (reply.thought, reply.text) = (thought.to_string(), answer.trim_start().to_string());
+        }
         reply.cut |= circles && reply.text.rfind(CALL) > reply.text.rfind("</tool_call>");
         if reply.stats.output == 0 {
             reply.stats.output = said;
@@ -518,6 +541,15 @@ impl Llm {
         let ask = Ask { msgs, tools, names: &[], think: false, max_tokens: 1, temperature: 0.2, enough: &|_| false };
         self.chat(&ask, cancel, &|_| {}).await.ok().map(|r| r.stats)
     }
+}
+
+/// Where a model that had to stop thinking goes on with it in its answer: "8 files. Wait, let me count".
+fn doubts(text: &str) -> Option<usize> {
+    let starts = |i: &usize| {
+        let before = text[..*i].trim_end_matches(' ');
+        before.is_empty() || before.ends_with(['.', '!', '?', ':', '\n'])
+    };
+    ["Wait, ", "But wait, ", "Hmm, "].iter().filter_map(|w| text.match_indices(w).map(|(i, _)| i).find(starts)).min()
 }
 
 /// Ollama reads tool calls itself, and gives up on the whole reply if one is malformed.
@@ -797,7 +829,7 @@ mod tests {
         let url = format!("http://{}", l.local_addr().unwrap());
         let server = async {
             let mut seen = Vec::new();
-            while seen.len() < 3 {
+            while seen.len() < 4 {
                 let (mut s, _) = l.accept().await.unwrap();
                 let r = request(&mut s).await.unwrap();
                 let body: Value = serde_json::from_slice(&r.body).unwrap();
@@ -810,7 +842,12 @@ mod tests {
                 let reply = match seen.len() {
                     0 => show.to_string(),
                     1 => format!("{}\n{}\n", json!({"message": {"thinking": "Let me see"}}), end("length", 500, 400, 150)),
-                    _ => format!("{}\n{}\n", json!({"message": {"content": "Seven."}}), end("stop", 660, 650, 3)),
+                    2 => format!("{}\n", json!({"message": {"content": "It is 8. Wait, let me count"}})),
+                    _ => format!(
+                        "{}\n{}\n",
+                        json!({"message": {"content": "So 7.\n</think>\n\nSeven."}}),
+                        end("stop", 660, 650, 3)
+                    ),
                 };
                 respond(&mut s, "200 OK", "application/json", &reply).await;
                 seen.push(body);
@@ -828,8 +865,20 @@ mod tests {
         assert_eq!(seen[2]["options"]["num_predict"], 900);
         let given = seen[2]["messages"].as_array().unwrap().last().unwrap();
         assert_eq!((&given["role"], &given["thinking"]), (&json!("assistant"), &json!(format!("\nLet me see{ENOUGH}\n"))));
+        // Thinking on in the answer, it is stopped, and that counts as thought.
+        let given = seen[3]["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(given["thinking"], json!(format!("\nLet me see It is 8.{ENOUGH}\n")));
         // It read 100 and 10 new tokens, and looks like one request.
-        assert_eq!((r.text.as_str(), r.stats.prompt, r.stats.cached, r.stats.output), ("Seven.", 500, 390, 153));
+        assert_eq!((r.text.as_str(), r.stats.prompt, r.stats.cached, r.stats.output), ("Seven.", 500, 390, 154));
+    }
+
+    #[test]
+    fn knows_thinking_aloud() {
+        assert_eq!(doubts("Total: 8.\n\nWait, let me count again."), Some(11));
+        assert_eq!(doubts("It is valid. But wait, the user says"), Some(13));
+        for s in ["2. Wait for the server.", "He said: \"Wait, I'm coming.\"", "Please wait, it takes a minute.", "Wait"] {
+            assert_eq!(doubts(s), None, "{s}");
+        }
     }
 
     #[test]
