@@ -112,8 +112,9 @@ Each of these answers a failure that was seen with a 4B model:
 - `ps aux | grep x` finds itself. Those lines are left out.
 - `echo "a\nb" > file` writes these four characters in some shells and a new line in others. It is told which.
 - `cd app && zip -r app.zip .` puts the archive into `app`. If the request names it without a folder, that is said.
-- `split(",")` comes back as `split("|")` when the model changes a file, because it writes it inside of JSON, where
-  `","` would end a text. It is put right, unless a `|` has come up in the request or in a result.
+- When it copies code out of a file, a 4B model garbles short texts such as `", "`, `","` and `"</"`, because it
+  writes them inside of JSON, where they look like the end of a text: `split(",")` comes back as `split("|")`. If
+  the line is otherwise as it was, it is put right.
 - A file that arrives as one long line with `\n` in it gets its line breaks. A file with a syntax error
   (Python, JSON, shell, JavaScript) is saved, but the result says where the error is. If functions that
   were in it are gone, they are named.
@@ -191,8 +192,8 @@ model. A file can't be overwritten with such a mask. Ordinary passwords can't be
 
 Before an answer is shown, plain code looks for: nothing was run although the request needs it; the
 target the user named was never touched; a failure or a warning ("host seems down") that the answer
-leaves out; "nothing found" after seeing only a part; a claimed change that never happened; numbers,
-addresses, paths and names that appear in no output. Sums, averages, counts, rounding and units are
+leaves out; "nothing found" after seeing only a part; a claimed change that never happened; no name in the
+answer to "which files"; numbers, addresses, paths and names that appear in no output. Sums, averages, counts, rounding and units are
 recomputed. If a result shows something very similar, the model is told what: it loses letters when it
 copies long things. The model gets one chance to fix it. After that the answer is shown with the problem
 stated underneath, and `-p` exits with code 3.

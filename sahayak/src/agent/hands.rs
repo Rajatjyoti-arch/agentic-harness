@@ -101,6 +101,7 @@ impl Agent {
         }
         let words: Vec<&str> = request.split_whitespace().map(bare).collect();
         let about = ["file", "files", "folder", "folders", "directory", "directories"];
+        let here = ["project", "repo", "repository", "codebase"];
         // "docs" may be a word like any other, but "in docs" and "the docs folder" name it.
         let leads = |w: &&str| about.contains(w) || ["in", "into", "from", "of", "under", "inside", "below", "to"].contains(w);
         let named: Vec<&str> = (0..words.len())
@@ -113,7 +114,7 @@ impl Agent {
             .collect();
         match named[..] {
             [one] if files::resolve(&self.cwd, one).is_dir() => Some(one),
-            [] if words.iter().any(|w| about.contains(&w.to_lowercase().as_str())) => Some("."),
+            [] if words.iter().map(|w| w.to_lowercase()).any(|w| about.iter().chain(&here).any(|a| *a == w)) => Some("."),
             _ => None,
         }
     }

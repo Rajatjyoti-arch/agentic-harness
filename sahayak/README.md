@@ -2,7 +2,7 @@
 
 An AI agent for your own computer that works with small local models. It runs commands, edits
 files, reads the web, drives a browser, talks to MCP servers, and splits big jobs between several
-agents. It is one 4 MB program that needs about 8 MB of RAM, so your memory goes to the model.
+agents. It is one 5 MB program that needs about 8 MB of RAM, so your memory goes to the model.
 
 Every answer is checked against what really ran. If the model claims something that no tool showed,
 Sahayak tells you.

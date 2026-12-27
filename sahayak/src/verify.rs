@@ -51,6 +51,8 @@ pub enum Problem {
     /// "There is none", although the result has this hint that there may be some. It can be right.
     Overlooked(String),
     FalseAction(String),
+    /// "Which files are the largest?", and the answer has only their sizes.
+    Unnamed,
     /// The user wants something changed, and got advice.
     OnlyLooked,
     /// A file was written that the program it is for can't read.
@@ -76,6 +78,7 @@ impl Problem {
             Problem::SawPart(n) => format!("You saw only a part of {n}. Before you say that something is not there, search all of it: read path=\"{n}\" text=\"...\"."),
             Problem::Overlooked(h) => format!("Your answer passes over this hint in the result: {h} Look into that with a tool now, and then answer."),
             Problem::FalseAction(s) => format!("You wrote \"{s}\", but no tool did that. Do it with a tool now, or correct the answer."),
+            Problem::Unnamed => "The question is which ones, but your answer names none of them. Look again with a command that shows their names, and name them.".into(),
             Problem::OnlyLooked => "The user asked for a change, but you only looked and nothing was changed. Make the change with a tool now.".into(),
             Problem::Broken(w) => format!("What you wrote doesn't work: {w}. Look at the file as it is now, and correct it."),
             Problem::NotTested => "It has to work, but nobody has tried since the last change. Run it now, or its tests.".into(),
@@ -103,6 +106,7 @@ impl Problem {
             Problem::SawPart(n) => format!("It says nothing was found, but saw only a part of {n}."),
             Problem::Overlooked(h) => format!("Something may be missing: {h}"),
             Problem::FalseAction(s) => format!("The answer says \"{s}\", but no tool did that."),
+            Problem::Unnamed => "The answer doesn't say which ones.".into(),
             Problem::OnlyLooked => "Nothing was changed.".into(),
             Problem::Broken(w) => format!("What was written doesn't work: {w}"),
             Problem::NotTested => "Nobody has tried whether it works since the last change.".into(),
@@ -748,6 +752,24 @@ fn announces(prose: &str) -> Option<String> {
     (plans && !low.contains("let me know") && !low.ends_with('?')).then(|| one_line(last, 120))
 }
 
+/// Whether a request wants to know the names of files or folders.
+fn asks_which(request: &str) -> bool {
+    let low = request.to_lowercase();
+    let words = words(&low);
+    let near = |i: usize| words[..i].iter().rev().take(4);
+    // "Which five files", but not "what does this file do" or "which file format".
+    let verbs = ["do", "does", "did", "is", "are", "was", "were", "can", "should", "will", "has", "have"];
+    let kinds = ["format", "type", "system", "extension", "size", "structure", "permission", "server", "manager"];
+    let most = ["largest", "biggest", "smallest", "newest", "oldest", "latest", "longest"];
+    ["file", "files", "folder", "folders", "directory", "directories"].iter().any(|thing| {
+        words.iter().enumerate().filter(|(_, w)| *w == thing).any(|(i, _)| {
+            let asked = near(i).take_while(|w| !verbs.contains(w)).any(|w| ["which", "what"].contains(w));
+            let kind = words.get(i + 1).is_some_and(|w| kinds.contains(&w.trim_end_matches('s')));
+            (asked || near(i).next().is_some_and(|w| most.contains(w))) && !kind
+        })
+    })
+}
+
 fn says_nothing_found(prose: &str) -> bool {
     let low = format!(" {}", prose.to_lowercase().replace('’', "'"));
     let other = ["longer", "need", "problem", "doubt", "matter", "further"];
@@ -1207,6 +1229,13 @@ pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) ->
         missing.truncate(6);
         problems.push(Problem::Unsupported(missing));
     }
+    if problems.is_empty() && !admits && !has_reason && !changing(&asked_for) && asks_which(request) {
+        let fact = |f: &scan::Fact| matches!(f.kind, Kind::Path | Kind::Url | Kind::Quoted) && !request.contains(&f.text);
+        let shown = |w: &str| w.contains(char::is_alphabetic) && !low_request.contains(&w.to_lowercase());
+        let named = scan::facts(answer).iter().any(fact)
+            || answer.split_whitespace().map(bare).any(|w| shown(w) && outs.iter().any(|o| whole(o, w)));
+        problems.extend((!named).then_some(Problem::Unnamed));
+    }
     problems
 }
 
@@ -1460,6 +1489,29 @@ mod tests {
         assert_eq!(check(q, said, &[write(), run(false, "NameError: x")], ""), vec![Problem::TestsFail("NameError: x".into())]);
         for q in ["Write a.py", "Write a.py, but don't run it", "Write a.py and tell me how to run it"] {
             assert_eq!(check(q, said, &[write()], ""), vec![], "{q}");
+        }
+    }
+
+    #[test]
+    fn which_files_means_their_names() {
+        let sizes =
+            [looked("find /usr/share -type f -printf '%s %p\\n' | sort -n | tail -2 | awk '{print $1}'", "6931011\n16791251")];
+        let named = [looked(
+            "find /usr/share -type f -printf '%s %p\\n' | sort -n | tail -2",
+            "6931011 /usr/share/a.so\n16791251 /usr/share/Lib",
+        )];
+        let bare = "The two largest files under /usr/share are:\n- 16,791,251 bytes\n- 6,931,011 bytes";
+        for q in ["Which two files under /usr/share are the largest?", "show me the 2 largest files under /usr/share"] {
+            assert_eq!(check(q, bare, &sizes, ""), vec![Problem::Unnamed], "{q}");
+            assert_eq!(check(q, "They are a.so and Lib.", &named, ""), vec![], "{q}");
+            assert_eq!(check(q, "The largest one is Lib.", &named, ""), vec![], "{q}");
+            assert_eq!(check(q, "I couldn't find out.", &sizes, ""), vec![], "{q}");
+        }
+        for q in [
+            "What does this file do?", "Which file format is this?", "what is in the folder?",
+            "How big are the files which I changed?", "Delete the oldest file",
+        ] {
+            assert!(!check(q, "It has 6931011 bytes.", &sizes, "").contains(&Problem::Unnamed), "{q}");
         }
     }
 
