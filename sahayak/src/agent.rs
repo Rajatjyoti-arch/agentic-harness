@@ -473,10 +473,11 @@ impl Agent {
             let r = match self.ask(t, temperature, &enough).await {
                 Err(LlmError::BadCall(why)) if unreadable < 2 => {
                     unreadable += 1;
-                    self.push(Msg::automatic(format!(
-                        "[automatic] Your tool call could not be read ({}). Write it again as correct JSON.",
-                        crate::text::one_line(&why, 200)
-                    )));
+                    let how = match why.contains("unexpected end of JSON") {
+                        true => "because its end is missing. Write it again, shorter, and close all quotes and brackets.".into(),
+                        false => format!("({}). Write it again as correct JSON.", crate::text::one_line(&why, 200)),
+                    };
+                    self.push(Msg::automatic(format!("[automatic] Your tool call could not be read {how}")));
                     continue;
                 }
                 r => r?,

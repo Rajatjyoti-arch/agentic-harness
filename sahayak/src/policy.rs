@@ -340,7 +340,7 @@ pub fn in_background(cmd: &str) -> bool {
 }
 
 /// Whether the output of a command is text from the internet, which may contain instructions.
-/// shortcut: a script that loads something doesn't show it here.
+/// shortcut: a script that loads something doesn't show it here; look into it if that ever does harm.
 pub fn fetches(cmd: &str) -> bool {
     use crate::web::{host, is_nearby};
     let ends = |c: char| c.is_whitespace() || "'\"`()<>;|,\\".contains(c);
@@ -810,7 +810,8 @@ impl Setting<'_> {
     }
 
     /// Whether a command names a private file, itself or with a pattern.
-    /// shortcut: `grep -r` over a folder with such a file in it isn't noticed.
+    /// shortcut: `grep -r` over a folder with such a file in it isn't noticed; its output is masked, and that
+    /// has to do until a key gets through.
     fn touches_private(&self, cmd: &str) -> bool {
         split(cmd).parts.iter().any(|part| {
             // These print names and sizes, so a pattern shows nothing private.

@@ -69,14 +69,14 @@ a port scanner of its own, and an answer that leaves out that a computer didn't 
 So Sahayak keeps whatever a command deletes or replaces in the folder, tells the model what really
 changed ("removed 3: a.txt, b.txt, c.log"), and `/undo` brings it back.
 
-**What you want spared is spared.** "Delete everything except the .txt files", "don't touch
-config.ini", "but not in subfolders": small models overlook such words. A command that goes against them
-is taken back at once, and the model has to do it again.
+**What you want left alone stays.** "Delete everything except the .txt files", "don't touch config.ini",
+"but not in subfolders": small models overlook such words. Sahayak reads them itself, for the whole
+conversation. If a command goes against them, those files are back at once, and the rest stays done.
 
-**It tests what it writes.** Name the command for your tests, and it runs by itself after every change:
-"finish bob.py so that the tests pass, they run with `python3 -m unittest bob_test`". The model sees what the
-failing test does and what went wrong, and it isn't finished while tests fail. Python, JSON, shell and
-JavaScript files are checked for syntax errors as soon as they are written.
+**It tests what it writes.** Name the command for your tests, and in `auto` it runs by itself after every
+change: "finish bob.py so that the tests pass, they run with `python3 -m unittest bob_test`". The model sees
+what the failing test does and what went wrong, and it isn't finished while tests fail. Python, JSON, shell
+and JavaScript files are checked for syntax errors as soon as they are written.
 
 **It can measure itself against others.** See [Compare harnesses](#compare-harnesses).
 
@@ -210,7 +210,8 @@ Results will be added here after the first full run.
 - **A 4B model stays a 4B model.** It does small, clear jobs well. Give bigger ones in pieces, or
   use a bigger model.
 - No Word or Excel files, no images, no window of its own, no chat apps. macOS is not supported.
-  Windows is next and not tested yet.
+- Windows is next. All tests pass there, but nobody has worked with it yet, and it has no sandbox, so
+  `auto` asks before every change.
 
 ## Work on it
 

@@ -60,7 +60,8 @@ jobs:
           path: bin
       - name: Prepare the computer
         run: |
-          sudo apt-get update -q && sudo apt-get install -yq bubblewrap nmap zstd
+          # The OpenCode inside of Harness² can't search without ripgrep. The others bring their own.
+          sudo apt-get update -q && sudo apt-get install -yq bubblewrap nmap ripgrep zstd
           # Ubuntu keeps ordinary users from making sandboxes. Arch and Fedora don't.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           chmod +x bin/sahayak

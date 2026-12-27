@@ -27,7 +27,8 @@ there are any. All of them may do everything without asking, which Sahayak may n
 
 - **Gemini CLI and Antigravity** only speak Google's API. `gemini.py` translates.
 - **Harness²** improves another agent instead of being one. `harness2_jobs.py` connects it through its
-  own adapter interface, in its smallest setting: eight sessions of OpenCode for every job.
+  own adapter interface, in its smallest setting: eight sessions of OpenCode for every job. Install
+  `ripgrep` first. The OpenCode in it tries to fetch that by itself and fails, and then it can't search.
 
 Eleven small jobs are built in. Two scripts add tasks that other people wrote:
 

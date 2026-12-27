@@ -1,7 +1,8 @@
 //! Python's report on failed tests in a form that a small model can use: what the test does, and
 //! what went wrong. The original spends most of its lines on frames and markers.
 //!
-//! shortcut: only `unittest`; pytest shows the code by itself, and most others are short.
+//! shortcut: only `unittest`; pytest shows the code by itself, and most others are short. Add one if its
+//! failures don't fit on a page.
 
 use crate::text::one_line;
 use std::path::{Path, PathBuf};

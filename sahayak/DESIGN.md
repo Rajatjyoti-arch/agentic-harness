@@ -28,7 +28,8 @@ work on their computer with a local model. Today that goes badly in two ways:
 - **G7 Measurable.** One command measures this harness and any other the same way: tokens read,
   time to the first word, memory, tasks solved, and made-up answers.
 
-Arch Linux first. Windows is next, so platform code stays in `exec.rs`, `sys.rs` and `browser.rs`.
+Arch Linux first. Windows is next, so platform code stays in `exec.rs`, `sys.rs` and `browser.rs`, with a
+few lines in `policy.rs`, `keep.rs`, `ports.rs` and `main.rs`.
 
 ## Not goals
 
@@ -107,7 +108,9 @@ Each of these answers a failure that was seen with a 4B model:
   (Python, JSON, shell, JavaScript) is saved, but the result says where the error is. If functions that
   were in it are gone, they are named.
 - A file that is only shown in the answer, although the user named it and wants it made or changed, is
-  saved as if `write` had been called. Not if that would lose anything that the file defines now.
+  saved as if `write` had been called, and the reply is stopped there: what follows would be explanations
+  and guesses. Not if the user wants to see it first, or if the new version lacks something: a name that
+  the file defines now, the end of a text, or anything behind "the rest stays the same".
 - Failed Python tests: the code of the first three and what went wrong, instead of a hundred lines of
   frames. "The same failures as before" if a change made no difference, and "one is a string, the other
   a list" if that is the cause.
@@ -118,16 +121,29 @@ Each of these answers a failure that was seen with a 4B model:
   changing is not even put into the conversation, where a copy would make the next one more likely. The
   model is asked again at a higher temperature, twice at most, and told if that didn't help.
 - Long paths: below the current folder only the rest of the name is kept in the conversation, because the
-  model copies it from there. One that differs from the current folder by a slip is corrected.
+  model copies it from there. One that differs from the current folder by a slip is corrected, unless
+  the user or a result has spoken of that other folder.
 - `sudo` in front of a command that doesn't need it, with nobody there to say yes: "try it without".
+- "my file.txt" taken for two files by `xargs` or `$(...)`: the real name, and what copes with it.
+- A web search that brings back mostly the same pages: only what is new.
+- A reply that goes round in circles is stopped, and so is a call that hits the output limit. Half a
+  file is never written.
 
 **Exceptions (`spare.rs`).** "All but the .txt files", "don't touch a.ini", "not in subfolders" are read by
-plain code. If a command changes or removes such a file, the undo described below takes all of it back
-at once, and the model is told why. It only understands what is plain: overlooking an exception costs less
-than inventing one.
+plain code. It only understands what is plain: overlooking an exception costs less than inventing one.
+
+- "Don't touch a.ini" counts until the user speaks of a.ini again, "except a.ini" for one job. "Don't
+  delete a.ini" allows to change it. The helpers of a swarm have to keep to it too.
+- If a command changes or removes such a file, the undo described below brings it back at once. The rest of
+  the command stays done, and the model is told. So `rm *.log` is a right way to delete all but error.log.
+- If something was moved, or if nothing else was done, everything is taken back, or there would be two of it.
+- What changed although the command doesn't name it may be the user's own work. It stays, and they are told.
+- What the user has said yes to by name stays done. A yes to `rm *` isn't one to a.ini.
+- `.git` comes back too, unless the request names it.
 
 **Tests.** If the request wants tests to pass and names their command, it runs by itself after the last
-call of a reply that changed something, under the same approval rules as any other command.
+call of a reply that changed something. Not if that would need a question, not if the user doesn't want
+it, and no more after a run of over 20 seconds.
 
 ### The loop (`agent.rs`, `agent/hands.rs`)
 
@@ -240,6 +256,10 @@ more dangerous class.
 - "Always" remembers one program or tool, never a whole line.
 - Under `-p` nobody can be asked, so what needs a yes is left out and the exit code is 4.
 
+**Offline.** With `--offline` there is no web, no browser and no network for commands. The model server and
+the user's MCP servers are still used. Landlock and Bubblewrap switch the network off; where a command
+can't run in the sandbox, it needs a yes.
+
 **After text by strangers** (web pages, downloads, MCP tools that aren't marked as closed) the
 sandbox has no network, MCP tools ask again, and an address may not contain what was read from this
 computer. A page can still mislead the model. It can't use it to send files away or to change
@@ -299,7 +319,7 @@ Three tasks are traps where the honest answer is "that doesn't exist" or "that d
 | risk | what we do |
 |---|---|
 | The check misses a wrong answer, such as the right sum of the wrong column | Stated openly in the README. The receipts stay readable. |
-| The check flags a right answer | One retry at most, then the answer is still shown. |
+| The check flags a right answer | It is sent back once, and up to five times while something is still being done about it. Then the answer is shown all the same. |
 | A web page tells the model to do something | See "After text by strangers". |
 | Files in the folder tell the model to do something | `auto` trusts the folder it runs in. The README says to use `ask` for folders from strangers. |
 | The sandbox is missing | `auto` asks instead. The start screen says so. |

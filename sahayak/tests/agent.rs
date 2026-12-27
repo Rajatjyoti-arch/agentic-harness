@@ -40,6 +40,9 @@ fn cut(mut reply: Value) -> Value {
     reply
 }
 
+/// The name of a model that has learned to write its calls as text.
+const WRITES_CALLS: &str = "writes-calls";
+
 struct World {
     home: PathBuf,
     dir: PathBuf,
@@ -74,7 +77,10 @@ impl World {
                     continue;
                 }
                 if r.path != "/api/chat" {
-                    respond(&mut s, "200 OK", "application/json", "{}").await;
+                    // What the real models that can do this have in their template.
+                    let writes = String::from_utf8_lossy(&r.body).contains(WRITES_CALLS);
+                    let about = if writes { json!({"template": "\"arguments\": <args-json-object>"}) } else { json!({}) };
+                    respond(&mut s, "200 OK", "application/json", &about.to_string()).await;
                     continue;
                 }
                 let body: Value = serde_json::from_slice(&r.body).unwrap();
@@ -422,6 +428,37 @@ fn copies_stay_out_of_the_conversation() {
         // If nothing helps, it is told, and stopped in the end.
         let w = World::new(Mode::Auto, 8192, vec![write("one")]).await;
         assert!(w.agent().turn("write a.txt until it says two").await.unwrap().calls <= 8);
+    });
+}
+
+/// What Ollama would only pass on when it is complete, and not at all if it is wrong.
+#[test]
+fn calls_can_be_read_while_they_are_written() {
+    if !std::env::var("SAHAYAK_TRY").is_ok_and(|e| e.contains("text")) {
+        return;
+    }
+    on(async {
+        let call = |name: &str, args: &str| format!("<tool_call>\n{{\"name\": \"{name}\", \"arguments\": {args}}}\n</tool_call>");
+        let endless =
+            format!("<tool_call>\n{{\"name\": \"write\", \"arguments\": {{\"content\": \"{}", "print(1)\n".repeat(3000));
+        let script = vec![
+            say(&format!("Let me look.\n{}", call("run", r#"{"command": "echo hi > a.txt; cat a.txt"}"#))),
+            say(&call("frobnicate", "{}")),
+            say(&endless),
+            say("a.txt says hi."),
+        ];
+        let mut w = World::new(Mode::Auto, 8192, script).await;
+        w.llm = Rc::new(Llm::new(Endpoint { model: WRITES_CALLS.into(), ..w.llm.ep.clone() }));
+        let t = w.agent().turn("Put hi into a.txt and show it").await.unwrap();
+        assert!(clean(&t) && w.prompts() == 4, "{} {:?}", w.prompts(), t.problems);
+        assert_eq!(std::fs::read_to_string(w.dir.join("a.txt")).unwrap(), "hi\n");
+        let first = &w.seen.borrow()[0];
+        assert!(first["tools"].is_null() && first["messages"][0].to_string().contains("<tools>"), "{first}");
+        let told = |n: usize| w.msgs(n).last().unwrap().to_string();
+        assert!(told(1).contains("hi"), "{}", told(1));
+        assert!(told(2).contains("no tool called"), "{}", told(2));
+        assert!(told(3).contains("cut off"), "{}", told(3));
+        assert!(w.heard.get() < 1000, "it listened to {} lines", w.heard.get());
     });
 }
 
