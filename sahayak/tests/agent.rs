@@ -55,12 +55,14 @@ struct World {
 }
 
 impl World {
-    /// Replies come in order, and the last one again and again.
+    /// Replies come in order, and the last one again and again. "WORKDIR" in them is the folder.
     async fn new(mode: Mode, ctx: usize, script: Vec<Value>) -> Self {
         let base = std::env::temp_dir().join(format!("sahayak-agent-{}", sys::new_id()));
         let (home, dir) = (base.join("home"), base.join("work"));
         std::fs::create_dir_all(&home).unwrap();
         std::fs::create_dir_all(&dir).unwrap();
+        let whole = dir.to_string_lossy().replace('\\', "\\\\");
+        let script: Vec<Value> = serde_json::from_str(&Value::from(script).to_string().replace("WORKDIR", &whole)).unwrap();
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", l.local_addr().unwrap());
         let seen: Rc<RefCell<Vec<Value>>> = Rc::default();
@@ -825,6 +827,24 @@ fn a_broken_file_is_not_finished() {
         let w = World::new(Mode::Auto, 8192, script).await.with(&files);
         let t = w.agent().turn("Repair a.json").await.unwrap();
         assert!(matches!(t.problems[..], [Problem::Broken(_)]), "{:?}", t.problems);
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn a_script_from_echo_gets_a_look_too() {
+    if sys::which("python3").is_none() {
+        eprintln!("skipped: no python3 here");
+        return;
+    }
+    on(async {
+        // Small models like to write the whole path, and this folder is in /tmp.
+        let write = run("echo \"print(1)\\nprint(2)\" > WORKDIR/a.py");
+        let w = World::new(Mode::Auto, 8192, vec![write, say("I wrote a.py.")]).await;
+        w.agent().turn("write a.py that prints 1 and 2").await.unwrap();
+        let said = w.msgs(1).last().unwrap()["content"].as_str().unwrap().to_string();
+        assert!(said.starts_with("[new 1: a.py]\n[a syntax error in it:"), "{said}");
+        assert!(said.contains("[echo has written \\n as these two characters") && !said.contains("this /tmp"), "{said}");
     });
 }
 

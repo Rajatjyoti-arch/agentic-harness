@@ -607,8 +607,14 @@ fn much(root: &Path) -> Option<Vec<(String, bool)>> {
 
 /// How many files are in subfolders, and in which: "3 more files inside sub/ (2), other/ (1)".
 pub fn deeper(folder: &Path) -> Option<String> {
+    let folder = real(folder)?;
+    let Some(all) = much(&folder) else {
+        let is_folder =
+            |e: std::fs::DirEntry| e.file_type().is_ok_and(|t| t.is_dir()) && !skipped(&e.file_name().to_string_lossy());
+        return folder.read_dir().ok()?.flatten().any(is_folder).then(|| "all the files inside its many subfolders".into());
+    };
     let mut inside: BTreeMap<String, usize> = BTreeMap::new();
-    for (rel, _) in much(&real(folder)?)?.iter().filter(|(_, is_folder)| !is_folder) {
+    for (rel, _) in all.iter().filter(|(_, is_folder)| !is_folder) {
         if let Some((top, _)) = rel.split_once('/') {
             *inside.entry(top.to_string()).or_default() += 1;
         }
@@ -741,6 +747,8 @@ mod tests {
         );
         assert_eq!(ask("ls -la"), "[ls leaves out 3 more files inside sub/ (3)]");
         assert_eq!(ask("ls -ltr"), ask("ls -la"), "that is only another order");
+        // On most computers this is too much to look at.
+        assert_eq!(ask("ls /usr").contains(" leaves out "), Path::new("/usr").exists());
         assert_eq!(ask("ls sub"), "[ls leaves out 1 more files inside deep/ (1)]");
         assert_eq!(ask("wc -l *"), "[* leaves out 3 more files inside sub/ (3)]");
         assert_eq!(ask("for f in sub/*"), "[sub/* leaves out 1 more files inside deep/ (1)]");

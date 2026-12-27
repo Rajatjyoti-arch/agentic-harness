@@ -635,7 +635,8 @@ impl Agent {
             let fenced = c.sandbox && (c.mode != Mode::Full || c.offline || matches!(risk, Risk::Deletes(_)));
             (c.command_minutes, c.offline, fenced, trusted && !c.offline)
         };
-        let names_tmp = command.contains("/tmp");
+        // The project itself may lie in there.
+        let names_tmp = command.replace(&*self.cwd.to_string_lossy(), "").contains("/tmp");
         let boxed = fenced && exec::sandbox_available() && !(names_tmp && risk != Risk::Reads && self.real_tmp);
         let background = policy::in_background(command);
         // Another agent may be at work in the same folder, and a program in the background goes on.
@@ -718,7 +719,9 @@ impl Agent {
                 Err(why) => return Did { ms: out.ms, ..failed(why) },
             };
             same = c.said.is_empty();
-            let broken: String = c.touched.iter().take(3).map(|p| files::syntax(p)).collect();
+            // What makes many files unpacks or builds something, and nobody has just written those.
+            let made = if c.new.len() <= 3 { &c.new[..] } else { &[] };
+            let broken: String = c.touched.iter().take(3).chain(made).map(|p| files::syntax(p)).collect();
             // "No output" alone would tell the model nothing about a pattern that fits no file.
             let nothing = ok && text.trim().is_empty() && same;
             text = [text.trim_end(), if nothing { "(no output, and no file here has changed)" } else { &c.said }].join("\n");
@@ -730,6 +733,11 @@ impl Agent {
         }
         if ok && own && !looks {
             hints.extend(self.own_tmp_note());
+        }
+        if !same && policy::echoes_backslashes(command) {
+            hints.push(
+                "[echo has written \\n as these two characters and begun no new line. Write the file again with write]".into(),
+            );
         }
         hints.extend(files::split_name(&self.works_in(command), &out.text));
         if alone {
@@ -786,7 +794,7 @@ impl Agent {
             return Ok(remark);
         }
         // What was moved is somewhere else now. Then only all of it can be taken back.
-        let all = if c.new { back.iter().any(|p| gone(p)) } else { back.len() == c.touched.len() };
+        let all = if !c.new.is_empty() { back.iter().any(|p| gone(p)) } else { back.len() == c.touched.len() };
         // With the folders they are in.
         let with: HashSet<&Path> = back.iter().flat_map(|p| p.ancestors()).collect();
         let done = self.undo.pop_only(|p| if all { !stay.iter().any(|s| *s == p) } else { with.contains(p) });

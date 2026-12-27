@@ -160,6 +160,12 @@ pub fn cuts_numbers(cmd: &str) -> bool {
     inside || cmd.contains('/') && !cmd.contains("scale") && parts(cmd).iter().any(whole)
 }
 
+/// Whether `echo "one\ntwo"` writes a \ and an n, as it does in bash.
+pub fn echoes_backslashes(cmd: &str) -> bool {
+    let flag = |w: &String| w.starts_with('-') && w.contains('e');
+    parts(cmd).iter().any(|p| p[0] == "echo" && !p.get(1).is_some_and(flag) && p.iter().any(|w| w.contains("\\n")))
+}
+
 /// The output of `ps aux | grep x` without this search itself, which small models take for the
 /// program that they look for.
 pub fn without_itself(out: &str, cmd: &str, request: &str) -> String {
@@ -973,6 +979,20 @@ mod tests {
         assert_eq!(cut("cd /tmp && nc -z a 1 |& grep x"), ["cd /tmp && nc -z a 1 / grep x"]);
         for none in ["ls", "ls; ls | wc", "a || b", "for f in *; do cat $f; done | wc -l"] {
             assert!(cuts(none).is_empty(), "{none}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn notices_an_echo_without_new_lines() {
+        for (cmd, wrong) in [
+            (r#"touch a.py && echo "a\nb" > a.py"#, true),
+            (r#"echo -e "a\nb" > a.py"#, false),
+            (r#"echo -ne 'a\nb' > a.py"#, false),
+            (r#"printf "a\nb" > a.py"#, false),
+            ("echo one > a.py", false),
+        ] {
+            assert_eq!(echoes_backslashes(cmd), wrong, "{cmd}");
         }
     }
 

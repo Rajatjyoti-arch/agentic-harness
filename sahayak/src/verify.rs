@@ -699,7 +699,8 @@ struct Evidence {
     nums: HashSet<String>,
     /// Numbers in outputs. Only with these may an answer calculate.
     values: Vec<f64>,
-    /// Sums and averages of the columns in each output.
+    /// Sums and averages of the columns in each output: of all lines, and of those with each word
+    /// of the request.
     sums: Vec<f64>,
     /// How many lines there are, in all and with each word of the request.
     counts: HashSet<usize>,
@@ -734,11 +735,14 @@ impl Evidence {
             let lines: Vec<String> = o.lines().filter(|l| !l.trim().is_empty()).map(str::to_lowercase).collect();
             // A header or a summary line often comes with a list.
             counts.extend((0..3).map(|extra| lines.len().saturating_sub(extra)));
-            counts.extend(wanted.iter().map(|w| lines.iter().filter(|l| l.contains(w.as_str())).count()));
-            for commas_separate in [false, true] {
+            let with = |w: &String| lines.iter().filter(|l| l.contains(w.as_str())).collect();
+            let mut groups: Vec<Vec<&String>> = wanted.iter().map(with).collect();
+            counts.extend(groups.iter().map(Vec::len));
+            groups.push(lines.iter().collect());
+            for (group, commas_separate) in groups.iter().flat_map(|g| [(g, false), (g, true)]) {
                 // Columns are counted from the left; the last one is also looked at by itself.
                 let mut columns: HashMap<usize, (f64, f64)> = HashMap::new();
-                for line in &lines {
+                for line in group {
                     let row = scan::row(line, commas_separate);
                     let last = row.last().map(|v| (usize::MAX, *v));
                     for (i, v) in row.iter().copied().enumerate().chain(last) {
@@ -928,6 +932,15 @@ fn meant(wrong: &str, outs: &[&str]) -> Option<String> {
         .map(|(_, w)| w)
 }
 
+/// Whether a part of a name stands for something else: "docs-DATE.tar.gz" and "docs-<date>.tar.gz"
+/// are no files.
+fn stands_for(f: &scan::Fact) -> bool {
+    const PARTS: &[&str] =
+        &["DATE", "TODAY", "TIME", "TIMESTAMP", "YYYY", "yyyy", "YYYYMMDD", "NAME", "N", "NN", "X", "XX", "VERSION", "ID"];
+    f.kind == Kind::Path && f.text.contains(['<', '{', '[', '$', '%'])
+        || f.text.split(|c: char| !c.is_alphanumeric()).any(|part| PARTS.contains(&part))
+}
+
 /// Checks one answer. `background` is what was already known: earlier turns, the folder, the date.
 pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) -> Vec<Problem> {
     if answer.trim().is_empty() {
@@ -997,6 +1010,7 @@ pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) ->
         ];
         let missed = scan::facts(request).into_iter().find(|f| {
             matches!(f.kind, Kind::Ip | Kind::Host | Kind::Url | Kind::Path)
+                && !stands_for(f)
                 && !words(&request[..f.start].to_lowercase()).iter().rev().take(4).any(|w| excluded.contains(w))
                 && !touched.has(f.kind, &f.text)
         });
@@ -1390,6 +1404,19 @@ mod tests {
     fn catches_a_scan_of_the_wrong_machine() {
         let p = check(SCAN, "No open ports.", &[ran("nmap 127.0.0.1", "All 1000 ports closed on 127.0.0.1")], "");
         assert_eq!(p, vec![Problem::WrongTarget("192.168.1.20".into())]);
+        // A name that stands for another is none that can be used.
+        for (name, right) in [
+            ("docs-DATE.tar.gz", true),
+            ("log_YYYY-MM-DD.txt", true),
+            ("docs-<date>.tar.gz", true),
+            ("docs-$(date +%F).tar.gz", true),
+            ("docs-x.tar.gz", false),
+            ("README.md", false),
+        ] {
+            let p =
+                check(&format!("pack docs into {name}"), "I packed it.", &[ran("tar czf docs-2026-12-27.tar.gz docs", "")], "");
+            assert_eq!(p.is_empty(), right, "{name}: {p:?}");
+        }
     }
 
     #[test]
@@ -1472,6 +1499,11 @@ mod tests {
         }
         for (answer, out) in [("The file is 7.2 GB.", "1610612736 big.iso"), ("There are 93 files.", "a\nb\nc")] {
             assert!(!check(q, answer, &[looked("x", out)], "").is_empty(), "{answer}");
+        }
+        let people = "name,city,age\nAnna,Berlin,31\nBob,Paris,44\nCleo,Berlin,27\nDan,Rome,52";
+        for (answer, right) in [("Their average age is 29.", true), ("Their average age is 38.", false)] {
+            let p = check("what is the average age of the people in Berlin?", answer, &[looked("people.csv", people)], "");
+            assert_eq!(p.is_empty(), right, "{answer}");
         }
     }
 

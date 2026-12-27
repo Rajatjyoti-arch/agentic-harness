@@ -41,8 +41,8 @@ pub struct Changes {
     pub said: String,
     /// What is gone or changed.
     pub touched: Vec<PathBuf>,
-    /// Something is there that wasn't, apart from `.git`.
-    pub new: bool,
+    /// What wasn't there before, apart from `.git`.
+    pub new: Vec<PathBuf>,
     /// Changed in place, and nobody kept a copy.
     pub lost: Vec<PathBuf>,
 }
@@ -138,11 +138,11 @@ impl Before {
             said.push(format!("[kept for undo, so the disk has no more room yet. To free {} MB: rm -r {place}]", size >> 20));
         }
         // What git or the sandbox puts in there is nothing that was moved.
-        let any = new.iter().any(|p| !p.components().any(|c| c.as_os_str() == ".git"));
+        let own = new.iter().filter(|p| !p.components().any(|c| c.as_os_str() == ".git")).cloned().collect();
         step.extend(new.into_iter().map(|p| (p, Was::Nothing)));
         undo.push(step);
         removed.append(&mut changed);
-        Changes { said: said.join("\n"), touched: removed, new: any, lost }
+        Changes { said: said.join("\n"), touched: removed, new: own, lost }
     }
 }
 
