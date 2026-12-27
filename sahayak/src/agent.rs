@@ -20,7 +20,7 @@ use crate::ui::Ui;
 use crate::verify::{self, Problem, Proof};
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -199,7 +199,6 @@ pub struct Turn {
 /// What happened since the user's last message.
 #[derive(Default)]
 struct Run {
-    request: String,
     background: String,
     proofs: Vec<Proof>,
     /// For each proof: the call, and whether a stranger's text may have led to it.
@@ -212,7 +211,7 @@ struct Run {
     /// The command that the request names for its tests, as long as it doesn't take too long.
     tests: Option<String>,
     /// Files that were written, and whether they were broken before.
-    wrote: Vec<(PathBuf, bool)>,
+    wrote: BTreeMap<PathBuf, bool>,
     /// What failed when tests last ran.
     failures: Option<String>,
     /// The conversation before the first change, and how many changes could be undone by then.
@@ -221,6 +220,24 @@ struct Run {
     failed: usize,
     /// How often it went back there.
     fresh: usize,
+}
+
+impl Run {
+    /// An earlier run of the same call, if nothing has changed since. What failed may work the second
+    /// time, but not the third.
+    fn again(&self, key: &str) -> Option<Seen> {
+        self.seen.get(key).copied().filter(|s| s.changes == self.changes && (s.ok || s.tries > 1))
+    }
+
+    /// A file from this turn that has a syntax error, unless it had one before and nobody minds.
+    fn broken(&self, request: &str) -> Option<Problem> {
+        let low = request.to_lowercase();
+        let mend = ["repair", "fix", "correct", "valid", "syntax", "broken"].iter().any(|w| low.contains(w));
+        self.wrote.iter().filter(|(_, before)| mend || !**before).find_map(|(path, _)| {
+            let why = crate::files::broken(path)?;
+            Some(Problem::Broken(format!("{}: {}", path.file_name()?.display(), crate::text::one_line(&why, 300))))
+        })
+    }
 }
 
 /// An earlier run of the same call.
@@ -365,7 +382,7 @@ impl Agent {
         text.push_str(&self.shorten(request));
         self.push(Msg::User { text, skip });
 
-        let mut run = Run { request: request.into(), background, tests: verify::test_command(request), ..Run::default() };
+        let mut run = Run { background, tests: verify::test_command(request), ..Run::default() };
         let (mut t, steps) = (Turn::default(), self.undo.steps());
         let learn = self.shared.cfg.borrow().learn;
         if learn && let Some(known) = Learned::load(&home).recall(request, &self.cwd) {
@@ -417,9 +434,9 @@ impl Agent {
     async fn work(&mut self, run: &mut Run, t: &mut Turn) -> Result<(), LlmError> {
         let max_steps = self.shared.cfg.borrow().max_steps;
         let (mut closing, mut nudged, mut cut, mut unreadable, mut again) = (false, false, 0, 0, 0);
-        let mut first_try: Option<(String, Vec<Problem>)> = None;
-        // How often an answer was sent back, and how much had been changed and done by then.
-        let (mut sent_back, mut then) = (0, (0, 0));
+        // The answers that were sent back, their problems, and how much had been changed and done by then.
+        let mut sent: Vec<(String, Vec<Problem>, usize, usize)> = vec![];
+        let (request, cwd) = (self.last_request.clone(), self.cwd.clone());
         loop {
             if !closing && (t.calls >= max_steps || run.repeats >= 3 || cut >= 2) {
                 closing = true;
@@ -430,10 +447,8 @@ impl Agent {
             // The higher, the more it differs from what is likely.
             let temperature = [if run.fresh > 0 { 0.7 } else { 0.2 }, 0.8, 1.1][again];
             // Something is still to be done. Then a file that the model only shows is meant to be saved.
-            let open = !closing
-                && (run.changes == 0 || verify::tests(&run.request, &run.proofs).is_some() || self.broken(run).is_some());
-            let (request, cwd) = (&run.request, self.cwd.clone());
-            let shown = |text: &str| if open { crate::repair::shown_file(request, text, &cwd) } else { None };
+            let open = || run.changes == 0 || verify::tests(&request, &run.proofs).is_some() || run.broken(&request).is_some();
+            let shown = |text: &str| crate::repair::shown_file(&request, text, &cwd).filter(|_| !closing && open());
             // What follows after one that replaces a file would be explanations and untested guesses.
             // In place of a file that doesn't exist, it could be just an example.
             let enough = |text: &str| shown(text).is_some_and(|(path, ..)| crate::files::resolve(&cwd, &path).exists());
@@ -482,10 +497,6 @@ impl Agent {
                 self.push(Msg::automatic(format!("[automatic] {why}")));
                 continue;
             }
-            let mut problems = verify::check(&run.request, &r.text, &run.proofs, &run.background);
-            problems.extend(self.broken(run));
-            let undone =
-                |p: &Problem| matches!(p, Problem::OnlyLooked | Problem::NotTested | Problem::TestsFail(_) | Problem::Broken(_));
             if !r.cut
                 && let Some((path, content, rest)) = shown(&r.text)
             {
@@ -493,24 +504,29 @@ impl Agent {
                 self.calls(rest, vec![Call { id: String::new(), name: "write".into(), args }], run).await;
                 continue;
             }
-            if sent_back > 0 || closing {
+            let mut problems = verify::check(&request, &r.text, &run.proofs, &run.background);
+            problems.extend(run.broken(&request));
+            if closing || !sent.is_empty() {
                 // It has been told, and may be right.
                 problems.retain(|p| !matches!(p, Problem::Overlooked(_)));
             }
-            // Code seldom works at once, and many steps can be announced one by one. As long as
-            // something is done about it, there are more chances.
+            let undone =
+                |p: &Problem| matches!(p, Problem::OnlyLooked | Problem::NotTested | Problem::TestsFail(_) | Problem::Broken(_));
             let unfinished = problems.iter().any(undone);
-            if unfinished && again < 2 && first_try.as_ref().is_some_and(|(text, _)| *text == r.text) {
+            if unfinished && again < 2 && sent.last().is_some_and(|(text, ..)| *text == r.text) {
                 again += 1;
                 continue;
             }
+            // Code seldom works at once, and many steps can be announced one by one. As long as
+            // something is done about it, there are more chances.
             let plan = matches!(problems[..], [Problem::OnlyAnnounced(_)]);
-            let now = (run.changes, run.proofs.len());
-            let more = sent_back == 0 || sent_back < 5 && (unfinished && now.0 > then.0 || plan && now.1 > then.1);
+            let more = sent.last().is_none_or(|(.., changes, steps)| {
+                sent.len() < 5 && (unfinished && run.changes > *changes || plan && run.proofs.len() > *steps)
+            });
             if problems.is_empty() || closing || !more {
-                // The second try can be worse than the first.
-                let (mut text, problems) = match first_try {
-                    Some((text, p)) if p.len() < problems.len() && !unfinished => (text, p),
+                // The next try can be worse than the one before.
+                let (mut text, problems) = match sent.pop() {
+                    Some((text, p, ..)) if p.len() < problems.len() && !unfinished => (text, p),
                     _ => (r.text, problems),
                 };
                 if r.cut {
@@ -534,19 +550,8 @@ impl Agent {
             }
             self.push(Msg::Assistant { text: r.text.clone(), calls: vec![] });
             self.push(Msg::automatic(format!("[automatic check] {}", fix.join(" "))));
-            first_try = Some((r.text, problems));
-            (sent_back, then) = (sent_back + 1, now);
+            sent.push((r.text, problems, run.changes, run.proofs.len()));
         }
-    }
-
-    /// A file from this turn that has a syntax error, unless it had one before and nobody minds.
-    fn broken(&self, run: &Run) -> Option<Problem> {
-        let low = run.request.to_lowercase();
-        let mend = ["repair", "fix", "correct", "valid", "syntax", "broken"].iter().any(|w| low.contains(w));
-        run.wrote.iter().filter(|(_, before)| mend || !before).find_map(|(path, _)| {
-            let why = crate::files::broken(path)?;
-            Some(Problem::Broken(format!("{}: {}", path.file_name()?.display(), crate::text::one_line(&why, 300))))
-        })
     }
 
     async fn ask(&mut self, t: &mut Turn, temperature: f64, enough: &dyn Fn(&str) -> bool) -> Result<Reply, LlmError> {

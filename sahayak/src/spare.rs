@@ -4,7 +4,7 @@
 //! this only understands what is plain, and rather overlooks something than get it wrong.
 
 use crate::files::{real, resolve};
-use crate::text::glob;
+use crate::text::{bare, glob};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Default, PartialEq)]
@@ -37,12 +37,10 @@ const ALONE: &[&str] = &["alone", "untouched", "unchanged", "intact", "as"];
 /// "But" only does after one of these.
 const ALL: &[&str] = &["all", "every", "everything", "anything", "any", "each", "files", "folders"];
 
-/// Or these, with a verb: "don't touch".
+/// Or these, with a verb: "don't touch", "without changing".
 const NEVER: &[&str] = &["don't", "dont", "not", "never", "without", "nothing", "no"];
-const VERBS: &[&str] = &[
-    "touch", "delete", "delet", "remove", "remov", "change", "chang", "modify", "edit", "move", "mov", "rename", "renam",
-    "overwrite", "overwrit", "replace", "replac", "include", "includ", "affect", "lose", "los",
-];
+const VERBS: &[&str] =
+    &["touch", "delet", "remov", "chang", "modify", "edit", "mov", "renam", "overwrit", "replac", "includ", "affect", "los"];
 const FILLERS: &[&str] = &[
     "the", "a", "an", "any", "all", "file", "files", "folder", "folders", "directory", "named", "called", "only", "just", "my",
     "your", "its", "it's", "those", "ones", "in", "inside", "with", "ending", "that", "end", "ends", "extension",
@@ -78,7 +76,7 @@ pub fn spared(request: &str, cwd: &Path) -> Spared {
             (after, FILLERS)
         } else if let Some(after) = begins(KEEP).filter(|_| said(DELETES, 0..i) || said(ALONE, i..i + 8)) {
             (after, FILLERS)
-        } else if never && VERBS.contains(&low(i + 1).trim_end_matches("ing")) {
+        } else if never && VERBS.contains(&low(i + 1).trim_end_matches("ing").trim_end_matches('e')) {
             (i + 2, FILLERS)
         } else if never {
             // "Not a.txt" is clear, "not in a.txt" is not.
@@ -119,13 +117,11 @@ pub fn spared(request: &str, cwd: &Path) -> Spared {
 }
 
 fn word(raw: &str) -> Word<'_> {
-    let end = raw.trim_end_matches([',', ';', ':', '.', '!', '?', ')']);
-    // "raw/." ends a sentence, and "..." is no name.
-    let bare = end.trim_start_matches('(').trim_matches(['"', '\'', '`']);
+    let bare = bare(raw);
     Word {
         bare,
         low: bare.to_lowercase(),
-        quoted: end.starts_with(['"', '\'', '`']) && bare.len() > 1,
+        quoted: raw.starts_with(['"', '\'', '`']) && bare.len() > 1,
         comma: raw.ends_with(','),
         stops: raw.ends_with(['.', '!', '?', ';', ':']),
     }

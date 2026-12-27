@@ -617,7 +617,7 @@ pub fn left_out(cwd: &Path, words: &[String]) -> Option<String> {
     };
     // The folder is what comes before the first part with a `*`.
     let start = pattern[..pattern.find('*')?].rfind('/').map_or(0, |i| i + 1);
-    let root = real(&resolve(cwd, if start == 0 { "." } else { &pattern[..start] }))?;
+    let root = real(&resolve(cwd, &pattern[..start]))?;
     let (below, name) = (braces(&pattern[start..]), braces(pattern.rsplit('/').next()?));
     let fits = |patterns: &[String], s: &str| patterns.iter().any(|p| crate::text::glob(p, s));
     let more: Vec<String> = much(&root)?

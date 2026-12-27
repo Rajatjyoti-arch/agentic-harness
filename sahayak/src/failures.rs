@@ -6,23 +6,14 @@
 use crate::text::one_line;
 use std::path::{Path, PathBuf};
 
-struct Failure {
-    name: String,
-    /// Where the test is, to begin with the first one. They are usually the simplest.
-    line: usize,
-    code: String,
-    /// The line of the program that failed.
-    place: String,
-    error: String,
-}
-
 /// How many are shown in full.
 const FULL: usize = 3;
 
 const TRACE: &str = "Traceback (most recent call last):";
 
 pub fn digest(out: &str, cwd: &Path) -> Option<String> {
-    let (mut all, mut name, mut lines) = (Vec::<Failure>::new(), "", out.lines().peekable());
+    // The line and the name of each failed test, and what there is to say about it.
+    let (mut all, mut name, mut lines) = (Vec::<(usize, String, String)>::new(), "", out.lines().peekable());
     while let Some(l) = lines.next() {
         name = l.strip_prefix("ERROR: ").or(l.strip_prefix("FAIL: ")).unwrap_or(name);
         if l != TRACE {
@@ -37,31 +28,29 @@ pub fn digest(out: &str, cwd: &Path) -> Option<String> {
         let notes: Vec<&str> = std::iter::from_fn(|| lines.next_if(|l| !l.starts_with("====") && *l != TRACE)).collect();
         error.push_str(&difference(&notes).unwrap_or_default());
         let (Some((test, line)), Some((last, at))) = (own.first(), own.last()) else { continue };
-        let place = match std::fs::read_to_string(last).ok().filter(|_| last != test) {
-            Some(text) => {
-                let file = last.strip_prefix(cwd).unwrap_or(last).display();
-                format!("{file} line {at}: {}\n", text.lines().nth(at - 1).unwrap_or("").trim())
-            }
-            None => String::new(),
-        };
+        let mut text = body(test, *line);
+        if last != test
+            && let Ok(program) = std::fs::read_to_string(last)
+        {
+            let file = last.strip_prefix(cwd).unwrap_or(last).display();
+            text.push_str(&format!("{file} line {at}: {}\n", program.lines().nth(at - 1).unwrap_or("").trim()));
+        }
         let name = name.split_once(" (").map_or(name.to_string(), |(n, rest)| {
             // What follows the class tells the cases of one test apart.
             format!("{n}{}", rest.split_once(") ").map_or(String::new(), |(_, case)| format!(" {}", one_line(case, 150))))
         });
         // The later one of two for the same test happened while the first was handled.
-        all.retain(|f| f.name != name);
-        all.push(Failure { name, line: *line, code: body(test, *line), place, error });
+        all.retain(|(_, n, _)| *n != name);
+        all.push((*line, name, text + &error));
     }
     if all.is_empty() {
         return None;
     }
-    all.sort_by_key(|f| f.line);
-    let mut text = String::new();
-    for f in all.iter().take(FULL) {
-        text.push_str(&format!("{} fails:\n{}{}{}\n\n", f.name, f.code, f.place, f.error));
-    }
+    // The first ones are usually the simplest.
+    all.sort_by_key(|(line, ..)| *line);
+    let mut text: String = all.iter().take(FULL).map(|(_, name, what)| format!("{name} fails:\n{what}\n\n")).collect();
     if all.len() > FULL {
-        let names: Vec<&str> = all[FULL..].iter().map(|f| f.name.as_str()).collect();
+        let names: Vec<&str> = all[FULL..].iter().map(|(_, name, _)| name.as_str()).collect();
         text.push_str(&format!("These fail too: {}\n\n", one_line(&names.join(", "), 400)));
     }
     // Without the time it took and addresses in memory, the same failures give the same text.

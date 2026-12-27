@@ -146,8 +146,8 @@ pub fn cuts(cmd: &str) -> Vec<(String, String)> {
 /// The same command with every `grep` ignoring case, unless one does already.
 pub fn ignoring_case(cmd: &str) -> Option<String> {
     let ignores = |part: &Vec<String>| {
-        let flags = part.iter().skip_while(|w| !w.ends_with("grep")).skip(1).filter(|w| w.starts_with('-'));
-        flags.clone().any(|f| f.starts_with("--ignore") || !f.starts_with("--") && f.contains(['i', 'v']))
+        let mut flags = part.iter().skip_while(|w| !w.ends_with("grep")).skip(1).filter(|w| w.starts_with('-'));
+        flags.any(|f| f.starts_with("--ignore") || !f.starts_with("--") && f.contains(['i', 'v']))
     };
     let other = cmd.replace("grep ", "grep -i ");
     (other != cmd && !parts(cmd).iter().any(ignores) && risk(&other) == Risk::Reads).then_some(other)
@@ -171,11 +171,7 @@ pub fn without_itself(out: &str, cmd: &str, request: &str) -> String {
     let own = [cmd, request].map(|s| s.lines().next().unwrap_or("").trim());
     let itself = |l: &str| searches.iter().map(String::as_str).chain(own).any(|s| s.len() > 3 && l.contains(s));
     let rest: Vec<&str> = out.lines().filter(|l| !itself(l)).collect();
-    match rest.len() {
-        0 if !out.trim().is_empty() => "(nothing but this search itself)".into(),
-        n if n == out.lines().count() => out.to_string(),
-        _ => rest.join("\n"),
-    }
+    if rest.is_empty() && !out.is_empty() { "(nothing but this search itself)".into() } else { rest.join("\n") }
 }
 
 fn split(cmd: &str) -> Line {

@@ -376,9 +376,10 @@ pub fn shown_file(request: &str, answer: &str, cwd: &Path) -> Option<(String, St
     let tests = verify::test_command(request).unwrap_or_default();
     let mut names: Vec<&str> = Vec::new();
     for s in verify::sentences(request) {
+        let [makes, changes] = [MAKES, CHANGES].map(|verbs| verify::order(s, verbs).unwrap_or_default());
         for name in s.split_whitespace().map(bare) {
             let path = files::resolve(cwd, name);
-            let order = verify::order(s, if path.exists() { CHANGES } else { MAKES }).unwrap_or_default();
+            let order = if path.exists() { &changes } else { &makes };
             let ordered = path.extension().is_some() && order.split_whitespace().any(|w| bare(w) == name.to_lowercase());
             if ordered && !names.contains(&name) && !tests.contains(name) {
                 names.push(name);

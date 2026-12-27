@@ -262,9 +262,11 @@ pub fn glob(pattern: &str, path: &str) -> bool {
     go(&p, &s)
 }
 
-/// A word without the quotes, brackets and punctuation around it.
+/// A word without the quotes, brackets and punctuation around it. Of "..." nothing is left.
 pub fn bare(word: &str) -> &str {
-    word.trim_matches(['"', '\'', '`', ',', ';', ':', '(', ')', '!', '?']).trim_end_matches('.')
+    let word = word.trim_end_matches([',', ';', ':', '.', '!', '?', ')']).trim_start_matches('(');
+    // Some people put the comma inside the quotes. A `?` in there belongs to a pattern.
+    word.trim_matches(['"', '\'', '`']).trim_end_matches([',', '.'])
 }
 
 #[cfg(test)]
@@ -342,6 +344,14 @@ mod tests {
         assert_eq!(keywords("list files"), keywords("list file"));
         assert_eq!(keywords("searches"), keywords("search"));
         assert_eq!(keywords("status"), vec!["status"]);
+    }
+
+    #[test]
+    fn a_word_without_what_is_around_it() {
+        for word in ["a.txt", "`a.txt`.", "(a.txt).", "('a.txt';", "\"a.txt,\"", "a.txt?!"] {
+            assert_eq!(bare(word), "a.txt", "{word}");
+        }
+        assert_eq!((bare("'log.?'"), bare("raw/."), bare("...")), ("log.?", "raw/", ""));
     }
 
     #[test]

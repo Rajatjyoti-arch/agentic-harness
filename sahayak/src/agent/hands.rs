@@ -104,7 +104,7 @@ impl Agent {
             if name == "edit" && args["old"] == args["new"] {
                 return true;
             }
-            run.seen.get(&format!("{name} {args}")).is_some_and(|s| !s.quick && s.changes == run.changes && (s.ok || s.tries > 1))
+            run.again(&format!("{name} {args}")).is_some_and(|s| !s.quick)
         })
     }
 
@@ -205,24 +205,20 @@ impl Agent {
     /// Runs one call and records it. Returns what the model is told, and the receipt.
     async fn act(&mut self, name: &str, args: Value, budget: usize, run: &mut Run) -> (String, u32) {
         let key = format!("{name} {args}");
-        let before = run.seen.get(&key).copied();
-        // What failed may work the second time, but not the third.
-        let again = before.filter(|s| s.changes == run.changes && (s.ok || s.tries > 1));
-        if let Some(s) = again.filter(|s| !s.quick) {
+        let again = run.again(&key);
+        if let Some(Seen { receipt, .. }) = again.filter(|s| !s.quick) {
             run.repeats += 1;
-            return (
-                format!(
-                    "You already did exactly this, and nothing has changed since: see r{}. Use that result, or do something else.",
-                    s.receipt
-                ),
-                0,
+            let why = format!(
+                "You already did exactly this, and nothing has changed since: see r{receipt}. Use that result, or do something else."
             );
+            return (why, 0);
         }
         let detail = detail(name, &args);
         self.ui.step(name, &one_line(&detail, 110));
         // Files may hold any address as an example. Everything else would use it.
         if !matches!(name, "write" | "edit" | "read" | "table")
-            && let Some(what) = verify::made_up(name, &flat(&args), &format!("{}\n{}", run.request, run.background), &run.proofs)
+            && let Some(what) =
+                verify::made_up(name, &flat(&args), &format!("{}\n{}", self.last_request, run.background), &run.proofs)
         {
             run.repeats += 1;
             let why = format!(
@@ -233,15 +229,11 @@ impl Agent {
             // This is no result, or the address would count as found the next time.
             return (why, 0);
         }
-        if matches!(name, "write" | "edit")
-            && let Some(path) = args["path"].as_str().map(|p| files::resolve(&self.cwd, p))
-            && !run.wrote.iter().any(|(w, _)| *w == path)
-        {
-            let broken = files::broken(&path).is_some();
-            run.wrote.push((path, broken));
+        if let ("write" | "edit", Some(path)) = (name, args["path"].as_str()) {
+            run.wrote.entry(files::resolve(&self.cwd, path)).or_insert_with_key(|p| files::broken(p).is_some());
         }
         let (begin, tainted) = (Instant::now(), self.tainted);
-        let did = self.perform(name, &args, &detail, &run.request).await;
+        let did = self.perform(name, &args, &detail).await;
         let ms = if did.ms > 0 { did.ms } else { begin.elapsed().as_millis() as u64 };
         let out = hide_secrets(&did.out);
         let n = self.ledger.record(name, &args, did.ok, ms, &out).n;
@@ -260,7 +252,7 @@ impl Agent {
         let same = again.filter(|s| self.ledger.output(s.receipt).is_some_and(|o| o == out));
         // With other words, a search often finds the same pages, and reading them takes a while.
         let search = name == "web" && !is_address(&said);
-        let known = run.proofs.iter().find_map(|p| Some((p.n, search.then(|| news(&out, &p.out)).flatten()?)));
+        let known = if search { run.proofs.iter().find_map(|p| Some((p.n, news(&out, &p.out)?))) } else { None };
         if same.is_some() || known.is_some() {
             run.repeats += 1;
         } else if did.ok {
@@ -268,30 +260,29 @@ impl Agent {
         }
         // What was taken back would be so every time.
         let back = out.starts_with(TAKEN_BACK);
-        let (quick, tries) = (did.looks && !back && ms < 5000, before.map_or(1, |s| s.tries + 1) + usize::from(back));
+        let tries = run.seen.get(&key).map_or(1, |s| s.tries + 1) + usize::from(back);
+        let quick = did.looks && !back && ms < 5000;
         run.seen.insert(key, Seen { receipt: n, changes: run.changes, ok: did.ok, quick, tries });
-        let test = name == "run" && (verify::is_test(&said) || run.tests.as_ref().is_some_and(|t| said.contains(t)));
+        let test = name == "run" && verify::is_test(&said);
         let failures = (test && !did.ok).then(|| crate::failures::digest(&out, &self.cwd)).flatten();
-        let mut text = match same {
-            Some(s) => {
-                format!("This is exactly the same as r{}. Nothing has changed. Use that result, or do something else.", s.receipt)
+        let mut text = match (same, &known, &failures) {
+            (Some(Seen { receipt, .. }), ..) => {
+                format!("This is exactly the same as r{receipt}. Nothing has changed. Use that result, or do something else.")
             }
-            None if known.is_some() => known.as_ref().map_or(String::new(), |(r, new)| {
-                format!(
-                    "These are mostly the same pages as in r{r}. Use that result, or do something else. Only this is new:\n{new}"
-                )
-            }),
-            None if name == "read" => out.clone(),
-            None if failures.is_some() => {
+            (_, Some((r, new)), _) => format!(
+                "These are mostly the same pages as in r{r}. Use that result, or do something else. Only this is new:\n{new}"
+            ),
+            (.., Some(f)) => {
                 // A change that makes no difference is hard to notice for a small model.
                 let still = if failures == run.failures {
                     "\nThese are the same failures as before, so the last change missed the cause."
                 } else {
                     ""
                 };
-                format!("{}{still}\n[all of the output: read path=\"r{n}\"]", failures.as_deref().unwrap_or(""))
+                format!("{f}{still}\n[all of the output: read path=\"r{n}\"]")
             }
-            None => clip(&out, budget, n, &run.request),
+            _ if name == "read" => out.clone(),
+            _ => clip(&out, budget, n, &self.last_request),
         };
         let proof = Proof {
             n,
@@ -403,7 +394,7 @@ impl Agent {
         }
     }
 
-    async fn perform(&mut self, name: &str, args: &Value, detail: &str, asked: &str) -> Did {
+    async fn perform(&mut self, name: &str, args: &Value, detail: &str) -> Did {
         let s = |k: &str| args[k].as_str().unwrap_or("").to_string();
         match name {
             "run" => self.run(&s("command")).await,
@@ -414,7 +405,7 @@ impl Agent {
                 if !only.is_empty() {
                     return text.map(|t| files::find_in(&t, &only, 200)).into();
                 }
-                text.map(|t| page(&t, start, self.budget(), &s("path"), asked)).into()
+                text.map(|t| page(&t, start, self.budget(), &s("path"), &self.last_request)).into()
             }
             "table" => self.text_of(&s("path"), detail).await.and_then(|t| crate::table::ask(&t, args)).into(),
             "scan_ports" => {
@@ -436,7 +427,8 @@ impl Agent {
                         return failed(format!("another agent already wrote {}. Use a different file.", path.display()));
                     }
                 }
-                if path.exists() && !self.spared(std::slice::from_ref(&path)).is_empty() {
+                let spared = crate::spare::spared(&self.last_request, &self.cwd);
+                if path.exists() && !spared.hit(&self.cwd, std::slice::from_ref(&path)).is_empty() {
                     return failed(format!("not done: the user wants {} left alone", path.display()));
                 }
                 let may = self.rule(false, |r| if own { r.change_here() } else { r.change_file(&path) });
@@ -448,8 +440,9 @@ impl Agent {
                 } else {
                     files::edit(&path, &s("old"), &s("new"), args["line"].as_u64(), &mut self.undo)
                 };
+                let note = if own { self.own_tmp_note() } else { None };
                 let r = r.map(|did| {
-                    did.replacen(&*path.to_string_lossy(), &s("path"), 1) + if own { self.own_tmp_note() } else { "" }
+                    did.replacen(&*path.to_string_lossy(), &s("path"), 1) + &note.map_or(String::new(), |n| format!("\n{n}"))
                 });
                 Did { looks: false, content: false, ..Did::from(r) }
             }
@@ -517,9 +510,9 @@ impl Agent {
     }
 
     /// Said once, so that nobody is told to look there.
-    fn own_tmp_note(&self) -> &'static str {
-        const NOTE: &str = "\n[only you can see this /tmp. What the user should get belongs into the working folder]";
-        if self.msgs.iter().any(|m| m.text().contains(NOTE)) { "" } else { NOTE }
+    fn own_tmp_note(&self) -> Option<String> {
+        const NOTE: &str = "[only you can see this /tmp. What the user should get belongs into the working folder]";
+        (!self.msgs.iter().any(|m| m.text().contains(NOTE))).then(|| NOTE.into())
     }
 
     /// The text behind a name like "r3", a result, or "log1", a program in the background.
@@ -618,15 +611,17 @@ impl Agent {
             let fenced = c.sandbox && (c.mode != Mode::Full || c.offline || matches!(risk, Risk::Deletes(_)));
             (c.command_minutes, c.offline, fenced, trusted && !c.offline)
         };
-        let tmp = command.contains("/tmp");
-        let boxed = fenced && exec::sandbox_available() && !(tmp && risk != Risk::Reads && self.means_real_tmp());
+        let names_tmp = command.contains("/tmp");
+        let boxed = fenced && exec::sandbox_available() && !(names_tmp && risk != Risk::Reads && self.means_real_tmp());
         let background = policy::in_background(command);
         // Another agent may be at work in the same folder, and a program in the background goes on.
         let keep = risk != Risk::Reads && !self.helper && !background;
         let look = |me: &Self| keep.then(|| Before::look(&me.cwd, &me.undo, command)).flatten();
-        let mut before = look(self);
+        let rule = |me: &Self, undoable| me.rule(boxed, |r| Setting { undoable, ..*r }.command(command));
+        // This takes a while in a big folder, so not before a question that is asked in any case.
+        let mut before = if rule(self, true) == Verdict::Allow { look(self) } else { None };
         let undoable = before.as_ref().is_some_and(|b| b.complete);
-        let asked = match self.allowed(self.rule(boxed, |r| Setting { undoable, ..*r }.command(command)), command).await {
+        let asked = match self.allowed(rule(self, undoable), command).await {
             Ok(asked) => asked,
             Err(e) => return failed(e),
         };
@@ -634,12 +629,10 @@ impl Agent {
             // The user may have changed something while thinking about it.
             before = look(self);
         }
-        let own = self.own_tmp().filter(|_| tmp);
-        let own_tmp = if own.is_some() && risk != Risk::Reads { self.own_tmp_note() } else { "" };
-        let tmp = self.session.dir.join("tmp");
+        let (own, tmp) = (names_tmp && self.own_tmp().is_some(), self.session.dir.join("tmp"));
         let fence = match &risk {
             // Only the sandbox shows what is in there.
-            Risk::Reads if !asked && own.is_some_and(|own| names_one_of(command, &own)) => Fence::Folder { tmp, network: false },
+            Risk::Reads if !asked && own && names_one_of(command, &tmp) => Fence::Folder { tmp, network: false },
             // Asked about reading, the user has allowed to show what the fence would hide.
             Risk::Reads if fenced && !asked => Fence::Look { tmp },
             // Without network after reading web text: it may have asked to send something out.
@@ -694,28 +687,13 @@ impl Agent {
             End::TimedOut => (false, format!("\n[stopped after {minutes} minutes]")),
             End::Cancelled => (false, "\n[stopped by the user]".into()),
         };
-        let (result, mut same) = (out.text.clone(), looks);
-        let mut text = out.text + &note;
+        let (mut text, mut same) = (format!("{}{note}", out.text), looks);
         let steps = self.undo.steps();
         if let Some((changes, touched)) = before.map(|b| b.after(&mut self.undo)) {
-            let hit = self.spared(&touched);
-            if !hit.is_empty() && self.undo.steps() > steps {
-                let back = self.undo.pop().unwrap_or_default();
-                let lost: Vec<&str> = back.lines().filter(|l| l.starts_with("couldn't")).collect();
-                let how = if policy::parts(command).iter().any(|p| p[0] == "rm") {
-                    crate::spare::spared(&self.last_request, &self.cwd).all_but()
-                } else if command.contains("find ") && hit.contains(['/', '\\']) && !command.contains("-maxdepth") {
-                    " To stay out of subfolders, find needs -maxdepth 1.".into()
-                } else {
-                    String::new()
-                };
-                return Did {
-                    ms: out.ms,
-                    ..failed(format!(
-                        "{TAKEN_BACK}, so nothing is changed now: this removed or changed {hit}, which the user wants left alone. Do it again without that.{how}{}",
-                        lost.iter().map(|l| format!("\n{l}")).collect::<String>()
-                    ))
-                };
+            if self.undo.steps() > steps
+                && let Some(why) = self.take_back(command, &touched)
+            {
+                return Did { ms: out.ms, ..failed(why) };
             }
             same = changes.is_empty();
             let broken: String = touched.iter().take(3).map(|p| files::syntax(p)).collect();
@@ -724,60 +702,73 @@ impl Agent {
             text = [text.trim_end(), if nothing { "(no output, and no file here has changed)" } else { &changes }].join("\n");
             text = text.trim().to_string() + &broken;
         }
-        if ok && same {
-            text.push_str(&self.hints(command, &result, out.nothing, out.ms).await);
-        } else if ok
-            && verify::whole_tree(&self.last_request)
-            && let Some(more) = self.left_out(command)
-        {
-            text.push_str(&format!("\n{more}"));
+        let mut hints = if ok && same { self.hints(command, &out).await } else { vec![] };
+        if ok && (same || verify::whole_tree(&self.last_request)) {
+            hints.extend(self.left_out(command));
         }
-        if ok {
-            text.push_str(own_tmp);
+        if ok && own && !looks {
+            hints.extend(self.own_tmp_note());
         }
-        if let Some(why) = files::split_name(&self.works_in(command), &result) {
-            text.push_str(&format!("\n{why}"));
-        }
+        hints.extend(files::split_name(&self.works_in(command), &out.text));
         if alone {
-            text.push_str("\n[the sandbox hides all other programs. To see them, list them in a command that does nothing else]");
+            hints.push(
+                "[the sandbox hides all other programs. To see them, list them in a command that does nothing else]".into(),
+            );
         }
         if let Some(log) = log.filter(|_| ok) {
-            text.push_str(&format!("\n[it keeps running in the background. To see its output later: read path=\"{log}\"]"));
+            hints.push(format!("[it keeps running in the background. To see its output later: read path=\"{log}\"]"));
         }
+        text.extend(hints.iter().map(|h| format!("\n{h}")));
         Did { ok, looks, content: looks, out: text, ms: out.ms }
     }
 
-    /// Names those of the files that the user wants left alone.
-    fn spared(&self, touched: &[PathBuf]) -> String {
+    /// Takes a command back if it touched something that the user wants left alone, and says so.
+    fn take_back(&mut self, command: &str, touched: &[PathBuf]) -> Option<String> {
         let spared = crate::spare::spared(&self.last_request, &self.cwd);
         let hit = spared.hit(&self.cwd, touched);
         let names: Vec<String> =
             hit.iter().take(6).map(|p| p.strip_prefix(&self.cwd).unwrap_or(p).display().to_string()).collect();
+        let back = if hit.is_empty() { return None } else { self.undo.pop()? };
+        let how = if policy::parts(command).iter().any(|p| p[0] == "rm") {
+            spared.all_but()
+        } else if command.contains("find ") && names.concat().contains(['/', '\\']) && !command.contains("-maxdepth") {
+            " To stay out of subfolders, find needs -maxdepth 1.".into()
+        } else {
+            String::new()
+        };
         let more = if hit.len() > 6 { format!(" and {} more", hit.len() - 6) } else { String::new() };
-        names.join(", ") + &more
+        let lost: String = back.lines().filter(|l| l.starts_with("couldn't")).map(|l| format!("\n{l}")).collect();
+        Some(format!(
+            "{TAKEN_BACK}, so nothing is changed now: this removed or changed {}{more}, which the user wants left alone. Do it again without that.{how}{lost}",
+            names.join(", ")
+        ))
     }
 
     /// What the output of a command that changed nothing doesn't say by itself.
-    async fn hints(&self, command: &str, result: &str, nothing: bool, ms: u64) -> String {
-        let mut hints = Vec::new();
-        if nothing && ms < 2000 {
-            hints.extend(self.why_nothing(command).await);
-        }
+    async fn hints(&self, command: &str, shown: &exec::Out) -> Vec<String> {
+        let (mut filter, mut once) = (None, None);
         for (before, after) in policy::cuts(command) {
-            let once = after.starts_with("xargs ") && !after.starts_with("xargs -r") && ms < 1000;
-            if once && policy::risk(&before) == Risk::Reads && self.look(&before).await.nothing {
-                hints.push(format!(
+            let empty = filter.is_none() && shown.nothing && shown.ms < 2000;
+            let xargs = once.is_none() && shown.ms < 1000 && after.starts_with("xargs ") && !after.starts_with("xargs -r");
+            if !(empty || xargs) || policy::risk(&before) != Risk::Reads {
+                continue;
+            }
+            let got = self.look(&before).await;
+            if xargs && got.nothing {
+                once = Some(format!(
                     "[`{before}` found nothing. Then xargs runs its command once without a name, so this is no result]"
                 ));
-                break;
+            } else if empty && !got.nothing && matches!(got.end, End::Exited(_)) {
+                filter = Some(let_nothing_through(&before, &after, &got.text));
             }
         }
-        if (nothing || verify::any_case(&self.last_request))
-            && ms < 1000
+        let mut hints: Vec<String> = filter.flatten().into_iter().chain(once).collect();
+        if (shown.nothing || verify::any_case(&self.last_request))
+            && shown.ms < 1000
             && let Some(other) = policy::ignoring_case(command)
         {
             let with = self.look(&other).await;
-            let new = |l: &&str| !l.trim().is_empty() && !result.lines().any(|o| o == *l);
+            let new = |l: &&str| !l.trim().is_empty() && !shown.text.lines().any(|o| o == *l);
             if with.ok()
                 && !with.nothing
                 && let Some(such) = with.text.lines().find(new)
@@ -788,8 +779,7 @@ impl Agent {
         if policy::cuts_numbers(command) {
             hints.push(format!("[bc without -l and $((...)) leave out what comes after the point. This doesn't: {CALCULATE}]"));
         }
-        hints.extend(self.left_out(command));
-        hints.iter().map(|h| format!("\n{h}")).collect()
+        hints
     }
 
     /// What there is in subfolders that a command doesn't see.
@@ -803,39 +793,6 @@ impl Agent {
         let parts = policy::parts(command);
         let changes = parts.iter().filter(|p| p[0] == "cd");
         changes.fold(self.cwd.clone(), |at, p| files::resolve(&at, p.get(1).map_or("~", String::as_str)))
-    }
-
-    /// Which part of a pipeline let nothing through, and what it got. Small models take an empty
-    /// result for "there is none", when often only the filter is wrong.
-    async fn why_nothing(&self, command: &str) -> Option<String> {
-        let cuts = policy::cuts(command);
-        for (before, after) in cuts.into_iter().filter(|(before, _)| policy::risk(before) == Risk::Reads) {
-            let out = self.look(&before).await;
-            if !out.nothing && matches!(out.end, End::Exited(_)) {
-                let filter = policy::cuts(&after).pop().map_or(after, |(first, _)| first);
-                let lines: Vec<&str> = out.text.lines().filter(|l| !l.trim().is_empty()).collect();
-                let few = lines.len() < 7 && lines.iter().map(|l| l.len()).sum::<usize>() < 700;
-                let such = if few {
-                    format!(": {}", lines.join(" | "))
-                } else {
-                    // "total 40" on top of `ls -l` is no example.
-                    let some = BTreeSet::from([1, lines.len() / 2, lines.len() - 1]);
-                    let some: Vec<String> = some.iter().filter_map(|i| lines.get(*i)).map(|l| one_line(l, 200)).collect();
-                    format!(", such as: {}", some.join(" | "))
-                };
-                // It counts line ends, and the only line may have none.
-                let counts = filter.starts_with("wc");
-                let long =
-                    |w: &Vec<String>| w.iter().any(|w| w == "ls") && w.iter().any(|w| w.starts_with('-') && w.contains('l'));
-                let why = if filter.contains("grep") && filter.contains('^') && policy::parts(&before).last().is_some_and(long) {
-                    ". Lines of ls -l begin with the rights, not with the size or the name"
-                } else {
-                    ""
-                };
-                return (!counts).then(|| format!("[`{filter}` let nothing through. It got {} line(s){such}{why}]", lines.len()));
-            }
-        }
-        None
     }
 
     /// Runs something that only looks, to explain what another command didn't show.
@@ -996,6 +953,32 @@ impl Agent {
         }
         Did { looks, ..Did::from(r) }
     }
+}
+
+/// Says that the first part of a pipeline let nothing through, and what it got. Small models take
+/// an empty result for "there is none", when often only the filter is wrong.
+fn let_nothing_through(before: &str, pipeline: &str, got: &str) -> Option<String> {
+    let filter = policy::cuts(pipeline).pop().map_or(pipeline.to_string(), |(first, _)| first);
+    // It counts line ends, and the only line may have none.
+    if filter.starts_with("wc") {
+        return None;
+    }
+    let lines: Vec<&str> = got.lines().filter(|l| !l.trim().is_empty()).collect();
+    let such = if lines.len() < 7 && lines.iter().map(|l| l.len()).sum::<usize>() < 700 {
+        format!(": {}", lines.join(" | "))
+    } else {
+        // "total 40" on top of `ls -l` is no example.
+        let some = BTreeSet::from([1, lines.len() / 2, lines.len() - 1]);
+        let some: Vec<String> = some.iter().filter_map(|i| lines.get(*i)).map(|l| one_line(l, 200)).collect();
+        format!(", such as: {}", some.join(" | "))
+    };
+    let long = |w: &Vec<String>| w.iter().any(|w| w == "ls") && w.iter().any(|w| w.starts_with('-') && w.contains('l'));
+    let why = if filter.contains("grep") && filter.contains('^') && policy::parts(before).last().is_some_and(long) {
+        ". Lines of ls -l begin with the rights, not with the size or the name"
+    } else {
+        ""
+    };
+    Some(format!("[`{filter}` let nothing through. It got {} line(s){such}{why}]", lines.len()))
 }
 
 /// Whether a command names something that is in this folder, which it knows as /tmp.

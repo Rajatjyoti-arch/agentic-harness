@@ -844,9 +844,8 @@ pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) ->
         problems.extend(missed.map(|f| Problem::WrongTarget(f.text)));
 
         // The last run failed, or an action failed and after that the model only looked around.
-        let low = prose.to_lowercase();
         let proud = boast(true).is_some()
-            || ["success", "complete", "finished", "done", "passed", "works", "everything"].iter().any(|w| low.contains(w));
+            || ["success", "complete", "finished", "done", "passed", "works", "everything"].iter().any(|w| low_prose.contains(w));
         let open = proofs.iter().rposition(|p| !p.ok && !p.looks).filter(|i| proud && proofs[i + 1..].iter().all(|p| p.looks));
         let last_ok = proofs.iter().rev().find(|p| p.ok);
         let failed = proofs.last().filter(|p| !p.ok).or(open.map(|i| &proofs[i]));
@@ -1027,6 +1026,7 @@ mod tests {
             ("go test ./... fails, fix the test", "go test ./..."),
         ] {
             assert_eq!(test_command(request).as_deref(), Some(command), "{request}");
+            assert!(is_test(command), "{command}");
         }
         let others = [
             "run cargo test",
