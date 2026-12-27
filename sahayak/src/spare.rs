@@ -56,8 +56,8 @@ const ALONE: &[&str] = &["alone", "untouched", "unchanged", "intact", "as-is"];
 const ALL: &[&str] = &["all", "every", "everything", "anything", "any", "each", "files", "folders"];
 
 /// Or these, with a verb: "don't touch", "without changing". After "does" or "can" that is no order.
-const NEVER: &[&str] = &["don't", "dont", "not", "never", "without", "nothing", "no"];
-const TELLS: &[&str] = &["does", "did", "is", "are", "was", "were", "has", "have", "can", "could", "would"];
+pub const NEVER: &[&str] = &["don't", "dont", "not", "never", "without", "nothing", "no"];
+pub const TELLS: &[&str] = &["does", "did", "is", "are", "was", "were", "has", "have", "can", "could", "would"];
 const FILLERS: &[&str] = &[
     "the", "a", "an", "any", "all", "file", "files", "folder", "folders", "directory", "named", "called", "only", "just", "my",
     "your", "its", "it's", "those", "ones", "in", "inside", "with", "ending", "that", "end", "ends", "extension", "other",

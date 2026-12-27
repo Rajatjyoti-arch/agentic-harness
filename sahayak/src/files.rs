@@ -347,9 +347,13 @@ pub fn write(path: &Path, content: &str, undo: &mut Undo) -> Result<String, Stri
     }
     // A text consists of lines, and small models forget the end of the last one.
     let whole = content.contains('\n') && !content.ends_with('\n');
-    let content = &(content.to_string() + if whole { "\n" } else { "" });
+    let mut content = content.to_string() + if whole { "\n" } else { "" };
     let existed = path.exists();
     let old = if existed { std::fs::read(path).map_err(|e| e.to_string())? } else { vec![] };
+    if windows_ends(&String::from_utf8_lossy(&old)) && !content.contains('\r') {
+        content = content.replace('\n', "\r\n");
+    }
+    let content = content.as_str();
     if existed && old == content.as_bytes() {
         return Ok(format!("{} already has exactly this content", path.display()));
     }
@@ -360,6 +364,12 @@ pub fn write(path: &Path, content: &str, undo: &mut Undo) -> Result<String, Stri
     let lost = if lost.is_empty() { String::new() } else { format!("\n[no longer in it: {}]", lost.join(", ")) };
     let did = if existed { "Replaced" } else { "Created" };
     Ok(format!("{did} {} ({} lines){lost}{}", path.display(), content.lines().count(), syntax(path)))
+}
+
+/// Whether every line ends as on Windows.
+fn windows_ends(text: &str) -> bool {
+    let ends = text.matches("\r\n").count();
+    ends > 0 && ends == text.matches('\n').count()
 }
 
 /// Functions and types that a new version no longer mentions. Small models write whole files anew
@@ -380,25 +390,33 @@ pub fn lost(old: &str, new: &str) -> Vec<String> {
 
 /// Says whether a file that was just written can be read by the program it is for.
 pub fn syntax(path: &Path) -> String {
-    let valid = || std::fs::read_to_string(path).is_ok_and(|t| t.parse::<serde_json::Value>().is_ok());
     match broken(path) {
         Some(why) => format!("\n[{why}]"),
-        None if path.extension().is_some_and(|e| e == "json") && valid() => "\n[it is valid JSON]".into(),
+        None if json(path) == Some(Ok(())) => "\n[it is valid JSON]".into(),
         None => String::new(),
     }
+}
+
+/// Whether a JSON file is right, and what is wrong with it.
+fn json(path: &Path) -> Option<Result<(), String>> {
+    // shortcut: bigger ones are left out, because they come from programs; raise it if a model ever writes one.
+    if path.extension()? != "json" || path.metadata().ok()?.len() > 5_000_000 {
+        return None;
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    // Windows programs like to put this mark in front.
+    let text = text.trim_start_matches('\u{feff}');
+    let Err(e) = serde_json::from_str::<serde_json::Value>(text) else { return Some(Ok(())) };
+    // Some programs allow comments in their settings.
+    let comments = text.lines().any(|l| l.trim_start().starts_with("//") || l.trim_start().starts_with("/*"));
+    let why = if e.is_eof() { format!("this is missing at its end: {}", unclosed(text)) } else { e.to_string() };
+    (!comments).then(|| Err(format!("not valid JSON: {why}")))
 }
 
 /// Why the program that a file is for can't read it.
 pub fn broken(path: &Path) -> Option<String> {
     let (program, args): (&str, &[&str]) = match path.extension()?.to_str()? {
-        "json" => {
-            let text = std::fs::read_to_string(path).ok()?;
-            let e = serde_json::from_str::<serde_json::Value>(&text).err()?;
-            // Some programs allow comments in their settings.
-            let comments = text.lines().any(|l| l.trim_start().starts_with("//") || l.trim_start().starts_with("/*"));
-            let why = if e.is_eof() { format!("this is missing at its end: {}", unclosed(&text)) } else { e.to_string() };
-            return (!comments).then(|| format!("not valid JSON: {why}"));
-        }
+        "json" => return json(path)?.err(),
         // -I: nothing in the current folder may pose as a part of Python.
         "py" => ("python3", &["-I", "-c", "import ast,sys; ast.parse(open(sys.argv[1],'rb').read())"]),
         "sh" | "bash" => ("bash", &["-n"]),
@@ -408,8 +426,12 @@ pub fn broken(path: &Path) -> Option<String> {
     let program = crate::sys::which(program).filter(|_| path.is_file())?;
     let out = std::process::Command::new(program).args(args).arg(path).stdin(std::process::Stdio::null()).output().ok()?;
     let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    // Any other code means that the program itself didn't work, and Python 2 is another language.
+    if !matches!(out.status.code(), Some(1 | 2)) || said.contains("Missing parentheses in call to") {
+        return None;
+    }
     let lines: Vec<&str> = said.lines().filter(|l| !l.trim().is_empty() && !l.starts_with("Node.js")).collect();
-    (!out.status.success()).then(|| format!("a syntax error in it:\n{}", lines[lines.len().saturating_sub(4)..].join("\n")))
+    Some(format!("a syntax error in it:\n{}", lines[lines.len().saturating_sub(4)..].join("\n")))
 }
 
 /// What would close all quotes and brackets that are still open at the end of a JSON text.
@@ -438,10 +460,9 @@ pub fn edit(path: &Path, old: &str, new: &str, line: Option<u64>, undo: &mut Und
     if std::fs::read(path).is_ok_and(|raw| raw != text.as_bytes()) {
         return Err(format!("{} is not written in UTF-8, so changing it here would damage it. Use a command.", path.display()));
     }
-    // Windows line ends are put back at the end, which only works if every line has them.
     keeps_what_was_hidden(new, text.as_bytes())?;
-    let ends = text.matches("\r\n").count();
-    let crlf = ends > 0 && ends == text.matches('\n').count();
+    // They are put back at the end.
+    let crlf = windows_ends(&text);
     let flat = if crlf { text.replace("\r\n", "\n") } else { text };
     let (old, new) = (old.replace("\r\n", "\n"), new.replace("\r\n", "\n"));
     if old == new {
@@ -600,7 +621,8 @@ pub fn deeper(folder: &Path) -> Option<String> {
 /// Says what else there is. `words` are those of one command.
 pub fn left_out(cwd: &Path, words: &[String]) -> Option<String> {
     let descends = |w: &String| {
-        let flags = w.starts_with('-') && !w.starts_with("--") && w.contains(['r', 'R']);
+        // `ls -ltr` only turns the order around.
+        let flags = w.starts_with('-') && !w.starts_with("--") && (w.contains('R') || w.contains('r') && words[0] != "ls");
         flags || w.contains("**") || w == "--recursive" || ["find", "fd", "rg", "tree", "locate"].contains(&w.as_str())
     };
     let named = |w: &&String| {
@@ -718,6 +740,7 @@ mod tests {
             format!("[{full} leaves out 2 more with such a name: a.php, sub/deep/c.php]")
         );
         assert_eq!(ask("ls -la"), "[ls leaves out 3 more files inside sub/ (3)]");
+        assert_eq!(ask("ls -ltr"), ask("ls -la"), "that is only another order");
         assert_eq!(ask("ls sub"), "[ls leaves out 1 more files inside deep/ (1)]");
         assert_eq!(ask("wc -l *"), "[* leaves out 3 more files inside sub/ (3)]");
         assert_eq!(ask("for f in sub/*"), "[sub/* leaves out 1 more files inside deep/ (1)]");
@@ -788,6 +811,9 @@ mod tests {
         std::fs::write(&f, "one\r\ntwo\nthree\r\n").unwrap();
         edit(&f, "two", "2", None, &mut undo).unwrap();
         assert_eq!(std::fs::read(&f).unwrap(), b"one\r\n2\nthree\r\n", "other lines must stay as they are");
+        std::fs::write(&f, "one\r\ntwo\r\n").unwrap();
+        write(&f, "1\n2\n3", &mut undo).unwrap();
+        assert_eq!(std::fs::read(&f).unwrap(), b"1\r\n2\r\n3\r\n", "Windows programs may need them");
         std::fs::write(&f, b"caf\xe9\n").unwrap();
         assert!(edit(&f, "caf", "tea", None, &mut undo).unwrap_err().contains("UTF-8"));
         std::fs::remove_dir_all(d).unwrap();
@@ -842,6 +868,8 @@ mod tests {
         assert_eq!(std::fs::read_to_string(d.join("t.json")).unwrap().lines().count(), 3);
         assert!(std::fs::read_to_string(d.join("t.json")).unwrap().ends_with("1}\n"));
         assert_eq!(broken(&d.join("not there.json")), None);
+        assert!(put("bom.json", "\u{feff}{\"a\": 1}").ends_with("[it is valid JSON]"));
+        assert!(put("old.py", "print \"Python 2\"\n").ends_with("(1 lines)"));
         std::fs::remove_dir_all(d).unwrap();
     }
 

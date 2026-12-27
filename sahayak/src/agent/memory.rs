@@ -188,7 +188,12 @@ fn replaced(steps: &[Msg], cwd: &Path) -> Vec<Range<usize>> {
         let ((a, x), (b, y)) = (real(old), real(new));
         a == b && x == y || matches!(a, "write" | "edit" | "read") && b == "write" && path(x) == path(y)
     };
-    let later = |i: usize, old: &Call| (i + 1..begin.len()).any(|k| calls(k).iter().any(|new| same(old, new)));
+    // "Exactly the same as r1" is worth nothing without r1.
+    let refers = |k: usize| {
+        let end = begin.get(k + 1).copied().unwrap_or(steps.len());
+        steps[begin[k]..end].iter().any(|m| m.text().starts_with(hands::SAME_AS))
+    };
+    let later = |i: usize, old: &Call| (i + 1..begin.len()).any(|k| !refers(k) && calls(k).iter().any(|new| same(old, new)));
     let last = begin.len().saturating_sub(1);
     (0..last).filter(|i| calls(*i).iter().all(|c| later(*i, c))).map(|i| begin[i]..begin[i + 1]).collect()
 }
@@ -223,6 +228,12 @@ mod tests {
         steps.extend(step("run", json!({"command": "make"})));
         assert_eq!(replaced(&steps, Path::new("/x")), [2..4, 4..6, 6..8, 8..10]);
         assert_eq!(replaced(&steps[..2], Path::new("/x")), []);
+        // What refers to an earlier result can't replace it.
+        let mut twice = [step("run", json!({"command": "make"})), step("run", json!({"command": "make"}))].concat();
+        twice.extend(step("run", json!({"command": "ls"})));
+        assert_eq!(replaced(&twice, Path::new("/x")).len(), 1);
+        twice[3] = Msg::Tool { id: "1".into(), name: "run".into(), text: format!("{}1.", hands::SAME_AS), receipt: 2 };
+        assert_eq!(replaced(&twice, Path::new("/x")), []);
         assert_eq!(replaced(&[], Path::new("/x")), []);
     }
 }

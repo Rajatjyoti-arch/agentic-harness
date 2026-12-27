@@ -6,8 +6,10 @@
 //! fact appears that no tool returned. It can't judge whether the reasoning is right, and it
 //! only understands English sentences.
 
+use crate::repair::{CHANGING, MAKING};
 use crate::scan::{self, Kind};
-use crate::text::{keywords, one_line};
+use crate::spare::{NEVER, TELLS};
+use crate::text::{bare, keywords, one_line};
 use std::collections::{HashMap, HashSet};
 
 /// One tool run, as evidence.
@@ -59,7 +61,7 @@ pub enum Problem {
 }
 
 impl Problem {
-    /// What the model is told, once, so it can put it right.
+    /// What the model is told so that it can put it right.
     pub fn to_model(&self) -> String {
         match self {
             Problem::NoAnswer => "You sent an empty reply. Answer the request now.".into(),
@@ -67,6 +69,7 @@ impl Problem {
             Problem::Refused => "You can do this with your tools, and it is what the user wants on their own computer. Don't judge by the name: look at what is really there first, then do it. Anything that can't be undone asks them by itself. Call a tool now.".into(),
             Problem::OnlyAnnounced(s) => format!("You wrote \"{s}\" but did not do it. Call the tool now."),
             Problem::WrongTarget(t) => format!("The user asked about {t}, but no tool was used on it. Do that now."),
+            Problem::HidFailure(l) if l.starts_with("Not run: ") => format!("This was not done: \"{l}\" Say so in your answer."),
             Problem::HidFailure(l) => format!("A tool reported a problem: \"{l}\". Its result can't be trusted. Call it again with corrected arguments. Only if that is impossible, tell the user what went wrong."),
             Problem::SawPart(n) => format!("You saw only a part of {n}. Before you say that something is not there, search all of it: read path=\"{n}\" text=\"...\"."),
             Problem::Overlooked(h) => format!("Your answer passes over this hint in the result: {h} Look into that with a tool now, and then answer."),
@@ -173,26 +176,141 @@ const RUNNERS: &[&str] = &[
     "yarn test", "pnpm test", "bun test", "deno test", "go test", "make test", "make check", "ctest", "mvn test", "gradle test",
     "gradlew test", "dotnet test", "rspec", "phpunit", "tox", "node --test", "zig test", "swift test", "mix test",
 ];
+/// What starts such a command in an environment of its own.
+const LAUNCHERS: &[&str] = &["uv run", "poetry run", "pipenv run", "pdm run", "hatch run", "rye run", "bundle exec", "npx"];
+/// These stand in front of a command, or follow one, and are no part of it.
+const LEADS: &[&str] = &[
+    "run", "runs", "running", "rerun", "with", "using", "use", "via", "by", "through", "until", "till", "that", "so", "and",
+    "then", "call", "start", "execute", "try", "do", "is", "it's", "to", "in", "or", "but", "if", "when", "again", "please",
+    "from", "while", "for", "on", "which", "because",
+];
 
-pub fn is_test(command: &str) -> bool {
-    RUNNERS.iter().any(|r| whole(command, r))
+/// Whether a command runs tests. If the user hasn't `named` one, any script or target that is
+/// called after them does.
+pub fn is_test(command: &str, named: Option<&str>) -> bool {
+    if named.is_some_and(|n| command.contains(n)) {
+        return true;
+    }
+    crate::policy::parts(command).iter().any(|words| {
+        let Some(program) = crate::policy::name_of(words) else { return false };
+        let line = words.join(" ");
+        let start = |s: &&str| s.split(' ').next() == Some(program.as_str());
+        let runs = |r: &&str| match r.strip_prefix("-m ") {
+            Some(_) => ["py", "python", "python3", "coverage"].contains(&program.as_str()),
+            None => start(r),
+        };
+        let about = |w: &String| {
+            !w.contains(' ') && w.to_lowercase().split(|c: char| !c.is_alphabetic()).any(|w| ["test", "tests"].contains(&w))
+        };
+        let scripts =
+            ["python", "python3", "node", "bash", "sh", "ruby", "perl", "php", "make", "just", "npm", "yarn", "pnpm", "bun"];
+        !words.iter().any(|w| w == "add" || w == "install")
+            && (RUNNERS.iter().any(|r| whole(&line, r) && (runs(r) || LAUNCHERS.iter().any(start)))
+                || named.is_none() && (scripts.contains(&program.as_str()) && words.iter().any(about) || about(&program)))
+    })
 }
 
-/// Whether a request is done only when tests pass. "Which tests fail?" is not.
+/// "Test" is about the tests before one of these, but not in "the test page".
+const AFTER_TEST: &[&str] = &[
+    "suite", "case", "cases", "file", "files", "pass", "passes", "passing", "fail", "fails", "failing", "failed", "is", "are",
+    "so", "until", "and", "again", "that", "which", "in", "it", "should", "must", "has", "have", "runs", "run", "with", "for",
+    "from", "now", "please", "green", "succeed", "succeeds", "to", "works", "work",
+];
+
+fn speaks_of_tests(part: &str) -> bool {
+    let raw: Vec<&str> = part.split_whitespace().collect();
+    raw.iter().enumerate().any(|(i, w)| match bare(w) {
+        "tests" => true,
+        "test" => w.ends_with(|c: char| ".,;:!?)".contains(c)) || raw.get(i + 1).is_none_or(|n| AFTER_TEST.contains(&bare(n))),
+        name => name.starts_with("test_") && !name.contains('.'),
+    })
+}
+
+/// Whether a request is done only when tests pass. "Which tests fail?" is not, and neither is one
+/// that forbids to change something or to run them.
 pub fn wants_tests(request: &str) -> bool {
-    let low = request.to_lowercase();
-    let has = |list: &[&str]| words(&low).iter().any(|w| list.contains(w));
-    let work = [
-        "fix", "make", "finish", "implement", "complete", "repair", "get", "until", "correct", "solve", "change", "write", "add",
-        "update", "refactor",
-    ];
-    has(&["test", "tests"])
-        && has(&["pass", "passes", "passing", "fail", "fails", "failing", "failed", "succeed", "green", "broken", "fix"])
-        && sentences(&low).into_iter().any(|s| {
-            let point = to_the_point(s);
-            let words = words(&point);
-            !words.first().is_some_and(|w| QUESTION.contains(w)) && words.iter().any(|w| work.contains(w))
+    let low = request.to_lowercase().replace('’', "'");
+    let parts: Vec<&str> = sentences(&low).into_iter().flat_map(|s| s.split(", ")).collect();
+    let orders = |verbs: &[&str]| parts.iter().any(|p| order(p, verbs).is_some());
+    let has = |words: &[&str], list: &[&str]| words.iter().any(|w| list.contains(w));
+    let mends = ["fix", "repair", "correct", "solve", "debug"];
+    let mending = orders(&mends);
+    let working = orders(MAKING) || orders(CHANGING);
+    let meant = parts.iter().any(|p| {
+        let words = words(p);
+        if !speaks_of_tests(p) {
+            return mending && has(&words, FAILS) && RUNNERS.iter().any(|r| whole(p, r));
+        }
+        // "The badge is shown if they pass" and "a list of tests that pass" set no aim.
+        let aim = words.iter().position(|w| ["pass", "passes", "passing", "succeed", "succeeds", "green"].contains(w));
+        let aimed = aim.is_some_and(|i| {
+            let before = &words[..i];
+            let gets = before.iter().position(|w| ["make", "get", "until", "till"].contains(w));
+            let gets = gets.is_some_and(|g| !has(&before[g..], &["of", "that", "list", "table"]));
+            let told = ["if", "whether", "when", "which", "who", "what", "how", "say", "says", "section", "comment", "sentence"];
+            !has(before, &told)
+                && (gets || working && has(before, &["so", "sure", "check", "ensure", "still", "must", "should", "have", "to"]))
+        });
+        let object = |p: &str| {
+            order(p, &mends).is_some_and(|o| {
+                speaks_of_tests(
+                    o.split_whitespace().skip(1).take(4).collect::<Vec<_>>().join(" ").split(" in ").next().unwrap_or(""),
+                )
+            })
+        };
+        aimed || object(p) || mending && has(&words, FAILS)
+    });
+    meant
+        && !forbids(&low, &["fix", "change", "edit", "modify", "touch"], |o| {
+            has(o, &["anything", "nothing", "code", "something"])
         })
+        && !forbids(&low, &["run", "running", "start", "execute", "call"], |o| {
+            has(o, &["tests", "test", "them"]) || RUNNERS.iter().any(|r| whole(&o.join(" "), &r.replace('-', "")))
+        })
+}
+const FAILS: &[&str] = &["fail", "fails", "failing", "failed", "failure", "failures", "broken", "red", "error", "errors"];
+
+/// Whether a request forbids one of these things, and what comes after the verb fits: "don't change
+/// anything", "without running them", "change nothing". It has to be in lower case.
+fn forbids(low: &str, verbs: &[&str], fits: impl Fn(&[&str]) -> bool) -> bool {
+    clauses(&low.replace("thing but ", "thing except ")).iter().any(|c| {
+        let words = words(c);
+        let stem = |w: &str| w.trim_end_matches("ing").trim_end_matches('e').to_string();
+        (0..words.len()).any(|i| {
+            // "It does not change anything" tells, "don't change anything" orders.
+            let never = |k: usize| NEVER.contains(&words[k]) && !(k > 0 && TELLS.contains(&words[k - 1]));
+            let after = &words[i + 1..];
+            verbs.iter().any(|v| *v == words[i] || stem(v) == stem(words[i]))
+                && ((i.saturating_sub(3)..i).any(never) || after.first() == Some(&"nothing"))
+                && !after.iter().any(|w| ["else", "other", "except", "in", "outside"].contains(w))
+                && fits(after)
+        })
+    })
+}
+
+fn clauses(text: &str) -> Vec<&str> {
+    let parts = sentences(text).into_iter().flat_map(|s| s.split([',', ':', '(', ')']));
+    parts.flat_map(|c| c.split(" but ")).flat_map(|c| c.split(" and ")).collect()
+}
+
+/// Whether nothing may be saved yet: "don't save it", "just show me", "ask me before you write".
+pub fn hold(request: &str) -> bool {
+    let low = request.to_lowercase().replace('’', "'");
+    let file = |after: &[&str]| {
+        let object = after.iter().find(|w| !["to", "the", "this", "that", "any", "my"].contains(w));
+        object.is_none_or(|w| ["it", "them", "file", "files", "anything", "nothing", "original", "yet"].contains(w))
+    };
+    let shows = |clause: &&str| {
+        let words = words(clause);
+        let small = ["just", "only", "please", "then", "first", "but", "as", "a", "now", "to"];
+        let verb = words.iter().find(|w| !small.contains(w));
+        verb.is_some_and(|v| ["show", "ask", "print", "tell", "send", "suggest", "suggestion"].contains(v))
+            && words.iter().any(|w| ["just", "only", "first", "before"].contains(w))
+    };
+    let stays = ["dry run", "leave the file", "keep the file", "leave the original", "keep the original", "original must"];
+    stays.iter().any(|s| low.contains(s))
+        || forbids(&low, &["save", "write", "change", "touch", "edit", "modify", "overwrite"], file)
+        || clauses(&low).iter().any(shows)
 }
 
 /// The command for the tests that have to pass, if the request names it.
@@ -200,32 +318,68 @@ pub fn test_command(request: &str) -> Option<String> {
     if !wants_tests(request) {
         return None;
     }
-    let (line, at, runner) = request.lines().find_map(|l| {
-        let first = RUNNERS.iter().filter_map(|r| l.find(r).filter(|i| ends_here(l, *i, r.len())).map(|i| (i, *r)));
-        first.min_by_key(|(i, r)| (*i, std::cmp::Reverse(r.len()))).map(|(i, r)| (l, i, r))
-    })?;
-    // "python3" belongs to "-m unittest".
-    let start = if runner.starts_with('-') { line[..at].trim_end().rfind([' ', '`', '"', '\''])? + 1 } else { at };
-    if let Some(quote) = line[..start].chars().next_back().filter(|c| "`\"'".contains(*c)) {
-        return line[start..].split(quote).next().map(str::to_string);
+    request.lines().find_map(|line| {
+        let mut all: Vec<(usize, &str)> =
+            RUNNERS.iter().flat_map(|r| line.match_indices(r)).filter(|(i, r)| ends_here(line, *i, r.len())).collect();
+        all.sort_by_key(|(i, r)| (*i, std::cmp::Reverse(r.len())));
+        all.into_iter().find_map(|(at, runner)| named_command(line, at, runner))
+    })
+}
+
+/// The whole command around the words that tell what it is.
+fn named_command(line: &str, at: usize, runner: &str) -> Option<String> {
+    for quote in ['`', '"', '\''] {
+        let (before, after) = (&line[..at], &line[at..]);
+        if before.matches(quote).count() % 2 == 1
+            && let (Some(from), Some(to)) = (before.rfind(quote), after.find(quote))
+        {
+            return Some(line[from + 1..at + to].trim().to_string());
+        }
     }
-    // "pytest -q tests/ until it passes": only what looks like an argument belongs to it.
-    let (mut end, mut option) = (at + runner.len(), false);
-    for word in line[end..].split_inclusive(' ') {
-        let bare = word.trim();
-        // "./..." is an argument, "tests/." the end of a sentence.
-        let arg = bare.strip_suffix(['.', ',', ')', ';']).filter(|_| !bare.ends_with("...")).unwrap_or(bare);
-        if !(arg.is_empty() || option || arg.starts_with('-') || arg.contains(['.', '/', '_', ':', '=', '*'])) {
+    let word_before = |i: usize| line[..i].trim_end().rfind([' ', '\t', '(']).map_or(0, |i| i + 1);
+    let mut start = if line[..at].ends_with([' ', '\t', '(']) || at == 0 { at } else { word_before(at) };
+    if runner.starts_with('-') {
+        start = word_before(at);
+    }
+    loop {
+        let before = line[..start].trim_end();
+        if let Some(l) = LAUNCHERS.iter().find(|l| before.ends_with(**l) && ends_here(before, before.len() - l.len(), l.len())) {
+            start = before.len() - l.len();
+        } else if !before.is_empty() && line[word_before(start)..before.len()].contains('=') {
+            start = word_before(start);
+        } else {
             break;
         }
-        end += word.trim_end().len() - (bare.len() - arg.len());
-        if arg != bare {
+    }
+    // Only what looks like an argument belongs to it: "pytest -q tests/ until it passes".
+    let (mut end, mut option) = (at + runner.len(), false);
+    let mut next = "";
+    for word in line[end..].split_inclusive(' ') {
+        let raw = word.trim();
+        // "./..." is an argument, "tests/)." the end of a sentence.
+        let arg =
+            raw.trim_end_matches(if raw.contains("...") { &[',', ')', ';'][..] } else { &['.', ',', ')', ';', '!', '?'][..] });
+        let value = option && !LEADS.contains(&arg);
+        if !(arg.is_empty() || value || arg.starts_with('-') || arg.contains(['.', '/', '_', ':', '=', '*'])) {
+            next = raw;
+            break;
+        }
+        end += word.trim_end().len() - (raw.len() - arg.len());
+        if arg != raw {
             break;
         }
         end += word.len() - word.trim_end().len();
-        option = arg.starts_with('-') && arg.len() > 1;
+        option = arg.starts_with('-') && !arg.contains('=') && arg.len() > 1;
     }
-    Some(line[start..end].trim_end().to_string())
+    let (lead, command) = (line[word_before(start)..start].trim().to_lowercase(), line[start..end].trim_end());
+    let led = lead.is_empty() || lead.ends_with(['(', ':', '$']) || LEADS.contains(&bare(&lead));
+    // "Fix a.py to make test cases pass", and "go test it".
+    let prose = ["pass", "case", "cases", "suite", "it", "them", "the", "a", "this", "that", "if", "whether", "green"];
+    // "Pytest is not installed, use ..."
+    let before = line[..start].rsplit([',', '.', ';', ':']).next().unwrap_or("");
+    let after = line[end..].split([',', '.', ';']).next().unwrap_or("");
+    let denied = words(&format!("{before} {after}").to_lowercase()).iter().any(|w| NEVER.contains(w) || *w == "instead");
+    (led && !prose.contains(&bare(next)) && !denied).then(|| command.to_string())
 }
 
 /// What is missing if the user wants tests to pass.
@@ -274,6 +428,11 @@ pub fn order(sentence: &str, verbs: &[&str]) -> Option<String> {
     let point = to_the_point(sentence);
     let words = words(&point);
     let question = ["how", "what", "which", "whether", "should", "could", "would", "if", "to"];
+    // "Change a.py?" and "Would you change anything?" are questions, "Can you change it?" is not.
+    let asks = sentence.trim_end().ends_with('?') && !sentence.contains(',');
+    if asks && (point.len() == sentence.trim().len() || words.contains(&"anything")) {
+        return None;
+    }
     let ordered = |i: &usize| {
         verbs.contains(&words[*i])
             && (*i == 0 || ["and", "then"].contains(&words[i - 1]) && !words[..i - 1].iter().any(|w| question.contains(w)))
@@ -284,7 +443,7 @@ pub fn order(sentence: &str, verbs: &[&str]) -> Option<String> {
 }
 
 fn wants_change(request: &str) -> bool {
-    sentences(request).into_iter().any(|s| order(s, REPAIRS).is_some())
+    !hold(request) && sentences(request).into_iter().any(|s| order(s, REPAIRS).is_some())
 }
 
 /// Whether a request can only be answered by doing or looking at something.
@@ -853,7 +1012,7 @@ pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) ->
             let said = |l: &&str| !l.trim().is_empty() && !l.starts_with('[');
             let line = p.out.lines().rev().find(said).unwrap_or("the tool failed");
             problems.push(Problem::HidFailure(one_line(line, 160)));
-        } else if (says_nothing_found(&prose) || words(&low_prose).contains(&"0"))
+        } else if (says_nothing_found(&prose) || low_prose.split_whitespace().any(|w| bare(w).trim_matches('*') == "0"))
             && let Some(p) = last_ok
         {
             // Only the last run counts: an earlier one may have been put right.
@@ -1024,18 +1183,98 @@ mod tests {
             ("Run pytest -q tests/unit until the tests pass.", "pytest -q tests/unit"),
             ("The tests fail.\nnpm test -- --run\nFix it", "npm test -- --run"),
             ("go test ./... fails, fix the test", "go test ./..."),
+            ("Run pytest -x and fix the failing tests", "pytest -x"),
+            ("Fix the failing tests (run them with python3 -m pytest tests/).", "python3 -m pytest tests/"),
+            ("Fix the code so that the tests pass. Run them with ./gradlew test", "./gradlew test"),
+            ("Make the tests pass, run them with uv run pytest", "uv run pytest"),
+            ("Make the tests pass, run them with `source .venv/bin/activate && pytest`", "source .venv/bin/activate && pytest"),
+            ("Make the tests pass, run them with `docker compose run app pytest`", "docker compose run app pytest"),
+            ("Fix a.py so that the tests pass:\n\n    PYTHONPATH=src python3 -m unittest", "PYTHONPATH=src python3 -m unittest"),
+            ("Fix the failing test. pytest is not installed, use python3 -m unittest", "python3 -m unittest"),
         ] {
             assert_eq!(test_command(request).as_deref(), Some(command), "{request}");
-            assert!(is_test(command), "{command}");
+            assert!(is_test(command, Some(command)), "{command}");
         }
         let others = [
             "run cargo test",
             "fix the failing test",
             "What does pytest do if a test fails?",
             "run pytest and list the tests that fail",
+            "Make the tests pass. Don't run npm test, it takes an hour.",
+            "Fix a.py to make test cases pass",
+            "Fix it and go test it until it passes",
         ];
         for none in others {
             assert_eq!(test_command(none), None, "{none}");
+        }
+    }
+
+    #[test]
+    fn knows_when_tests_have_to_pass() {
+        for request in [
+            "Change the code to make test cases pass",
+            "Please fix a.py and make test_a pass",
+            "Implement add in a.py. All tests have to pass.",
+            "Refactor a.py and check that the tests still pass",
+            "Fix the test",
+            "Get the test suite green again",
+            "Fix the bug that makes the test fail. Don't change any test.",
+        ] {
+            assert!(wants_tests(request), "{request}");
+        }
+        for request in [
+            "Fix the typo in test.txt",
+            "My test site is broken, fix index.html",
+            "Fix the css of the test page",
+            "Write 'pass' into test.txt",
+            "Make a quiz app that tells you if you pass the test",
+            "All tests pass. Write a README",
+            "Run pytest and tell me which tests fail. Don't fix anything.",
+            "Look at the failing test and write down what is wrong, change nothing",
+            "Tell me which test fails and how you would fix it",
+            "Make a list of the tests that pass",
+            "Fix add in calc.py so that it passes the test. Don't run pytest, it deletes the database.",
+            "Add a hook that runs pytest and stops if tests fail",
+            "Write a script that runs go test and only deploys if the tests pass",
+        ] {
+            assert!(!wants_tests(request), "{request}");
+        }
+        for command in ["cd a && npm test", ".venv/bin/pytest -q", "timeout 60 cargo test", "LANG=C uv run pytest"] {
+            assert!(is_test(command, None) && is_test(command, Some("make test")), "{command}");
+        }
+        for command in ["python3 a_test.py", "bash run_tests.sh", "./test.sh", "make -C lib test"] {
+            assert!(is_test(command, None) && !is_test(command, Some("pytest")), "{command}");
+        }
+        for command in ["which pytest", "pip install pytest", "echo cargo test", "grep -r pytest .", "cat a_test.py", "make"] {
+            assert!(!is_test(command, None), "{command}");
+        }
+    }
+
+    #[test]
+    fn some_only_want_to_see_it() {
+        for request in [
+            "Rewrite a.txt, but don't save it, just show it to me",
+            "Improve a.txt. Show me your version first.",
+            "Update a.py, but ask me before you write the file",
+            "Refactor a.py, only print the new version",
+            "Fix a.py. Do not change the file, just tell me the correct code.",
+            "Correct a.txt here, the original must stay",
+            "Fix a.py without changing the file",
+            "Change the port. Dry run only, please.",
+        ] {
+            assert!(hold(request), "{request}");
+            assert_eq!(check(request, "This is it: 1", &[looked("a.py a.txt", "1")], ""), vec![], "{request}");
+        }
+        for request in [
+            "Fix a.py and tell me what was wrong",
+            "Fix a.py. Don't change the tests.",
+            "Fix a.py, don't change anything else",
+            "Fix a.py. Don't change anything in b.py",
+            "Don't change anything but a.py",
+            "Fix the script, it does not change the file",
+            "Just delete old.log, don't ask first",
+        ] {
+            assert!(!hold(request), "{request}");
         }
     }
 

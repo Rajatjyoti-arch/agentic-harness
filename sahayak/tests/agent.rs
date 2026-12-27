@@ -484,6 +484,40 @@ fn offline_nothing_reaches_the_network() {
 }
 
 #[test]
+fn offline_needs_a_yes_where_nothing_can_switch_the_network_off() {
+    on(async {
+        let script = vec![run("echo hi > a.txt"), say("I could not do it without your yes."), run("echo hi"), say("It says hi.")];
+        let w = World::new(Mode::Full, 8192, script).await;
+        (w.shared.cfg.borrow_mut().offline, w.shared.cfg.borrow_mut().sandbox) = (true, false);
+        let t = w.agent().turn("Run echo hi > a.txt").await.unwrap();
+        assert!(t.unapproved && !w.dir.join("a.txt").exists(), "{}", w.last());
+        assert!(clean(&w.agent().turn("Run echo hi").await.unwrap()), "looking is fine");
+    });
+}
+
+/// "Fix the typo in a.txt" with an answer that only shows the new text.
+#[test]
+fn what_is_only_shown_is_saved_if_the_user_wants_that() {
+    on(async {
+        let shows = || say("Here it is:\n\n```\nhello world\n```\n");
+        for (request, mode, saved, prompts) in [
+            ("Fix the typo in a.txt", Mode::Auto, true, 3),
+            ("Fix the typo in a.txt, but don't save it, just show it to me", Mode::Auto, false, 2),
+            // Asking again and again for a yes that nobody can give helps nobody.
+            ("Fix the typo in a.txt", Mode::Ask, false, 4),
+        ] {
+            let end = if mode == Mode::Ask { "I could not save it without your yes." } else { "Done." };
+            let again = if mode == Mode::Ask { vec![shows()] } else { vec![] };
+            let script = [vec![run("cat a.txt"), shows()], again, vec![say(end)]].concat();
+            let w = World::new(mode, 8192, script).await.with(&[("a.txt", "helo world\n")]);
+            w.agent().turn(request).await.unwrap();
+            let now = std::fs::read_to_string(w.dir.join("a.txt")).unwrap();
+            assert_eq!((now == "hello world\n", w.prompts()), (saved, prompts), "{request}: {now}");
+        }
+    });
+}
+
+#[test]
 fn an_unreadable_call_is_asked_for_again() {
     on(async {
         let bad = json!({"error": "error parsing tool call: raw='{\"command\": \"ls' err=unexpected end of JSON input"});

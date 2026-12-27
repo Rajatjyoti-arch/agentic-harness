@@ -345,16 +345,21 @@ pub fn real_lines(text: &str) -> Option<String> {
             }
         }
     }
-    // A single one may as well be the folder in C:\new.
-    (breaks > 1).then_some(out)
+    // A single one may as well be a folder, and so may the ones in C:\new;D:\new.
+    let drive = c.windows(4).any(|w| w[0].is_ascii_alphabetic() && w[1] == ':' && w[2] == '\\' && w[3].is_alphanumeric());
+    (breaks > 1 && !drive).then_some(out)
 }
 
 /// What makes a file, and what changes one that is there. "Write a summary of a.py" doesn't.
-const MAKES: &[&str] = &["write", "create", "make", "generate", "save", "put", "implement", "finish", "complete", "add", "build"];
-const CHANGES: &[&str] = &[
+pub const MAKING: &[&str] =
+    &["write", "create", "make", "generate", "save", "put", "implement", "finish", "complete", "add", "build"];
+pub const CHANGING: &[&str] = &[
     "finish", "complete", "implement", "fix", "correct", "repair", "change", "update", "edit", "modify", "rewrite", "refactor",
     "improve", "extend", "add",
 ];
+/// Here a function may become shorter. Everywhere else a new version has as many lines.
+const CODE: &[&str] =
+    &["py", "js", "mjs", "ts", "jsx", "tsx", "rs", "go", "c", "h", "cpp", "java", "cs", "rb", "php", "sh", "kt", "swift", "lua"];
 /// What stands after ``` if it isn't the ending of the file.
 const LANGUAGES: &[(&str, &str)] = &[
     ("python", "py"),
@@ -371,18 +376,23 @@ const LANGUAGES: &[(&str, &str)] = &[
 ];
 
 /// The file that an answer only shows, though the user wants it made or changed: its name, its text,
-/// and the answer without it. Nothing that is defined in the file now may be missing.
+/// and what comes before and after it.
 pub fn shown_file(request: &str, answer: &str, cwd: &Path) -> Option<(String, String, String)> {
+    let low = request.to_lowercase();
+    if verify::hold(request) || ["show me", "send me", "give me", "tell me", "suggest"].iter().any(|p| low.contains(p)) {
+        return None;
+    }
     let tests = verify::test_command(request).unwrap_or_default();
-    let mut names: Vec<&str> = Vec::new();
+    // All names, and whether that is what is to be made or changed.
+    let mut names: Vec<(&str, bool)> = Vec::new();
     for s in verify::sentences(request) {
-        let [makes, changes] = [MAKES, CHANGES].map(|verbs| verify::order(s, verbs).unwrap_or_default());
-        for name in s.split_whitespace().map(bare) {
+        let [making, changing] = [MAKING, CHANGING].map(|verbs| verify::order(s, verbs).unwrap_or_default());
+        for name in s.split_whitespace().map(bare).filter(|n| is_name(n)) {
             let path = files::resolve(cwd, name);
-            let order = if path.exists() { &changes } else { &makes };
-            let ordered = path.extension().is_some() && order.split_whitespace().any(|w| bare(w) == name.to_lowercase());
-            if ordered && !names.contains(&name) && !tests.contains(name) {
-                names.push(name);
+            let order = if path.exists() { &changing } else { &making };
+            let meant = first_names(order).contains(&&*name.to_lowercase());
+            if !names.iter().any(|(n, _)| *n == name) && !tests.contains(name) && (meant || !name.contains("test")) {
+                names.push((name, meant));
             }
         }
     }
@@ -394,21 +404,54 @@ pub fn shown_file(request: &str, answer: &str, cwd: &Path) -> Option<(String, St
         let (language, code) = block.split_once('\n').filter(|_| after.is_empty() || after.starts_with(['\n', '\r']))?;
         let language = language.trim().to_lowercase();
         let ending = LANGUAGES.iter().find(|(l, _)| *l == language).map_or(language.as_str(), |(_, e)| e);
-        let fits = |n: &&&str| files::resolve(cwd, n).extension().is_some_and(|e| language.is_empty() || *e == *ending);
+        let fits = |n: &&(&str, bool)| language.is_empty() || Path::new(n.0).extension().is_some_and(|e| *e == *ending);
         match names.iter().filter(fits).collect::<Vec<_>>()[..] {
-            [name] => found.push((name, code.to_string(), format!("{rest}{after}"))),
-            [] => {}
+            [(name, true)] => found.push((name, code.to_string(), format!("{rest}{after}"))),
+            [] | [_] => {}
             _ => return None,
         }
         rest.push_str(&format!("```{block}```{after}"));
     }
+    let now = |name: &str| std::fs::read_to_string(files::resolve(cwd, name)).unwrap_or_default().replace("\r\n", "\n");
+    found.retain(|(name, code, _)| now(name).trim_end() != code.trim_end());
     // Short ones around it may show how to use it.
     found.sort_by_key(|(_, code, _)| std::cmp::Reverse(code.len()));
     let (name, code, rest) = found.first()?;
-    let old = std::fs::read_to_string(files::resolve(cwd, name)).unwrap_or_default();
-    let whole = files::lost(&old, code).is_empty() && code.len() * 3 > old.len() * 2 && *code != old;
+    let whole = complete(&now(name), code, CODE.iter().any(|e| name.ends_with(&format!(".{e}"))));
     let clear = found.get(1).is_none_or(|(_, other, _)| other.len() * 2 < code.len());
     (whole && clear).then(|| (name.to_string(), code.clone(), rest.trim().to_string()))
+}
+
+fn is_name(word: &str) -> bool {
+    Path::new(bare(word)).extension().is_some()
+}
+
+/// Those right after a verb: "a.py and b.py" in "write a.py and b.py that read c.csv".
+fn first_names(order: &str) -> Vec<&str> {
+    let from = order.split_whitespace().skip_while(|w| !is_name(w));
+    from.take_while(|w| is_name(w) || ["and", "the"].contains(w)).filter(|w| is_name(w)).map(bare).collect()
+}
+
+/// Whether a new version has everything in it. Small models like to show only what they changed,
+/// or end with "the rest stays as it is".
+fn complete(old: &str, new: &str, code: bool) -> bool {
+    let had: Vec<&str> = old.lines().map(str::trim_end).collect();
+    let has: Vec<&str> = new.lines().map(str::trim_end).collect();
+    let gone: Vec<&&str> = had.iter().filter(|l| l.contains(char::is_alphanumeric) && !has.contains(l)).collect();
+    let added: Vec<&&str> = has.iter().filter(|l| !l.is_empty() && !had.contains(l)).collect();
+    let stands_for_more = |l: &&&str| {
+        let low = l.to_lowercase();
+        l.trim() == "..."
+            || ["rest of", "the rest", "unchanged", "existing code", "same as before"].iter().any(|p| low.contains(p))
+    };
+    // A line at the left edge may change, but what it is about has to be there.
+    let word = |c: char| !(c.is_alphanumeric() || c == '_');
+    let known = |l: &&&str| {
+        let longest = l.split(word).rev().max_by_key(|w| w.len()).unwrap_or("");
+        l.starts_with([' ', '\t']) || new.split(word).any(|w| w == longest)
+    };
+    let stays = if code { gone.iter().all(known) && files::lost(old, new).is_empty() } else { gone.len() <= added.len() };
+    stays && new.len() * 3 > old.len() * 2 && (old.is_empty() || !added.iter().any(stands_for_more))
 }
 
 /// The names small models reach for, mapped to the tool that does it here.
@@ -465,15 +508,17 @@ pub fn from_here(folder: &Path, path: &str) -> Option<String> {
     (!rest.is_empty()).then(|| rest.to_string())
 }
 
-/// A path below a folder that doesn't exist, and whose name differs from this one by a slip.
-pub fn mistyped(cwd: &Path, path: &str, request: &str) -> Option<String> {
+/// A path below a folder that doesn't exist, and whose name differs from this one by a slip. Nobody
+/// may have spoken of it.
+pub fn mistyped(cwd: &Path, path: &str, known: impl Fn(&str) -> bool) -> Option<String> {
     let all: Vec<_> = Path::new(path).components().collect();
     let (folder, rest) = all.split_at_checked(cwd.components().count())?;
     let folder: std::path::PathBuf = folder.iter().collect();
     let (near, here) = (folder.to_str()?, cwd.to_str()?);
     let slip = Path::new(path).is_absolute() && !folder.exists() && here.len() > 8 && (1..3).contains(&distance(near, here));
+    let wrong = folder.components().zip(cwd.components()).find(|(a, b)| a != b)?.0.as_os_str().to_str()?;
     let rest: std::path::PathBuf = rest.iter().collect();
-    (slip && !request.contains(near)).then(|| cwd.join(rest).to_string_lossy().into_owned())
+    (slip && !known(wrong)).then(|| cwd.join(rest).to_string_lossy().into_owned())
 }
 
 fn distance(a: &str, b: &str) -> usize {
@@ -500,7 +545,7 @@ mod tests {
     fn line_breaks_that_were_escaped_twice() {
         let wrote = r#"def f(x):\n    # don't\n    print("a\nb", 'c')\n\treturn x\n"#;
         assert_eq!(real_lines(wrote).unwrap(), "def f(x):\n    # don't\n    print(\"a\\nb\", 'c')\n\treturn x\n");
-        for fine in [r#"printf "a\nb\n""#, "a\nb \\n c", "one line", r"C:\new"] {
+        for fine in [r#"printf "a\nb\n""#, "a\nb \\n c", "one line", r"C:\new", r"set PATH=%PATH%;C:\nodejs;C:\nginx"] {
             assert_eq!(real_lines(fine), None, "{fine}");
         }
     }
@@ -603,6 +648,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.py"), "def f():\n    pass\n\ndef g():\n    pass\n").unwrap();
         std::fs::write(dir.join("todo.md"), "Finish it").unwrap();
+        std::fs::write(dir.join("b.txt"), "Dear Sir,\r\npay now.\r\n\r\nBob\r\n").unwrap();
         let shown = |request: &str, answer: &str| shown_file(request, answer, &dir);
         let q = "Read todo.md and finish a.py so that the tests pass. They run with: python3 -m unittest a_test";
         let code = "def f():\n    return 1\n\ndef g():\n    return 2\n";
@@ -611,10 +657,22 @@ mod tests {
         assert_eq!((name.as_str(), text.as_str()), ("a.py", code));
         assert_eq!(rest, "Here it is:\n\n\n\nTry it:");
         assert!(shown("Create the script now.sh that prints the date.", "```bash\ndate\n```").is_some());
+        let polite = "Dear Sir,\nplease pay.\n\nBob\n";
+        let both = format!("Now:\n```\nDear Sir,\npay now.\n\nBob\n```\nBetter:\n```\n{polite}```");
+        assert_eq!(shown("Improve b.txt", &both).unwrap().1, polite, "a quote is no new version");
+        assert_eq!(shown("Can you improve b.txt?", &format!("```\n{polite}```")).unwrap().1, polite);
         for (request, answer) in [
             // Only a part of the file, or cut off.
             (q, "```python\ndef f():\n    return 1\n```"),
             (q, "```python\ndef f():\n    return 1\n\ndef g():\n    return 2\n"),
+            ("Improve b.txt", "```\nDear Sir,\nplease pay.\n(the rest stays the same)\n```"),
+            ("Improve b.txt", "```\nDear Sir,\nplease pay now, thanks.\n```"),
+            // It belongs into another file, or is an example of one.
+            ("Rewrite b.txt as c.txt", &format!("```\n{polite}```")),
+            ("Write c.py, it reads d.csv", "```csv\na,b\n```"),
+            // Not yet.
+            ("Improve b.txt, but show me your version first", &format!("```\n{polite}```")),
+            ("Improve b.txt?", &format!("```\n{polite}```")),
             // Nobody asked for a change, or for a file.
             ("How can I improve a.py?", &answer),
             ("Explain a.py", &answer),
@@ -635,13 +693,13 @@ mod tests {
         let here = Path::new(&here);
         let slip = on_this("/tmp/sahay-ak-bench-17983/run-length/src/a.py");
         let right = on_this("/tmp/sahayak-bench-17983/run-length/src/a.py");
-        assert_eq!(mistyped(here, &slip, "finish a.py").as_ref(), Some(&right));
+        assert_eq!(mistyped(here, &slip, |_| false).as_ref(), Some(&right));
         assert_eq!(from_here(here, &right), Some(on_this("src/a.py")));
         for other in ["src/a.py", "/etc/passwd", "/tmp/b.py", "/tmp/sahayak-bench-99999/run-length/a.py"] {
-            assert_eq!(mistyped(here, &on_this(other), "finish a.py"), None, "{other}");
+            assert_eq!(mistyped(here, &on_this(other), |_| false), None, "{other}");
         }
-        assert_eq!(mistyped(here, &right, "finish a.py"), None);
-        assert_eq!(mistyped(here, &slip, &format!("read {slip}")), None);
+        assert_eq!(mistyped(here, &right, |_| false), None);
+        assert_eq!(mistyped(here, &slip, |name| "../sahay-ak-bench-17983/run-length".contains(name)), None);
         assert_eq!((from_here(here, "a.py"), from_here(here, here.to_str().unwrap())), (None, None));
     }
 }

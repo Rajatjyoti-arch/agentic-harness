@@ -25,6 +25,7 @@ struct Did {
 }
 
 const TAKEN_BACK: &str = "Taken back";
+pub(super) const SAME_AS: &str = "This is exactly the same as r";
 
 /// The lines of a text that an older one doesn't have, if that is less than a third of them. The
 /// first says where the text comes from.
@@ -184,16 +185,17 @@ impl Agent {
     /// Runs the tests that the request names if something has changed since. Small models forget
     /// to, and say that the tests "should pass".
     async fn test(&mut self, budget: usize, run: &mut Run) -> String {
-        let Some(command) = run.tests.clone().filter(|_| verify::untested(&run.proofs)) else { return String::new() };
+        let due = !run.slow && verify::untested(&run.proofs);
+        let Some(command) = run.tests.clone().filter(|_| due) else { return String::new() };
         let boxed = self.shared.cfg.borrow().sandbox && exec::sandbox_available();
         // Asking for a yes after every change would be a nuisance.
-        if self.shared.cancel.is_set() || self.rule(boxed, |r| r.command(&command)) != Verdict::Allow {
+        if self.shared.cancel.is_set() || self.verdict(&command, boxed, false) != Verdict::Allow {
             return String::new();
         }
         let begin = Instant::now();
         let (text, _) = self.act("run", json!({"command": command}), budget / 2, run).await;
         if begin.elapsed() > Duration::from_secs(20) {
-            run.tests = None;
+            run.slow = true;
         }
         let hint = if run.failed > 0 && std::env::var("SAHAYAK_TRY").is_ok_and(|e| e.contains("edit")) {
             "\nChange only the lines that are wrong, with edit."
@@ -264,11 +266,11 @@ impl Agent {
         let tries = run.seen.get(&key).map_or(1, |s| s.tries + 1) + usize::from(back);
         let quick = did.looks && !back && ms < 5000;
         run.seen.insert(key, Seen { receipt: n, changes: run.changes, ok: did.ok, quick, tries });
-        let test = name == "run" && verify::is_test(&said);
+        let test = name == "run" && verify::is_test(&said, run.tests.as_deref());
         let failures = (test && !did.ok).then(|| crate::failures::digest(&out, &self.cwd)).flatten();
         let mut text = match (same, &known, &failures) {
             (Some(Seen { receipt, .. }), ..) => {
-                format!("This is exactly the same as r{receipt}. Nothing has changed. Use that result, or do something else.")
+                format!("{SAME_AS}{receipt}. Nothing has changed. Use that result, or do something else.")
             }
             (_, Some((r, new)), _) => format!(
                 "These are mostly the same pages as in r{r}. Use that result, or do something else. Only this is new:\n{new}"
@@ -358,7 +360,9 @@ impl Agent {
         {
             args["content"] = lines.into();
         }
-        if let Some(path) = args["path"].as_str().and_then(|p| repair::mistyped(&self.cwd, p, &self.last_request)) {
+        // The user, or a result, may speak of the other folder.
+        let known = |name: &str| self.msgs.iter().any(|m| !matches!(m, Msg::Assistant { .. }) && m.text().contains(name));
+        if let Some(path) = args["path"].as_str().and_then(|p| repair::mistyped(&self.cwd, p, known)) {
             args["path"] = path.into();
         }
         for r in def.params["required"].as_array().into_iter().flatten().filter_map(Value::as_str) {
@@ -486,7 +490,7 @@ impl Agent {
             self.spared.hear(request, &self.cwd);
         }
         let real = |p: &Path| p.starts_with("/tmp") && !files::inside(&self.cwd, p);
-        self.real_tmp |= request.split_whitespace().any(|w| real(Path::new(bare(w))));
+        self.real_tmp |= request.split_whitespace().any(|w| real(&files::resolve(&self.cwd, bare(w))));
     }
 
     /// Commands in the sandbox have a /tmp of their own, and small models like to put things there.
@@ -598,6 +602,17 @@ impl Agent {
         }
     }
 
+    /// What the rules say to a command. Only the sandbox can keep it from using the network.
+    fn verdict(&self, command: &str, boxed: bool, undoable: bool) -> Verdict {
+        let open = self.shared.cfg.borrow().offline && !boxed && policy::risk(command) != Risk::Reads;
+        match self.rule(boxed, |r| Setting { undoable, ..*r }.command(command)) {
+            Verdict::Allow if open => {
+                Verdict::Ask { why: "it could use the network, because it can't run in the sandbox".into(), keys: vec![] }
+            }
+            v => v,
+        }
+    }
+
     async fn run(&mut self, command: &str) -> Did {
         if let Some(advice) = policy::endless(command) {
             return failed(advice);
@@ -627,11 +642,10 @@ impl Agent {
         let keep = risk != Risk::Reads && !self.helper && !background;
         let about = format!("{command} {} {}", self.last_request, self.spared.names());
         let look = |me: &Self| keep.then(|| Before::look(&me.cwd, &me.undo, &about)).flatten();
-        let rule = |me: &Self, undoable| me.rule(boxed, |r| Setting { undoable, ..*r }.command(command));
         // This takes a while in a big folder, so not before a question that is asked in any case.
-        let mut before = if rule(self, true) == Verdict::Allow { look(self) } else { None };
+        let mut before = if self.verdict(command, boxed, true) == Verdict::Allow { look(self) } else { None };
         let undoable = before.as_ref().is_some_and(|b| b.complete);
-        let asked = match self.allowed(rule(self, undoable), command).await {
+        let asked = match self.allowed(self.verdict(command, boxed, undoable), command).await {
             Ok(asked) => asked,
             Err(e) => return failed(e),
         };
@@ -691,7 +705,7 @@ impl Agent {
             End::NotStarted => (false, String::new()),
             _ if out.ok() => (true, String::new()),
             End::Exited(n) if policy::means_no(command, n) || n == 1 && empty && looks => {
-                (true, if empty { "(no output, exit code 1: that means no, or nothing found)".into() } else { String::new() })
+                (true, if empty { format!("(no output, exit code {n}: that means no, or nothing found)") } else { String::new() })
             }
             End::Exited(n) => (false, format!("\n[failed with exit code {n}]")),
             End::TimedOut => (false, format!("\n[stopped after {minutes} minutes]")),

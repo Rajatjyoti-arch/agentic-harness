@@ -104,7 +104,10 @@ const SERVICES: &[&str] = &[
 /// Variables that hold keys, or lead to the desktop, where a program could type for the user.
 fn is_sensitive(name: &str) -> bool {
     let n = name.to_uppercase();
-    ["KEY", "TOKEN", "SECRET", "PASSW", "CREDENTIAL"].iter().any(|w| n.contains(w))
+    // Without its GIT_CONFIG_KEY_0, git would refuse to work with the rest of them.
+    ["KEY", "TOKEN", "SECRET", "PASSW", "CREDENTIAL", "GIT_CONFIG_COUNT", "GIT_CONFIG_VALUE", "GIT_CONFIG_PARAMETERS"]
+        .iter()
+        .any(|w| n.contains(w))
         || matches!(
             n.as_str(),
             "SSH_AUTH_SOCK"
@@ -624,6 +627,14 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn keys_stay_out_of_commands() {
+        for key in ["OPENAI_API_KEY", "GH_TOKEN", "DISPLAY", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0", "GIT_CONFIG_COUNT"] {
+            assert!(is_sensitive(key), "{key}");
+        }
+        assert!(!["PATH", "HOME", "GIT_CONFIG_GLOBAL", "LANG"].into_iter().any(is_sensitive));
+    }
+
     #[test]
     fn knows_what_to_use_instead() {
         let hint = instead("a.txt\n/bin/bash: line 1: fd: command not found").unwrap();

@@ -213,8 +213,9 @@ struct Run {
     repeats: usize,
     /// What needed a yes while nobody was there, and has not been done since.
     refused: Vec<String>,
-    /// The command that the request names for its tests, as long as it doesn't take too long.
+    /// The command that the request names for its tests, and whether it takes too long to run by itself.
     tests: Option<String>,
+    slow: bool,
     /// Files that were written, and whether they were broken before.
     wrote: BTreeMap<PathBuf, bool>,
     /// What failed when tests last ran.
@@ -228,6 +229,11 @@ struct Run {
 }
 
 impl Run {
+    /// Whether this file could not be written before. Then showing it again changes nothing.
+    fn denied(&self, path: &str) -> bool {
+        self.done.iter().zip(&self.proofs).any(|((name, args, _), p)| name == "write" && !p.ok && args["path"] == path)
+    }
+
     /// An earlier run of the same call, if nothing has changed since. What failed may work the second
     /// time, but not the third.
     fn again(&self, key: &str) -> Option<Seen> {
@@ -458,7 +464,9 @@ impl Agent {
             let temperature = [if run.fresh > 0 { 0.7 } else { 0.2 }, 0.8, 1.1][again];
             // Something is still to be done. Then a file that the model only shows is meant to be saved.
             let open = || run.changes == 0 || verify::tests(&request, &run.proofs).is_some() || run.broken(&request).is_some();
-            let shown = |text: &str| crate::repair::shown_file(&request, text, &cwd).filter(|_| !closing && open());
+            let shown = |text: &str| {
+                crate::repair::shown_file(&request, text, &cwd).filter(|(path, ..)| !closing && open() && !run.denied(path))
+            };
             // What follows after one that replaces a file would be explanations and untested guesses.
             // In place of a file that doesn't exist, it could be just an example.
             let enough = |text: &str| shown(text).is_some_and(|(path, ..)| crate::files::resolve(&cwd, &path).exists());

@@ -384,6 +384,11 @@ struct Program<'a> {
 
 const SYSTEM_FOLDERS: &[&str] = &["/bin", "/usr/bin", "/sbin", "/usr/sbin"];
 
+/// Its name, if there is one.
+pub fn name_of(words: &[String]) -> Option<String> {
+    program(words).map(|p| p.name).filter(|n| !n.is_empty())
+}
+
 /// The program a command really runs, past the words that only say when or how.
 fn program(words: &[String]) -> Option<Program<'_>> {
     let (mut i, mut altered, mut wrapper) = (0, false, None);
@@ -761,6 +766,7 @@ pub fn means_no(cmd: &str, code: i32) -> bool {
         "grep" | "egrep" | "fgrep" | "zgrep" | "rg" | "diff" | "cmp" | "pgrep" | "test" | "[" | "which" | "expr" | "findstr" => {
             code == 1
         }
+        "xargs" => code == 123 && p.args.iter().any(|a| a.ends_with("grep") || a == "rg"),
         "systemctl" => (1..5).contains(&code) && p.args.iter().any(|a| a.starts_with("is-")),
         // `ls *.txt` where there are none
         "ls" => code == 2 && p.args.iter().any(|a| a.contains(['*', '?', '['])),
@@ -1231,6 +1237,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn notices_what_never_ends_and_what_only_says_no() {
+        assert!(means_no("find . -name '*.txt' | xargs grep x", 123) && !means_no("find . | xargs cat", 123));
         assert!(
             endless("ping 8.8.8.8").is_some() && endless("tail -f x | grep y").is_some() && endless("sudo ls; top").is_some()
         );
