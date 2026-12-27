@@ -512,8 +512,11 @@ fn says_why_there_is_nothing_and_what_was_left_out() {
 #[cfg(unix)] // for its commands
 fn explains_what_a_result_does_not_show() {
     on(async {
-        let files = [("a.log", "Error: disk\nok"), ("sub/b.log", "ok")];
+        let long = "ab ".repeat(1000);
+        let files = [("a.log", "Error: disk\nok"), ("sub/b.log", "ok"), ("long.txt", &long)];
         for (command, hint) in [
+            ("cat long.txt | grep '^x'", "It got 1 line(s), such as: ab ab "),
+            ("seq 20 | grep '^x'", "It got 20 line(s), such as: 2 | 11 | 20]"),
             ("find . -name '*.log' -exec ls -l {} \\; | grep '^[0-9]'", "[`grep '^[0-9]'` let nothing through. It got 2 line(s)"),
             ("cat a.log | grep '^x' | xargs -I {} sh -c 'echo {}'", "[`grep '^x'` let nothing through. It got 2 line(s)"),
             ("for f in *.log; do echo \"$(wc -l < $f)\"; done", "[*.log leaves out 1 more with such a name: sub/b.log]"),

@@ -625,17 +625,21 @@ mod tests {
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
     #[test]
     fn a_slip_in_a_long_path() {
-        let here = Path::new("/tmp/sahayak-bench-17983/run-length");
-        let slip = "/tmp/sahay-ak-bench-17983/run-length/src/a.py";
-        let right = "/tmp/sahayak-bench-17983/run-length/src/a.py";
-        assert_eq!(mistyped(here, slip, "finish a.py").as_deref(), Some(right));
-        assert_eq!(from_here(here, right).as_deref(), Some("src/a.py"));
-        for other in [right, "src/a.py", "/etc/passwd", "/tmp/b.py", "/tmp/sahayak-bench-99999/run-length/a.py"] {
-            assert_eq!(mistyped(here, other, "finish a.py"), None, "{other}");
+        let on_this = |p: &str| if cfg!(windows) { p.replace("/tmp", "C:/tmp").replace('/', "\\") } else { p.to_string() };
+        let here = on_this("/tmp/sahayak-bench-17983/run-length");
+        let here = Path::new(&here);
+        let slip = on_this("/tmp/sahay-ak-bench-17983/run-length/src/a.py");
+        let right = on_this("/tmp/sahayak-bench-17983/run-length/src/a.py");
+        assert_eq!(mistyped(here, &slip, "finish a.py").as_ref(), Some(&right));
+        assert_eq!(from_here(here, &right), Some(on_this("src/a.py")));
+        for other in ["src/a.py", "/etc/passwd", "/tmp/b.py", "/tmp/sahayak-bench-99999/run-length/a.py"] {
+            assert_eq!(mistyped(here, &on_this(other), "finish a.py"), None, "{other}");
         }
-        assert_eq!(mistyped(here, slip, "read /tmp/sahay-ak-bench-17983/run-length/src/a.py"), None);
-        assert_eq!((from_here(here, "a.py"), from_here(here, "/tmp/sahayak-bench-17983/run-length")), (None, None));
+        assert_eq!(mistyped(here, &right, "finish a.py"), None);
+        assert_eq!(mistyped(here, &slip, &format!("read {slip}")), None);
+        assert_eq!((from_here(here, "a.py"), from_here(here, here.to_str().unwrap())), (None, None));
     }
 }

@@ -9,6 +9,7 @@ use crate::text::{bare, one_line, page};
 use crate::ui::Answer;
 use crate::verify::SAID_NO;
 use crate::{files, repair, scan, web};
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 /// The outcome of one tool call.
@@ -699,13 +700,14 @@ impl Agent {
             if !out.nothing && out.ok() {
                 let filter = policy::cuts(&after).pop().map_or(after, |(first, _)| first);
                 let lines: Vec<&str> = out.text.lines().filter(|l| !l.trim().is_empty()).collect();
-                let such = match one_line(&lines.join(" | "), 700) {
-                    all if lines.len() < 7 && !all.ends_with('…') => format!(": {all}"),
-                    _ => {
-                        // "total 40" on top of `ls -l` is no example.
-                        let some = [1, lines.len() / 2, lines.len() - 1].map(|i| one_line(lines[i], 200));
-                        format!(", such as: {}", some.join(" | "))
-                    }
+                let few = lines.len() < 7 && lines.iter().map(|l| l.len()).sum::<usize>() < 700;
+                let such = if few {
+                    format!(": {}", lines.join(" | "))
+                } else {
+                    // "total 40" on top of `ls -l` is no example.
+                    let some = BTreeSet::from([1, lines.len() / 2, lines.len() - 1]);
+                    let some: Vec<String> = some.iter().filter_map(|i| lines.get(*i)).map(|l| one_line(l, 200)).collect();
+                    format!(", such as: {}", some.join(" | "))
                 };
                 // It counts line ends, and the only line may have none.
                 let counts = filter.starts_with("wc");
