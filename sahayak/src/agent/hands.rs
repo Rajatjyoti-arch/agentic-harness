@@ -205,7 +205,7 @@ impl Agent {
     /// Runs the tests that the request names if something has changed since. Small models forget
     /// to, and say that the tests "should pass".
     async fn test(&mut self, budget: usize, run: &mut Run) -> String {
-        let due = !run.slow && verify::untested(&run.proofs);
+        let due = !run.slow && verify::untested(&run.proofs, false);
         let Some(command) = run.tests.clone().filter(|_| due).map(limited) else { return String::new() };
         if self.shared.cancel.is_set() || !self.may_run_alone(&command) {
             return String::new();
@@ -316,6 +316,7 @@ impl Agent {
             ok: did.ok,
             looks: did.looks,
             content: did.content,
+            ran: name == "run",
             test,
             cut: match name {
                 "read" => out.contains("For more: start=").then(|| flat(&args["path"])),
@@ -737,13 +738,24 @@ impl Agent {
             End::TimedOut => (false, format!("\n[stopped after {minutes} minutes]")),
             End::Cancelled => (false, "\n[stopped by the user]".into()),
         };
-        let (mut text, mut same) = (format!("{}{note}", out.text), looks);
+        let (mut text, mut same, mut elsewhere) = (format!("{}{note}", out.text), looks, None);
         if let Some(c) = before.map(|b| b.after(&mut self.undo)) {
             let back = match self.bring_back(command, &c, asked) {
                 Ok(remark) => remark,
                 Err(why) => return Did { ms: out.ms, ..failed(why) },
             };
             same = c.said.is_empty();
+            // The user wants it here, and `cd sub && ...` has put it there.
+            let asked_for = |p: &&PathBuf| {
+                let name = p.file_name().unwrap_or_default().to_string_lossy();
+                self.last_request.split_whitespace().any(|w| bare(w) == name) && !self.cwd.join(&*name).exists()
+            };
+            if let Some(p) = c.new.iter().find(asked_for).filter(|_| self.works_in(command) != self.cwd) {
+                let here = files::real(&self.cwd).unwrap_or_else(|| self.cwd.clone());
+                let folder = p.parent().and_then(|p| repair::from_here(&here, &p.to_string_lossy()));
+                let name = p.file_name().unwrap_or_default().display();
+                elsewhere = folder.map(|f| format!("[after cd it is in {f}, so {name} is not in the working folder]"));
+            }
             // What makes many files unpacks or builds something, and nobody has just written those.
             let made = if c.new.len() <= 3 { &c.new[..] } else { &[] };
             let broken: String = c.touched.iter().take(3).chain(made).map(|p| files::syntax(p)).collect();
@@ -759,6 +771,7 @@ impl Agent {
         if ok && own && !looks {
             hints.extend(self.own_tmp_note());
         }
+        hints.extend(elsewhere);
         if !same && policy::echoes_backslashes(command) {
             hints.push(
                 "[echo has written \\n as these two characters and begun no new line. Write the file again with write]".into(),

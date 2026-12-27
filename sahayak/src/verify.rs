@@ -21,7 +21,9 @@ pub struct Proof {
     pub looks: bool,
     /// The output is what a file or a page says, so words like "error" in it mean nothing.
     pub content: bool,
-    /// It ran tests.
+    /// It ran a command,
+    pub ran: bool,
+    /// and that ran tests.
     pub test: bool,
     /// The model was shown only a part. This is the name under which it can search all of it.
     pub cut: Option<String>,
@@ -448,16 +450,26 @@ fn named_command(line: &str, at: usize, runner: &str) -> Option<String> {
     (led && !prose.contains(&bare(next)) && !denied).then(|| command.to_string())
 }
 
+/// "Write a.py and run it": any command will do.
+fn wants_run(request: &str) -> bool {
+    let low = request.to_lowercase();
+    let object = |o: String| words(&o).get(1).is_some_and(|w| ["it", "them", "this", "that", "the"].contains(w));
+    clauses(&low).iter().any(|c| order(c, &["run", "execute", "test", "try"]).is_some_and(object))
+}
+
 /// What is missing if the user wants tests to pass, or a command to work.
 pub fn tests(request: &str, proofs: &[Proof]) -> Option<Problem> {
-    if !wants_tests(request) && !(wants_repair(request) && proofs.iter().any(|p| p.test)) {
+    let strict = wants_tests(request) || wants_repair(request) && proofs.iter().any(|p| p.test);
+    // What was only looked at or fetched is run in many other ways.
+    let wrote = proofs.iter().any(|p| p.ok && !p.looks && !p.ran);
+    if !strict && !(wrote && wants_run(request)) {
         return None;
     }
-    let last = proofs.iter().rev().find(|p| p.test);
+    let last = proofs.iter().rev().find(|p| p.test || !strict && p.ran);
     if last.is_none() && proofs.iter().all(|p| p.looks) {
         return Some(Problem::OnlyLooked);
     }
-    if untested(proofs) || last.is_none() {
+    if untested(proofs, !strict) || last.is_none() {
         return Some(Problem::NotTested);
     }
     let out = &last.filter(|p| !p.ok)?.out;
@@ -466,9 +478,10 @@ pub fn tests(request: &str, proofs: &[Proof]) -> Option<Problem> {
     Some(Problem::TestsFail(one_line(error.unwrap_or("no output"), 160)))
 }
 
-/// Whether something was changed after the tests last ran.
-pub fn untested(proofs: &[Proof]) -> bool {
-    proofs.iter().rposition(|p| p.ok && !p.looks && !p.test) > proofs.iter().rposition(|p| p.test)
+/// Whether something was changed after the tests last ran, or any command if that will do.
+pub fn untested(proofs: &[Proof], any: bool) -> bool {
+    let tried = |p: &Proof| p.test || any && p.ran;
+    proofs.iter().rposition(|p| p.ok && !p.looks && !tried(p)) > proofs.iter().rposition(tried)
 }
 
 fn words(low: &str) -> Vec<&str> {
@@ -1100,7 +1113,7 @@ pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) ->
         let open = proofs.iter().rposition(|p| !p.ok && !p.looks).filter(|i| proud && proofs[i + 1..].iter().all(|p| p.looks));
         let last_ok = proofs.iter().rev().find(|p| p.ok);
         let failed = proofs.last().filter(|p| !p.ok).or(open.map(|i| &proofs[i]));
-        if let Some(p) = failed.filter(|p| !p.out.starts_with(SAID_NO) && !(p.test && !problems.is_empty())) {
+        if let Some(p) = failed.filter(|p| !p.out.starts_with(SAID_NO) && !(p.ran && !problems.is_empty())) {
             let said = |l: &&str| !l.trim().is_empty() && !l.starts_with('[');
             let line = p.out.lines().rev().find(said).unwrap_or("the tool failed");
             problems.push(Problem::HidFailure(one_line(line, 160)));
@@ -1427,7 +1440,7 @@ mod tests {
     #[test]
     fn tests_that_have_to_pass_have_to_run_last() {
         let q = "Finish a.py so that the tests pass.";
-        let test = |ok, out: &str| Proof { ok, test: true, ..ran("python3 -m unittest a_test", out) };
+        let test = |ok, out: &str| Proof { ok, test: true, ran: true, ..ran("python3 -m unittest a_test", out) };
         let write = || ran("a.py def f(): pass", "Replaced a.py");
         let said = "a.py is finished.";
         assert_eq!(check(q, said, &[write()], ""), vec![Problem::NotTested]);
@@ -1438,6 +1451,16 @@ mod tests {
         assert_eq!(check("write a.py", said, &[write()], ""), vec![]);
         // "Put this into a.py: ..."
         assert_eq!(check(q, said, &[looked("a.py", "def f(): pass")], ""), vec![Problem::OnlyLooked]);
+        // For "run it" any command will do, but not one before the last change.
+        let q = "Write a.py with a few examples and run them";
+        let run = |ok, out: &str| Proof { ok, ran: true, ..ran("python3 a.py", out) };
+        assert_eq!(check(q, said, &[write()], ""), vec![Problem::NotTested]);
+        assert_eq!(check(q, said, &[run(true, "1"), write()], ""), vec![Problem::NotTested]);
+        assert_eq!(check(q, said, &[write(), run(true, "1")], ""), vec![]);
+        assert_eq!(check(q, said, &[write(), run(false, "NameError: x")], ""), vec![Problem::TestsFail("NameError: x".into())]);
+        for q in ["Write a.py", "Write a.py, but don't run it", "Write a.py and tell me how to run it"] {
+            assert_eq!(check(q, said, &[write()], ""), vec![], "{q}");
+        }
     }
 
     #[test]

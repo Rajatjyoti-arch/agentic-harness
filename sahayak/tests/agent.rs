@@ -747,6 +747,20 @@ fn says_why_there_is_nothing_and_what_was_left_out() {
 
 #[test]
 #[cfg(unix)] // for its commands
+fn says_when_cd_has_put_a_file_elsewhere() {
+    on(async {
+        let step = run("mkdir app; cd app && echo 1 > all.zip");
+        let w = World::new(Mode::Full, 8192, vec![step.clone(), say("all.zip is there.")]).await;
+        w.agent().turn("pack the folder app into all.zip").await.unwrap();
+        assert!(w.last().ends_with("[after cd it is in app, so all.zip is not in the working folder]"), "{}", w.last());
+        let w = World::new(Mode::Full, 8192, vec![step, say("app/all.zip is there.")]).await;
+        w.agent().turn("pack the folder app into app/all.zip").await.unwrap();
+        assert!(!w.last().contains("after cd"), "{}", w.last());
+    });
+}
+
+#[cfg(unix)]
+#[test]
 fn explains_what_a_result_does_not_show() {
     on(async {
         let long = "ab ".repeat(1000);
