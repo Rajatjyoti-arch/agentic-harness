@@ -676,12 +676,7 @@ pub fn risk(cmd: &str) -> Risk {
                 at.and_then(|i| p.args.get(i + 1)).map(|s| risk(s))
             }
             "xargs" => {
-                let mut i = 0;
-                while let Some(a) = p.args.get(i).filter(|a| a.starts_with('-')) {
-                    // "-n 1" has its value apart, "-n1" doesn't.
-                    i += 1 + usize::from(a.len() == 2 && "nIPdLsaE".contains(&a[1..]));
-                }
-                let rest = &p.args[i.min(p.args.len())..];
+                let rest = after_xargs(p.args);
                 Some(match risk_of(rest) {
                     // What arrives through the pipe can be a flag, so only the harmless ones pass.
                     Risk::Reads if !rest.first().is_some_and(|n| HARMLESS.contains(&n.as_str())) => Risk::Changes(vec![]),
@@ -741,6 +736,16 @@ pub fn risk(cmd: &str) -> Risk {
     changes.sort();
     changes.dedup();
     Risk::Changes(if unsure { vec![] } else { changes })
+}
+
+/// The command that `xargs` starts.
+fn after_xargs(args: &[String]) -> &[String] {
+    let mut i = 0;
+    while let Some(a) = args.get(i).filter(|a| a.starts_with('-')) {
+        // "-n 1" has its value apart, "-n1" doesn't.
+        i += 1 + usize::from(a.len() == 2 && "nIPdLsaE".contains(&a[1..]));
+    }
+    &args[i.min(args.len())..]
 }
 
 /// The risk of one program with its arguments, already taken apart.
@@ -854,11 +859,23 @@ impl Setting<'_> {
         const FILTERS: &[&str] = &["sort", "head", "tail", "uniq", "cut", "tr", "nl", "cd", "grep", "sed"];
         let line = split(cmd);
         let is = |part: &[String], names: &[&str]| program(part).is_some_and(|p| names.contains(&p.name.as_str()));
-        // The names of hidden files are no secret, as long as nothing opens what is found, as
-        // `sort --files0-from=-` would.
+        // The names of hidden files are no secret, as long as nothing shows what is in those that are
+        // found, as `sort --files0-from=-` would. Deleting them doesn't.
+        let quiet = |name: &str| ["ls", "du", "stat", "wc", "rm", "rmdir", "touch", "chmod"].contains(&name);
         let lists = |p: &Vec<String>| {
-            (is(p, NAMES) || is(p, FILTERS) || is(p, &["find"]))
-                && program(p).is_some_and(|p| only_looks(&p.name, p.args) && !p.args.iter().any(|a| a.starts_with("--fi")))
+            program(p).is_some_and(|p| {
+                let any = |start: &str| p.args.iter().any(|a| a.starts_with(start) && a != start);
+                !any("--fi")
+                    && match p.name.as_str() {
+                        // Not `-fprint` and `-files0-from`.
+                        "find" => {
+                            let starts = |a: &str| ["-exec", "-execdir", "-ok", "-okdir"].contains(&a);
+                            !any("-f") && p.args.windows(2).all(|w| !starts(&w[0]) || quiet(&w[1]))
+                        }
+                        "xargs" => after_xargs(p.args).first().is_some_and(|name| quiet(name)),
+                        name => (NAMES.contains(&name) || FILTERS.contains(&name)) && only_looks(name, p.args),
+                    }
+            })
         };
         let listing = line.parts.iter().all(lists);
         line.parts.iter().any(|part| {
@@ -1466,6 +1483,11 @@ mod tests {
             "rg -g .env KEY",
             "rg --files ~/.ssh",
             "grep - .env",
+            "find . -name '.e*' -exec mv {} x +",
+            "find . -name '.e*' | xargs -I{} cp {} x",
+            "find . -name '.e*' -execdir cat {} +",
+            "find . -name '.e*' -exec file -f {} \\;",
+            "find . -name '.e*' | xargs -I{} wc --files0-from={}",
             "find . -name '.e*' | sed 's/^/cat /e'",
             "find . -name '.e*' -print0 | sort --files0-from=-",
         ] {
@@ -1489,6 +1511,8 @@ mod tests {
             "sed 's/.*x//' main.py",
             "ls -a | grep .env",
             "sed -i 's/.*x/y/' main.py",
+            "find . -name '.*' | xargs -n 1 chmod u+r",
+            "find . -name '.*' -exec rm -f {} \\;",
             "find . -name '*.*' | sed 's/.*\\.//' | sort",
             "git checkout main",
             "git checkout -b config",
@@ -1514,7 +1538,10 @@ mod tests {
 
         // Deleting needs no question where all of it can be brought back.
         let kept = |mode, sandboxed, tainted| Setting { undoable: true, ..set(mode, sandboxed, tainted) };
-        for cmd in ["rm -rf *", "find . -name '*.log' -delete", "git reset --hard", "touch a; git clean -fd; ls"] {
+        for cmd in [
+            "rm -rf *", "find . -name '*.log' -delete", "find . -type f -name '.*' -delete", "git reset --hard",
+            "touch a; git clean -fd; ls",
+        ] {
             assert_eq!(kept(Mode::Auto, true, false).command(cmd), Verdict::Allow, "{cmd}");
             assert_eq!(kept(Mode::Full, true, false).command(cmd), Verdict::Allow, "{cmd}");
             assert!(refuses(kept(Mode::Read, true, false).command(cmd)), "{cmd}");

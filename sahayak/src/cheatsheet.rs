@@ -75,6 +75,11 @@ const ALL: &[Line] = &[
         "file names that are there more than once",
     ),
     (
+        &["md5", "md5sum", "checksum", "checksums"],
+        "find FOLDER -type fNAME -exec md5sum {} + | cut -d' ' -f1 | sort | TOTAL",
+        "one checksum of all their checksums",
+    ),
+    (
         &["duplicate", "duplicates", "duplicated", "identical", "md5", "md5sum", "checksum", "checksums"],
         "find FOLDER -type fNAME -exec md5sum {} + | sort",
         "checksum and name of each file, so that those with the same content are together",
@@ -210,6 +215,7 @@ pub fn fit(request: &str, folder: Option<&str>) -> String {
         false => "each line with that text, its file and number; with -l instead of -n only the files",
     };
     let sort = if any_case { "sort -f | uniq -di" } else { "sort | uniq -d" };
+    let sums = low.iter().filter(|w| w.starts_with("md5") || w.starts_with("checksum")).count();
     let about_names = has(&["names", "name", "filenames", "filename"]);
     // "Make a file containing 'x'" doesn't look for it.
     let makes = verify::sentences(request).into_iter().any(|s| verify::order(s, MAKING).is_some());
@@ -238,6 +244,7 @@ pub fn fit(request: &str, folder: Option<&str>) -> String {
             ("NAMES", Some(names_for_grep.clone())),
             ("NAME", Some(names.clone())),
             ("SORT", about_names.then_some(sort.to_string())),
+            ("TOTAL", (sums > 1 && has(&["sort", "sorted"])).then_some("md5sum".into())),
             ("DAYS", days(&low)),
             ("SIZE", size(&low)),
             ("TWO", (files.len() == 2).then_some(files.join(" "))),
@@ -357,6 +364,10 @@ mod tests {
             ("which files contain 'foo', except *.o files?", "grep -rlI --exclude='*.o' 'foo' /x"),
             ("put a file a.txt in each folder called \"b\"", "find /x -type d -name 'b' -exec touch {}/a.txt \\;"),
             ("files with 'foo??' in the name", "find /x -name '*foo??*'"),
+            (
+                "the md5sum of the sorted md5sums of the *.py files",
+                "find /x -type f -name '*.py' -exec md5sum {} + | cut -d' ' -f1 | sort | md5sum",
+            ),
             ("find duplicate files", "find /x -type f -exec md5sum {} + | sort"),
             (
                 "Rename every .htm file so that it ends in .html instead.",

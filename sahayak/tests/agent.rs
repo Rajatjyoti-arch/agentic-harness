@@ -892,12 +892,11 @@ fn steps_that_were_only_announced_get_done() {
         let w = World::new(Mode::Auto, 8192, script).await.with(&files);
         let t = w.agent().turn("count the lines in a.php and b.php").await.unwrap();
         assert!(clean(&t) && t.calls == 6, "{} {:?}", t.calls, t.problems);
-        // Without anything done in between, it is over.
-        let w = World::new(Mode::Auto, 8192, vec![run("ls"), plan("a.php"), plan("a.php"), say("never asked for")])
-            .await
-            .with(&files);
+        // The same words again are not accepted at once, but without anything done it is over then.
+        let script = vec![run("ls"), plan("a.php"), plan("a.php"), plan("a.php"), plan("a.php"), say("never asked for")];
+        let w = World::new(Mode::Auto, 8192, script).await.with(&files);
         let t = w.agent().turn("count the lines in a.php").await.unwrap();
-        assert!(t.calls == 3 && matches!(t.problems[..], [Problem::OnlyAnnounced(_)]), "{} {:?}", t.calls, t.problems);
+        assert!(t.calls == 5 && matches!(t.problems[..], [Problem::OnlyAnnounced(_)]), "{} {:?}", t.calls, t.problems);
         // A hint is no proof, so an answer that stays the same is accepted.
         let none = "There are 0 lines.";
         let script = vec![run("cat a.php | grep '^x' | wc -l"), say(none), say(none)];

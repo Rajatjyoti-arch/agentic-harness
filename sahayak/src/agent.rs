@@ -548,16 +548,17 @@ impl Agent {
                 // It has been told, and may be right.
                 problems.retain(|p| !matches!(p, Problem::Overlooked(_)));
             }
-            let undone =
-                |p: &Problem| matches!(p, Problem::OnlyLooked | Problem::NotTested | Problem::TestsFail(_) | Problem::Broken(_));
+            let undone = |p: &Problem| {
+                matches!(p, Problem::OnlyLooked(_) | Problem::NotTested | Problem::TestsFail(_) | Problem::Broken(_))
+            };
             let unfinished = problems.iter().any(undone);
-            if unfinished && again < 2 && sent.last().is_some_and(|(text, ..)| *text == r.text) {
-                again += 1;
-                continue;
-            }
             // Code seldom works at once, and many steps can be announced one by one. As long as
             // something is done about it, there are more chances.
             let plan = matches!(problems[..], [Problem::OnlyAnnounced(_)]);
+            if (unfinished || plan) && again < 2 && sent.last().is_some_and(|(text, ..)| *text == r.text) {
+                again += 1;
+                continue;
+            }
             let more = sent.last().is_none_or(|(.., changes, steps)| {
                 sent.len() < 5 && (unfinished && run.changes > *changes || plan && run.proofs.len() > *steps)
             });

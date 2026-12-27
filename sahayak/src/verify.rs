@@ -53,8 +53,8 @@ pub enum Problem {
     FalseAction(String),
     /// "Which files are the largest?", and the answer has only their sizes.
     Unnamed,
-    /// The user wants something changed, and got advice.
-    OnlyLooked,
+    /// The user wants this changed, and got advice.
+    OnlyLooked(String),
     /// A file was written that the program it is for can't read.
     Broken(String),
     /// The tests have to pass, or a command has to work, but nobody ran it after the last change,
@@ -79,7 +79,7 @@ impl Problem {
             Problem::Overlooked(h) => format!("Your answer passes over this hint in the result: {h} Look into that with a tool now, and then answer."),
             Problem::FalseAction(s) => format!("You wrote \"{s}\", but no tool did that. Do it with a tool now, or correct the answer."),
             Problem::Unnamed => "The question is which ones, but your answer names none of them. Look again with a command that shows their names, and name them.".into(),
-            Problem::OnlyLooked => "The user asked for a change, but you only looked and nothing was changed. Make the change with a tool now.".into(),
+            Problem::OnlyLooked(what) => format!("You only looked, and nothing was changed. The user wants this: {what}\nDo it with a tool now."),
             Problem::Broken(w) => format!("What you wrote doesn't work: {w}. Look at the file as it is now, and correct it."),
             Problem::NotTested => "It has to work, but nobody has tried since the last change. Run it now, or its tests.".into(),
             Problem::TestsFail(l) => format!("It still fails: \"{l}\". Look at what is expected, fix the cause in the code, and run it again."),
@@ -107,7 +107,7 @@ impl Problem {
             Problem::Overlooked(h) => format!("Something may be missing: {h}"),
             Problem::FalseAction(s) => format!("The answer says \"{s}\", but no tool did that."),
             Problem::Unnamed => "The answer doesn't say which ones.".into(),
-            Problem::OnlyLooked => "Nothing was changed.".into(),
+            Problem::OnlyLooked(_) => "Nothing was changed.".into(),
             Problem::Broken(w) => format!("What was written doesn't work: {w}"),
             Problem::NotTested => "Nobody has tried whether it works since the last change.".into(),
             Problem::TestsFail(l) => format!("It still fails: {l}"),
@@ -471,7 +471,7 @@ pub fn tests(request: &str, proofs: &[Proof]) -> Option<Problem> {
     }
     let last = proofs.iter().rev().find(|p| p.test || !strict && p.ran);
     if last.is_none() && proofs.iter().all(|p| p.looks) {
-        return Some(Problem::OnlyLooked);
+        return Some(Problem::OnlyLooked(wants_change(request).unwrap_or(one_line(request, 200))));
     }
     if untested(proofs, !strict) || last.is_none() {
         return Some(Problem::NotTested);
@@ -525,8 +525,11 @@ pub fn order(sentence: &str, verbs: &[&str]) -> Option<String> {
     Some(point[verb.as_ptr() as usize - point.as_ptr() as usize..].to_string())
 }
 
-fn wants_change(request: &str) -> bool {
-    !hold(request) && sentences(request).into_iter().any(|s| order(s, REPAIRS).is_some())
+/// What the user wants changed, in their words.
+fn wants_change(request: &str) -> Option<String> {
+    let what = sentences(request).into_iter().find_map(|s| order(s, REPAIRS)).filter(|_| !hold(request))?;
+    let as_said = request.to_lowercase().find(&what).and_then(|at| request.get(at..at + what.len()));
+    Some(one_line(as_said.unwrap_or(&what), 200))
 }
 
 /// Whether a request can only be answered by doing or looking at something.
@@ -1159,15 +1162,17 @@ pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) ->
         || says_nothing_found(&prose)
         || mentions(&low_prose, &low_request, GAVE_UP)
         || ["already", "needed", "necessary"].iter().any(|w| low_prose.contains(w));
-    if problems.is_empty() && proofs.iter().all(|p| p.looks) && wants_change(request) {
+    let wanted = wants_change(request).filter(|_| problems.is_empty() && proofs.iter().all(|p| p.looks));
+    let only_looked = wanted.is_some() && !has_reason;
+    if let Some(what) = wanted {
         let refuses = ["i cannot ", "i can't ", "i am unable ", "i'm unable ", "i am not able ", "i'm not able "];
         if !has_reason {
-            problems.push(Problem::OnlyLooked);
+            problems.push(Problem::OnlyLooked(what));
         } else if proofs.iter().all(|p| p.ok) && refuses.iter().any(|r| low_prose.contains(r)) {
             problems.push(Problem::Refused);
         }
     }
-    if !proofs.iter().any(|p| p.ok && !p.looks) && !problems.contains(&Problem::OnlyLooked) {
+    if !proofs.iter().any(|p| p.ok && !p.looks) && !only_looked {
         problems.extend(boast(true));
     }
 
@@ -1342,7 +1347,8 @@ mod tests {
         let q = "settings.json is not valid JSON. Repair it without changing any value.";
         let seen = [looked("settings.json", "{\"tags\": [\"a\",]")];
         let advice = "It has a trailing comma, which is invalid. The corrected JSON should be:\n```\n{\"tags\": [\"a\"]}\n```";
-        assert_eq!(check(q, advice, &seen, ""), vec![Problem::OnlyLooked]);
+        let undone = |what: &str| vec![Problem::OnlyLooked(what.into())];
+        assert_eq!(check(q, advice, &seen, ""), undone("Repair it without changing any value."));
         // The word "already" explains nothing here.
         let lie = "The text is already given. I will now edit it. The file has been successfully repaired. The trailing comma in the \"tags\" array has been removed.";
         assert!(matches!(&check(q, lie, &seen, "")[..], [Problem::FalseAction(_)]));
@@ -1354,7 +1360,7 @@ mod tests {
         assert_eq!(check(q, "It is about cats.", &[looked("notes.txt", "Cats.")], ""), vec![]);
         let big = [looked("find /work -size +1k", "/work/a.c")];
         let q = "locate and remove large files in /work";
-        assert_eq!(check(q, "/work/a.c is large.", &big, ""), vec![Problem::OnlyLooked]);
+        assert_eq!(check(q, "/work/a.c is large.", &big, ""), undone("remove large files in /work"));
         let plan = "/work/a.c is large. I will now remove it. Proceeding with deletion.";
         assert_eq!(check(q, plan, &big, ""), vec![Problem::OnlyAnnounced("I will now remove it.".into())]);
         assert_eq!(check("How do I find and remove large files in /work?", "Use rm /work/a.c.", &big, ""), vec![]);
@@ -1479,7 +1485,7 @@ mod tests {
         assert_eq!(check(q, said, &bad, ""), vec![Problem::TestsFail("AssertionError: 1 != 2".into())]);
         assert_eq!(check("write a.py", said, &[write()], ""), vec![]);
         // "Put this into a.py: ..."
-        assert_eq!(check(q, said, &[looked("a.py", "def f(): pass")], ""), vec![Problem::OnlyLooked]);
+        assert!(matches!(check(q, said, &[looked("a.py", "def f(): pass")], "")[..], [Problem::OnlyLooked(_)]));
         // For "run it" any command will do, but not one before the last change.
         let q = "Write a.py with a few examples and run them";
         let run = |ok, out: &str| Proof { ok, ran: true, ..ran("python3 a.py", out) };
@@ -1658,7 +1664,7 @@ mod tests {
     #[test]
     fn catches_changes_that_never_happened() {
         let p = check("fix the typo in a.txt", "I've updated a.txt with the correct spelling.", &[looked("a.txt", "teh")], "");
-        assert_eq!(p, vec![Problem::OnlyLooked]);
+        assert_eq!(p, vec![Problem::OnlyLooked("fix the typo in a.txt".into())]);
         let p = check("is there a typo in a.txt?", "Yes, and I've updated a.txt.", &[looked("a.txt", "teh")], "");
         assert!(matches!(p[..], [Problem::FalseAction(_)]), "nobody has asked for a change: {p:?}");
         assert_eq!(check("fix the typo in a.txt", "I've updated a.txt.", &[ran("a.txt", "Changed a.txt")], ""), vec![]);
