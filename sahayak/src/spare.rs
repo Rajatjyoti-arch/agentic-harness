@@ -15,36 +15,30 @@ pub struct Spared {
     level: Option<PathBuf>,
 }
 
-/// The end of a word may be the end of what belongs together.
 struct Word<'a> {
     bare: &'a str,
     low: String,
     quoted: bool,
-    ends: bool,
+    comma: bool,
+    /// A sentence ends here.
+    stops: bool,
 }
 
 /// These say what to spare right after them.
-const EXCEPT: &[&[&str]] = &[
-    &["except", "for"],
-    &["except"],
-    &["excluding"],
-    &["exclude"],
-    &["other", "than"],
-    &["apart", "from"],
-    &["ignoring"],
-    &["ignore"],
-    &["skipping"],
-    &["skip"],
-    &["leaving"],
-    &["leave"],
-    &["keeping"],
-    &["keep"],
-    &["but", "not"],
-    &["but", "keep"],
-    &["but"],
+const EXCEPT: &[&str] = &[
+    "except for", "except", "excluding", "exclude", "other than", "apart from", "ignoring", "ignore", "skipping", "skip",
+    "but not", "but keep", "but",
 ];
+/// These too if something gets deleted, or with "alone". "Keep a.txt sorted" spares nothing.
+const KEEP: &[&str] = &["leaving", "leave", "keeping", "keep"];
+const DELETES: &[&str] =
+    &["delete", "remove", "clean", "clear", "erase", "wipe", "purge", "empty", "deleting", "removing", "rid"];
+const ALONE: &[&str] = &["alone", "untouched", "unchanged", "intact", "as"];
+/// "But" only does after one of these.
+const ALL: &[&str] = &["all", "every", "everything", "anything", "any", "each", "files", "folders"];
+
 /// Or these, with a verb: "don't touch".
-const NEVER: &[&str] = &["don't", "dont", "not", "never", "without"];
+const NEVER: &[&str] = &["don't", "dont", "not", "never", "without", "nothing", "no"];
 const VERBS: &[&str] = &[
     "touch", "delete", "delet", "remove", "remov", "change", "chang", "modify", "edit", "move", "mov", "rename", "renam",
     "overwrite", "overwrit", "replace", "replac", "include", "includ", "affect", "lose", "los",
@@ -59,28 +53,38 @@ pub fn spared(request: &str, cwd: &Path) -> Spared {
     let request = request.replace('’', "'");
     let words: Vec<Word<'_>> = request.split_whitespace().map(word).collect();
     let low = |i: usize| words.get(i).map_or("", |w| w.low.as_str());
+    let said = |list: &[&str], mut at: std::ops::Range<usize>| at.any(|k| list.contains(&low(k)));
     let mut found = Spared::default();
     for i in 0..words.len() {
+        let begins = |list: &[&str]| {
+            let here = |m: &&&str| m.split(' ').enumerate().all(|(k, w)| low(i + k) == w);
+            list.iter().find(here).map(|m| i + m.split(' ').count())
+        };
+        let sentence = words[..i].iter().rposition(|w| w.stops).map_or(0, |k| k + 1)..i;
         let never = NEVER.contains(&low(i));
-        let except = EXCEPT.iter().find(|m| m.iter().enumerate().all(|(k, w)| low(i + k) == *w)).map(|m| m.len());
-        let verb = never && VERBS.contains(&low(i + 1).trim_end_matches("ing"));
-        if (never || low(i) == "but")
-            && let Some(at) = (i + 1..words.len().min(i + 4)).find(|k| ["in", "inside", "into", "within"].contains(&low(*k)))
-        {
-            let sub = |w: &str| {
-                let w = w.replace('-', "");
-                w.starts_with("subfolder") || w.starts_with("subdir")
-            };
-            if (at + 1..at + 4).any(|k| sub(low(k))) {
+        if never && let Some(at) = (i + 1..i + 4).find(|k| ["in", "inside", "into", "within"].contains(&low(*k))) {
+            let sub = |w: &str| ["subfolder", "subdir"].iter().any(|s| w.replace('-', "").starts_with(s));
+            // "Not only in subfolders" is about more, not less.
+            if (at + 1..at + 4).any(|k| sub(low(k))) && !said(&["only", "just"], i..at) {
                 let folder = words.iter().map(|w| resolve(cwd, w.bare)).find(|p| p.is_dir());
                 found.level = real(&folder.unwrap_or_else(|| cwd.to_path_buf()));
             }
         }
-        // "Not a.txt" is clear, "not in a.txt" is not.
-        let (mut at, fillers) = match except.or(verb.then_some(2)) {
-            Some(n) => (i + n, FILLERS),
-            None if never => (i + 1, &FILLERS[..5]),
-            None => continue,
+        let (mut at, fillers) = if let Some(after) = begins(EXCEPT) {
+            // "Nothing but a.txt" and "not a.txt but b.txt" mean the opposite.
+            if said(NEVER, sentence.clone()) || low(i) == "but" && after == i + 1 && !said(ALL, sentence) {
+                continue;
+            }
+            (after, FILLERS)
+        } else if let Some(after) = begins(KEEP).filter(|_| said(DELETES, 0..i) || said(ALONE, i..i + 8)) {
+            (after, FILLERS)
+        } else if never && VERBS.contains(&low(i + 1).trim_end_matches("ing")) {
+            (i + 2, FILLERS)
+        } else if never {
+            // "Not a.txt" is clear, "not in a.txt" is not.
+            (i + 1, &FILLERS[..5])
+        } else {
+            continue;
         };
         loop {
             while fillers.contains(&low(at)) && !words[at].quoted {
@@ -105,7 +109,7 @@ pub fn spared(request: &str, cwd: &Path) -> Spared {
             }
             at += 1;
             let joined = ["and", "or", "nor"].contains(&low(at));
-            if !joined && !w.ends {
+            if !joined && !w.comma {
                 break;
             }
             at += usize::from(joined);
@@ -118,7 +122,13 @@ fn word(raw: &str) -> Word<'_> {
     let end = raw.trim_end_matches([',', ';', ':', '.', '!', '?', ')']);
     // "raw/." ends a sentence, and "..." is no name.
     let bare = end.trim_start_matches('(').trim_matches(['"', '\'', '`']);
-    Word { bare, low: bare.to_lowercase(), quoted: end.starts_with(['"', '\'', '`']) && bare.len() > 1, ends: raw.ends_with(',') }
+    Word {
+        bare,
+        low: bare.to_lowercase(),
+        quoted: end.starts_with(['"', '\'', '`']) && bare.len() > 1,
+        comma: raw.ends_with(','),
+        stops: raw.ends_with(['.', '!', '?', ';', ':']),
+    }
 }
 
 impl Spared {
@@ -154,6 +164,8 @@ mod tests {
             ("Rename every .jpeg to .jpg without changing the ones in raw/", vec!["raw/"]),
             ("remove all files that are not .txt", vec!["*.txt"]),
             ("delete all but the log files", vec!["*.log"]),
+            ("Clean up here and leave a.txt alone", vec!["a.txt"]),
+            ("The right one is b.txt. Fix it, not a.txt", vec!["a.txt"]),
         ] {
             assert_eq!(names(request), names_in_it, "{request}");
         }
@@ -166,6 +178,10 @@ mod tests {
             "Read a.txt but change b.txt",
             "Keep a copy of a.txt in b.txt",
             "Delete the files that are not needed. a.txt is one.",
+            "Keep notes.txt sorted by date.",
+            "Don't change anything except a.txt",
+            "Delete nothing but a.txt",
+            "Read a.txt, but b.txt is what has to be fixed",
         ] {
             assert_eq!(names(request), Vec::<String>::new(), "{request}");
         }
@@ -189,5 +205,7 @@ mod tests {
         assert_eq!(hit("remove all logs, but don't touch the raw folder", &all), ["raw/c.log"]);
         assert_eq!(hit("remove everything but raw/", &all), ["raw/c.log"]);
         assert_eq!(hit("remove all empty subfolders", &all), [""; 0]);
+        assert_eq!(hit("remove all logs, not only in this folder but also in subfolders", &all), [""; 0]);
+        assert_eq!(hit("remove all logs, not just in subfolders", &all), [""; 0]);
     }
 }
