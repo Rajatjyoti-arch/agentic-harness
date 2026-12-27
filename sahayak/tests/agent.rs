@@ -286,6 +286,23 @@ fn an_extra_tool_is_described_when_it_fits_and_found_by_any_name() {
 }
 
 #[test]
+fn a_comma_that_became_a_bar_is_put_right() {
+    on(async {
+        let files = [("sum.py", "a, b = line.split(\",\")\nt += b\n")];
+        let edit = call("edit", json!({"path": "sum.py", "old": "split(\"|\")\nt += b", "new": "split(\"|\")\nt += float(b)"}));
+        let sum = |w: &World| std::fs::read_to_string(w.dir.join("sum.py")).unwrap();
+        let w = World::new(Mode::Auto, 8192, vec![edit, say("b is a number now.")]).await.with(&files);
+        w.agent().turn("make b a number in sum.py").await.unwrap();
+        assert_eq!(sum(&w), "a, b = line.split(\",\")\nt += float(b)\n");
+        assert!(!w.msgs(1)[2].to_string().contains('|'), "it would copy that");
+        let write = call("write", json!({"path": "sum.py", "content": "a, b = line.split(\"|\")"}));
+        let w = World::new(Mode::Auto, 8192, vec![write, say("It splits at | now.")]).await.with(&files);
+        w.agent().turn("split at | in sum.py").await.unwrap();
+        assert_eq!(sum(&w), "a, b = line.split(\"|\")\n");
+    });
+}
+
+#[test]
 fn a_command_given_to_the_wrong_tool_still_runs() {
     on(async {
         for form in [

@@ -502,6 +502,13 @@ pub fn tool_name(wrote: &str, exists: &[String]) -> Option<String> {
         .map(|(_, n)| n.clone())
 }
 
+/// Small models copy `split(",")` out of a file as `split("|")`: they write it inside of JSON, where
+/// `","` would end one text and begin the next.
+pub fn commas(file: &str, text: &str) -> Option<String> {
+    let (slip, right) = ("\"|\"", "\",\"");
+    (text.contains(slip) && file.contains(right) && !file.contains(slip)).then(|| text.replace(slip, right))
+}
+
 /// The part of a path below a folder.
 pub fn from_here(folder: &Path, path: &str) -> Option<String> {
     let rest = Path::new(path).strip_prefix(folder).ok()?.to_str()?;

@@ -385,6 +385,17 @@ impl Agent {
         {
             args["content"] = lines.into();
         }
+        if matches!(def.name.as_str(), "write" | "edit")
+            // Then the user may want just that.
+            && !self.last_request.contains('|') && !self.last_request.contains("pipe")
+            && let Some(file) = args["path"].as_str().and_then(|p| std::fs::read_to_string(files::resolve(&self.cwd, p)).ok())
+        {
+            for part in ["content", "old", "new"] {
+                if let Some(right) = args[part].as_str().and_then(|text| repair::commas(&file, text)) {
+                    args[part] = right.into();
+                }
+            }
+        }
         // The user, or a result, may speak of the other folder.
         let known = |name: &str| self.msgs.iter().any(|m| !matches!(m, Msg::Assistant { .. }) && m.text().contains(name));
         if let Some(path) = args["path"].as_str().and_then(|p| repair::mistyped(&self.cwd, p, known)) {
