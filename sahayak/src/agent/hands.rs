@@ -79,9 +79,17 @@ impl Agent {
     /// The folder that a request is about, as it is named there.
     fn about<'a>(&self, request: &'a str) -> Option<&'a str> {
         let words: Vec<&str> = request.split_whitespace().map(bare).collect();
-        let named: Vec<&&str> =
-            words.iter().filter(|w| w.contains(['/', '.']) && files::resolve(&self.cwd, w).exists()).collect();
         let about = ["file", "files", "folder", "folders", "directory", "directories"];
+        // "docs" may be a word like any other, but "in docs" and "the docs folder" name it.
+        let leads = |w: &&str| about.contains(w) || ["in", "into", "from", "of", "under", "inside", "below", "to"].contains(w);
+        let named: Vec<&str> = (0..words.len())
+            .filter(|i| {
+                let follows = words.get(i + 1).is_some_and(|w| about.contains(w));
+                words[*i].contains(['/', '.']) || follows || *i > 0 && leads(&words[i - 1])
+            })
+            .map(|i| words[i])
+            .filter(|w| !w.is_empty() && files::resolve(&self.cwd, w).exists())
+            .collect();
         match named[..] {
             [one] if files::resolve(&self.cwd, one).is_dir() => Some(one),
             [] if words.iter().any(|w| about.contains(&w.to_lowercase().as_str())) => Some("."),
