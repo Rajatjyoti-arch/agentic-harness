@@ -670,6 +670,16 @@ pub fn left_out(cwd: &Path, words: &[String]) -> Option<String> {
     (!more.is_empty()).then(|| format!("[{pattern} leaves out {} more with such a name: {shown}]", more.len()))
 }
 
+/// Puts names with a blank into quotes, as `ls` does on a terminal. Small models take "./photo 1.jpg"
+/// for a file in a folder "photo".
+pub fn quote_names(cwd: &Path, out: &str) -> String {
+    let quoted = |l: &str| match l.trim().contains(' ') && !l.contains('\'') && resolve(cwd, l).exists() {
+        true => format!("'{l}'"),
+        false => l.to_string(),
+    };
+    out.lines().map(quoted).collect::<Vec<_>>().join("\n")
+}
+
 /// `xargs` and `$(...)` take "my file.txt" for two names, and what comes out is hard to understand.
 /// Finds the real one behind "my: No such file or directory".
 pub fn split_name(cwd: &Path, out: &str) -> Option<String> {
@@ -680,10 +690,7 @@ pub fn split_name(cwd: &Path, out: &str) -> Option<String> {
         let path = resolve(cwd, name);
         let start = format!("{} ", path.file_name()?.to_str()?);
         let there = path.parent()?.read_dir().ok()?.flatten().map(|e| e.file_name().to_string_lossy().into_owned());
-        let whole = there.into_iter().find(|n| n.starts_with(&start))?;
-        Some(format!(
-            "[\"{whole}\" has a blank in its name and was taken for several files. This copes with it: find ... -exec COMMAND {{}} +]"
-        ))
+        there.into_iter().find(|n| n.starts_with(&start))
     })
 }
 
@@ -726,11 +733,12 @@ mod tests {
         std::fs::write(d.join("sub/my file.txt"), "").unwrap();
         for said in ["ls: cannot access './sub/my': No such file or directory", "cat: sub/my: No such file or directory"] {
             let out = format!("fine\n{said}\ncat: file.txt: No such file or directory");
-            assert!(split_name(&d, &out).unwrap().starts_with("[\"my file.txt\" has a blank"), "{said}");
+            assert_eq!(split_name(&d, &out).unwrap(), "my file.txt", "{said}");
         }
         for other in ["cat: my: No such file or directory", "cat: sub/m: No such file or directory", "sub/my"] {
             assert_eq!(split_name(&d, other), None, "{other}");
         }
+        assert_eq!(quote_names(&d, "sub\nsub/my file.txt\nsub/no file.txt"), "sub\n'sub/my file.txt'\nsub/no file.txt");
         std::fs::remove_dir_all(&d).unwrap();
     }
 

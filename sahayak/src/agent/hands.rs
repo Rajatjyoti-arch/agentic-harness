@@ -708,7 +708,10 @@ impl Agent {
         });
         let alone = matches!(fence, Fence::Folder { .. }) && policy::lists_programs(command);
         let limit = Duration::from_secs(minutes * 60);
-        let mut out = self.execute(command, fence.clone(), limit, log.as_deref()).await;
+        let lister = policy::lister(command);
+        // Names with blanks in quotes, as on a terminal.
+        let quoting = if lister == Some("ls") { "export QUOTING_STYLE=shell-escape; " } else { "" };
+        let mut out = self.execute(&format!("{quoting}{command}"), fence.clone(), limit, log.as_deref()).await;
         if let (Fence::Folder { tmp, network }, End::Exited(1..)) = (fence.clone(), out.end) {
             let retry = if exec::needs_outside(&out.text) {
                 Some((
@@ -737,6 +740,9 @@ impl Agent {
         }
         let looks = risk == Risk::Reads;
         out.text = policy::without_itself(&out.text, command, &self.last_request);
+        if lister == Some("find") {
+            out.text = files::quote_names(&self.works_in(command), &out.text);
+        }
         let empty = out.text.trim().is_empty();
         let (ok, note) = match out.end {
             End::NotStarted => (false, String::new()),
@@ -791,7 +797,10 @@ impl Agent {
                 _ => None,
             });
         }
-        hints.extend(files::split_name(&self.works_in(command), &out.text));
+        hints.extend(files::split_name(&self.works_in(command), &out.text).map(|name| {
+            let how = repair::loop_over_lines(command).unwrap_or("find ... -exec COMMAND {} +".into());
+            format!("[\"{name}\" has a blank in its name and was taken for several files. This copes with it: {how}]")
+        }));
         if !ok && out.text.contains("Author identity unknown") {
             // Git's own message makes a model use you@example.com.
             hints.push(

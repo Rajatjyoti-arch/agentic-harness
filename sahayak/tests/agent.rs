@@ -40,8 +40,9 @@ fn cut(mut reply: Value) -> Value {
     reply
 }
 
-/// The name of a model that the server gives no tools.
+/// The name of a model that the server gives no tools, and of one that always thinks first.
 const NO_TOOLS: &str = "without-tools";
+const THINKS: &str = "always-thinks";
 
 struct World {
     home: PathBuf,
@@ -79,7 +80,9 @@ impl World {
                     continue;
                 }
                 if r.path != "/api/chat" {
-                    respond(&mut s, "200 OK", "application/json", "{}").await;
+                    let thinks = String::from_utf8_lossy(&r.body).contains(THINKS);
+                    let about = if thinks { r#"{"model_info": {"general.finetune": "Thinking"}}"# } else { "{}" };
+                    respond(&mut s, "200 OK", "application/json", about).await;
                     continue;
                 }
                 let body: Value = serde_json::from_slice(&r.body).unwrap();
@@ -786,6 +789,46 @@ fn says_why_there_is_nothing_and_what_was_left_out() {
         let first = w.msgs(1).last().unwrap()["content"].as_str().unwrap().to_string();
         assert!(first.starts_with("0\n[`grep '^[0-9]'` let nothing through. It got 1 line(s): -rw"), "{first}");
         assert!(w.last().ends_with("a.php\n[*.php leaves out 1 more with such a name: sub/b.php]"), "{}", w.last());
+    });
+}
+
+#[test]
+#[cfg(unix)] // for its commands
+fn a_name_with_a_blank_is_shown_as_one() {
+    on(async {
+        let names = [("a b.txt", "1\n"), ("sub/c d.txt", "2\n")];
+        for (command, told) in [
+            ("ls", "'a b.txt'"),
+            ("cd sub && ls -l", "'c d.txt'"),
+            ("find . -name '*.txt' | sort", "'./a b.txt'\n'./sub/c d.txt'"),
+            ("ls | cat", "\na b.txt\n"),
+            ("for f in $(ls *.txt); do cat \"$f\"; done", "copes with it: ls *.txt | while IFS= read -r f; do cat \"$f\"; done]"),
+            ("for f in $(find .); do wc $f; done", "find . | while IFS= read -r f; do wc $f; done, with quotes around \"$f\"]"),
+            ("ls *.txt | xargs cat", "find ... -exec COMMAND {} +]"),
+        ] {
+            let w = World::new(Mode::Auto, 8192, vec![run(command), say("Done.")]).await.with(&names);
+            w.agent().turn("go").await.unwrap();
+            let result = format!("\n{}\n", w.msgs(1).last().unwrap()["content"].as_str().unwrap());
+            assert!(result.contains(told), "{command}: {result}");
+        }
+    });
+}
+
+#[test]
+fn a_tool_that_was_called_by_its_own_name_is_declared() {
+    on(async {
+        // What Ollama leaves of a call of a tool that it wasn't told about.
+        let mut w = World::new(Mode::Ask, 8192, vec![say(""), say("I can't do that.")]).await;
+        let q = "which ports are open on 127.0.0.1?";
+        w.agent().turn(q).await.unwrap();
+        let declared = |w: &World, n: usize| w.seen.borrow()[n]["tools"].to_string().contains("\"scan_ports\"");
+        assert!(!declared(&w, 0) && declared(&w, 1));
+        assert_eq!(w.msgs(0), w.msgs(1), "the model doesn't have to hear about it");
+        // One that thinks always does that, so it is declared from the start.
+        w.llm = Rc::new(Llm::new(Endpoint { model: THINKS.into(), ..w.llm.ep.clone() }));
+        let n = w.prompts();
+        w.agent().turn(q).await.unwrap();
+        assert!(declared(&w, n) && !w.msgs(n).last().unwrap().to_string().contains("use_tool"));
     });
 }
 

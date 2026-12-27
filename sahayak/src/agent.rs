@@ -264,6 +264,10 @@ struct Seen {
     tries: usize,
 }
 
+fn size(tool: &ToolDef) -> usize {
+    est_tokens(&tool.to_json().to_string())
+}
+
 impl Agent {
     pub fn new(shared: Rc<Shared>, llm: Rc<Llm>, ui: Ui, cwd: PathBuf, session: Session, helper: bool) -> Self {
         let mut shelf = extras(&shared, &cwd);
@@ -279,7 +283,7 @@ impl Agent {
             ledger: Ledger::open(&session.dir),
             undo: Undo::new(session.dir.join("undo")),
             names: tools.iter().chain(shelf.iter().map(|i| &i.def)).map(|d| d.name.clone()).collect(),
-            fixed: est_tokens(SYSTEM) + tools.iter().map(|t| est_tokens(&t.to_json().to_string())).sum::<usize>(),
+            fixed: est_tokens(SYSTEM) + tools.iter().map(size).sum::<usize>(),
             described: HashSet::new(),
             listed: false,
             browser: None,
@@ -393,7 +397,13 @@ impl Agent {
         });
         let background = heard.chain([self.facts.as_str(), &opening, &hint]).collect::<Vec<_>>().join("\n");
         let mut text = if self.msgs.len() == 1 { opening } else { String::new() };
-        text.push_str(&self.extra(request));
+        // Models that think call extra tools by their own names. At the start there is next to
+        // nothing to read again, so these are declared at once.
+        let extra = self.extra(request);
+        let at_once = self.msgs.len() == 1 && !extra.is_empty() && self.llm.thoughts().await != Thoughts::None;
+        if !(at_once && self.declare()) {
+            text.push_str(&extra);
+        }
         text.push_str(&hint);
         // The numbers and names in them are examples, so they are no evidence.
         text.push_str(&crate::cheatsheet::fit(request, self.about(request)));
@@ -510,9 +520,12 @@ impl Agent {
                 }
                 continue;
             }
+            // Ollama leaves out a call that was cut off, or that names a tool it wasn't told about.
+            if r.text.is_empty() && !r.cut && r.stats.output > 0 && !closing && self.declare() {
+                continue;
+            }
             if r.text.is_empty() && !nudged && !closing {
                 nudged = true;
-                // Ollama leaves out a call that was cut off, or that names a tool it doesn't know.
                 let why = match r.cut {
                     true => "Your call was cut off because it was too long, so it was not run. Write a shorter one.",
                     false => {
@@ -577,6 +590,21 @@ impl Agent {
             self.push(Msg::automatic(format!("[automatic check] {}", fix.join(" "))));
             sent.push((r.text, problems, run.changes, run.proofs.len()));
         }
+    }
+
+    /// Tells the server about the extra tools that were described to the model. It then has to read
+    /// everything again, so this is not done at once. False if there are no more.
+    fn declare(&mut self) -> bool {
+        let new = |d: &&ToolDef| self.described.contains(&d.name) && !self.tools.iter().any(|t| t.name == d.name);
+        let more: Vec<ToolDef> = self.shelf.iter().map(|i| &i.def).filter(new).cloned().collect();
+        let any = !more.is_empty();
+        self.fixed += more.iter().map(size).sum::<usize>();
+        self.tools.extend(more);
+        if any {
+            self.known = 0;
+            self.warmed.set(false);
+        }
+        any
     }
 
     async fn ask(&mut self, t: &mut Turn, temperature: f64, enough: &dyn Fn(&str) -> bool) -> Result<Reply, LlmError> {

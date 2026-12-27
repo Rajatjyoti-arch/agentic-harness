@@ -166,6 +166,20 @@ pub fn echoes_backslashes(cmd: &str) -> bool {
     parts(cmd).iter().any(|p| p[0] == "echo" && !p.get(1).is_some_and(flag) && p.iter().any(|w| w.contains("\\n")))
 }
 
+/// The program that prints the names, if a line only lists some: `ls`, or `find ... | sort`.
+pub fn lister(cmd: &str) -> Option<&'static str> {
+    let line = split(cmd);
+    let only = |names: &[&str]| !line.unsure && line.parts.iter().all(|p| names.contains(&p[0].as_str()));
+    let has = |name: &str| line.parts.iter().any(|p| p[0] == name);
+    if cfg!(windows) {
+        None
+    } else if has("ls") && line.pipes.is_empty() && only(&["ls", "cd"]) {
+        Some("ls")
+    } else {
+        (has("find") && only(&["find", "cd", "sort", "head", "tail", "uniq", "grep"])).then_some("find")
+    }
+}
+
 /// The output of `ps aux | grep x` without this search itself, which small models take for the
 /// program that they look for.
 pub fn without_itself(out: &str, cmd: &str, request: &str) -> String {

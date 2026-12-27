@@ -99,8 +99,9 @@ Each of these answers a failure that was seen with a 4B model:
   take a slow computer longer to write that command than to read what it shows, and the model goes on with a
   command that shows subfolders too. For a bigger folder, one line says how many files are in which subfolder.
 - A cheat sheet (`cheatsheet.rs`): up to two commands that work, next to a request with words such as "largest",
-  "older", "duplicate" or "containing", with its folder and pattern filled in. 4.5 more of 78 tasks were solved
-  with it.
+  "days", "duplicate" or "containing", with what it says filled in: the folder, the kind of files ("PHP and JS
+  files", "all but *.log"), the text, the size or the number of days. 4.5 more of 78 tasks were solved with its
+  first version.
 - An output that is too long is cut to its start and end. If words of the request are on a few of
   the hidden lines, those lines are shown too, so the model needn't page or search.
 - A command that finds nothing: if it is a pipeline, its parts are run again to tell which one let
@@ -111,6 +112,7 @@ Each of these answers a failure that was seen with a 4B model:
 - `find ... | xargs ls` with nothing found lists the folder instead. The result says so.
 - `ps aux | grep x` finds itself. Those lines are left out.
 - `echo "a\nb" > file` writes these four characters in some shells and a new line in others. It is told which.
+  It is also told when it retypes a result this way to pass it on through a pipe.
 - `cd app && zip -r app.zip .` puts the archive into `app`. If the request names it without a folder, that is said.
 - When it copies code out of a file, a 4B model garbles short texts such as `", "`, `","` and `"</"`, because it
   writes them inside of JSON, where they look like the end of a text: `split(",")` comes back as `split("|")`. If

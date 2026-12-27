@@ -351,6 +351,26 @@ pub fn real_lines(text: &str) -> Option<String> {
     (breaks > 1 && !drive).then_some(out)
 }
 
+/// `for f in $(ls); do cat "$f"; done` takes "my file.txt" for two names. A loop over the lines doesn't.
+pub fn loop_over_lines(command: &str) -> Option<String> {
+    let (before, rest) = command.split_once("for ")?;
+    let (name, rest) = rest.split_once(" in $(")?;
+    let mut open = 1;
+    let end = rest.find(|c| {
+        open += match c {
+            '(' => 1,
+            ')' => -1,
+            _ => 0,
+        };
+        open == 0
+    })?;
+    let body = rest[end + 1..].trim_start_matches([';', ' ', '\n']).strip_prefix("do")?;
+    let quotes = [format!("\"${name}"), format!("\"${{{name}")].iter().any(|q| body.contains(q));
+    let how = if quotes { String::new() } else { format!(", with quotes around \"${name}\"") };
+    let plain = name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    plain.then(|| format!("{before}{} | while IFS= read -r {name}; do{body}{how}", &rest[..end]))
+}
+
 /// What makes a file, and what changes one that is there. "Write a summary of a.py" doesn't.
 pub const MAKING: &[&str] =
     &["write", "create", "make", "generate", "save", "put", "implement", "finish", "complete", "add", "build"];
