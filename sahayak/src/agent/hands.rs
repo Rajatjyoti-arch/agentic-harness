@@ -789,6 +789,13 @@ impl Agent {
             );
         }
         hints.extend(files::split_name(&self.works_in(command), &out.text));
+        if !ok && out.text.contains("Author identity unknown") {
+            // Git's own message makes a model use you@example.com.
+            hints.push(
+                "[git doesn't know the user's name and address. Don't make them up. Ask the user to run these two commands]"
+                    .into(),
+            );
+        }
         if alone {
             hints.push(
                 "[the sandbox hides all other programs. To see them, list them in a command that does nothing else]".into(),
