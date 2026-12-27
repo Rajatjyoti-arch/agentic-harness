@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::text::{head, one_line};
+use std::ops::Range;
 
 /// Rough size of a message in tokens.
 pub(super) fn tokens(m: &Msg) -> usize {
@@ -106,11 +107,19 @@ impl Agent {
         ((sum + self.fixed) as f64 * self.scale) as usize
     }
 
-    /// Makes room in one big step, because every change empties the model server's cache. Old
-    /// exchanges and finished steps become a line each, with the number of the receipt that
-    /// holds the rest. What the user asked last always stays.
+    /// Makes room in one big step, because the model server has to read everything again that comes
+    /// after a change. So what a later step has made worthless goes first. If that isn't enough, old
+    /// exchanges and finished steps become a line each, with the number of the receipt that holds the
+    /// rest. What the user asked last always stays.
     pub(super) fn compact(&mut self, room: usize) {
         let Some(now) = self.msgs.iter().rposition(|m| m.request().is_some()) else { return };
+        for r in replaced(&self.msgs[now + 1..], &self.cwd).into_iter().rev() {
+            self.known = self.known.min(now + 1 + r.start);
+            self.msgs.drain(now + 1 + r.start..now + 1 + r.end);
+        }
+        if self.size() <= room * 3 / 2 {
+            return;
+        }
         let request = self.msgs[now].request().unwrap_or("").to_string();
         let mut steps = self.msgs.split_off(now + 1);
         self.known = 0;
@@ -166,9 +175,51 @@ impl Agent {
     }
 }
 
+/// The steps that don't matter any more: old versions of a file, commands that ran again later, and
+/// answers that were sent back.
+fn replaced(steps: &[Msg], cwd: &Path) -> Vec<Range<usize>> {
+    let begin: Vec<usize> = (0..steps.len()).filter(|i| matches!(steps[*i], Msg::Assistant { .. })).collect();
+    let calls = |i: usize| if let Msg::Assistant { calls, .. } = &steps[begin[i]] { calls.as_slice() } else { &[] };
+    let path = |args: &Value| args["path"].as_str().map(|p| crate::files::resolve(cwd, p));
+    let same = |old: &Call, new: &Call| {
+        let ((a, x), (b, y)) = (real(old), real(new));
+        a == b && x == y || matches!(a, "write" | "edit" | "read") && b == "write" && path(x) == path(y)
+    };
+    let later = |i: usize, old: &Call| (i + 1..begin.len()).any(|k| calls(k).iter().any(|new| same(old, new)));
+    let last = begin.len().saturating_sub(1);
+    (0..last).filter(|i| calls(*i).iter().all(|c| later(*i, c))).map(|i| begin[i]..begin[i + 1]).collect()
+}
+
 /// In front of the names of tools that were not described.
 const LISTED: &str = "Extra tools, called with use_tool:";
 
 fn first_line(s: &str, max: usize) -> String {
     one_line(s.lines().find(|l| !l.trim().is_empty()).unwrap_or(""), max)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_versions_go_first() {
+        let step = |name: &str, args: Value| {
+            let call = Call { id: "1".into(), name: name.into(), args };
+            let result = Msg::Tool { id: "1".into(), name: name.into(), text: "done".into(), receipt: 1 };
+            [Msg::Assistant { text: String::new(), calls: vec![call] }, result]
+        };
+        let write = |path: &str, text: &str| step("write", json!({"path": path, "content": text}));
+        let mut steps = Vec::new();
+        steps.extend(step("read", json!({"path": "tests.py"})));
+        steps.extend(step("read", json!({"path": "a.py"})));
+        steps.extend(write("a.py", "1"));
+        steps.extend(step("run", json!({"command": "make"})));
+        steps.extend([Msg::Assistant { text: "It works.".into(), calls: vec![] }, Msg::automatic("No.".into())]);
+        steps.extend(write("/x/a.py", "2"));
+        steps.extend(step("edit", json!({"path": "b.py", "old": "1", "new": "2"})));
+        steps.extend(step("run", json!({"command": "make"})));
+        assert_eq!(replaced(&steps, Path::new("/x")), [2..4, 4..6, 6..8, 8..10]);
+        assert_eq!(replaced(&steps[..2], Path::new("/x")), []);
+        assert_eq!(replaced(&[], Path::new("/x")), []);
+    }
 }

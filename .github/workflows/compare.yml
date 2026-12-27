@@ -31,6 +31,8 @@ jobs:
       matrix: ${{ fromJSON(needs.build.outputs.round) }}
     env:
       MODEL: qwen3:4b-instruct
+      # For something new that is measured with and without it: "try": ["", "name"] in round.json.
+      SAHAYAK_TRY: ${{ matrix.try }}
       OLLAMA_HOST: 127.0.0.1:11434
       # The other harnesses need 64k. Without the smaller cache type the model wouldn't fit into
       # an ordinary laptop with that.
@@ -92,6 +94,7 @@ jobs:
         if: always()
         run: |
           cat result.json || true
+          echo "$SAHAYAK_TRY" > try.txt
           for talk in /tmp/sahayak-bench-*/home/sessions/*/chat.jsonl; do
             cp "$talk" "talk-$(basename "$(dirname "$talk")").jsonl" || true
           done
@@ -104,6 +107,7 @@ jobs:
           name: result-${{ matrix.harness }}-${{ strategy.job-index }}
           path: |
             result.json
+            try.txt
             talk-*.jsonl
             harness2-runs.tgz
             ollama.log

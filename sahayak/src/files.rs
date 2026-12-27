@@ -337,6 +337,9 @@ pub fn write(path: &Path, content: &str, undo: &mut Undo) -> Result<String, Stri
     if path.is_dir() {
         return Err(format!("{} is a folder", path.display()));
     }
+    // A text consists of lines, and small models forget the end of the last one.
+    let whole = content.contains('\n') && !content.ends_with('\n');
+    let content = &(content.to_string() + if whole { "\n" } else { "" });
     let existed = path.exists();
     let old = if existed { std::fs::read(path).map_err(|e| e.to_string())? } else { vec![] };
     if existed && old == content.as_bytes() {
@@ -353,7 +356,7 @@ pub fn write(path: &Path, content: &str, undo: &mut Undo) -> Result<String, Stri
 
 /// Functions and types that a new version no longer mentions. Small models write whole files anew
 /// and forget some, or never looked at what was there.
-fn lost(old: &str, new: &str) -> Vec<String> {
+pub fn lost(old: &str, new: &str) -> Vec<String> {
     let name = |l: &str| {
         let words: Vec<&str> = l.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).collect();
         let kinds = ["def", "class", "fn", "function", "func", "struct", "enum", "trait", "interface", "impl"];
@@ -368,33 +371,54 @@ fn lost(old: &str, new: &str) -> Vec<String> {
 }
 
 /// Says whether a file that was just written can be read by the program it is for.
-fn syntax(path: &Path) -> String {
-    let (program, args): (&str, &[&str]) = match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
+pub fn syntax(path: &Path) -> String {
+    let valid = || std::fs::read_to_string(path).is_ok_and(|t| t.parse::<serde_json::Value>().is_ok());
+    match broken(path) {
+        Some(why) => format!("\n[{why}]"),
+        None if path.extension().is_some_and(|e| e == "json") && valid() => "\n[it is valid JSON]".into(),
+        None => String::new(),
+    }
+}
+
+/// Why the program that a file is for can't read it.
+pub fn broken(path: &Path) -> Option<String> {
+    let (program, args): (&str, &[&str]) = match path.extension()?.to_str()? {
         "json" => {
-            let text = std::fs::read_to_string(path).unwrap_or_default();
+            let text = std::fs::read_to_string(path).ok()?;
+            let e = serde_json::from_str::<serde_json::Value>(&text).err()?;
             // Some programs allow comments in their settings.
             let comments = text.lines().any(|l| l.trim_start().starts_with("//") || l.trim_start().starts_with("/*"));
-            return match serde_json::from_str::<serde_json::Value>(&text) {
-                Ok(_) => "\n[it is valid JSON]".into(),
-                Err(_) if comments => String::new(),
-                Err(e) => format!("\n[not valid JSON: {e}]"),
-            };
+            let why = if e.is_eof() { format!("this is missing at its end: {}", unclosed(&text)) } else { e.to_string() };
+            return (!comments).then(|| format!("not valid JSON: {why}"));
         }
         // -I: nothing in the current folder may pose as a part of Python.
         "py" => ("python3", &["-I", "-c", "import ast,sys; ast.parse(open(sys.argv[1],'rb').read())"]),
         "sh" | "bash" => ("bash", &["-n"]),
         "js" | "mjs" | "cjs" => ("node", &["--check"]),
-        _ => return String::new(),
+        _ => return None,
     };
-    let Some(program) = crate::sys::which(program) else { return String::new() };
-    match std::process::Command::new(program).args(args).arg(path).stdin(std::process::Stdio::null()).output() {
-        Ok(out) if !out.status.success() => {
-            let said = String::from_utf8_lossy(&out.stderr).into_owned();
-            let lines: Vec<&str> = said.lines().filter(|l| !l.trim().is_empty() && !l.starts_with("Node.js")).collect();
-            format!("\n[a syntax error in it:\n{}]", lines[lines.len().saturating_sub(4)..].join("\n"))
+    let program = crate::sys::which(program).filter(|_| path.is_file())?;
+    let out = std::process::Command::new(program).args(args).arg(path).stdin(std::process::Stdio::null()).output().ok()?;
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    let lines: Vec<&str> = said.lines().filter(|l| !l.trim().is_empty() && !l.starts_with("Node.js")).collect();
+    (!out.status.success()).then(|| format!("a syntax error in it:\n{}", lines[lines.len().saturating_sub(4)..].join("\n")))
+}
+
+/// What would close all quotes and brackets that are still open at the end of a JSON text.
+fn unclosed(text: &str) -> String {
+    let (mut open, mut quoted, mut escaped) = (Vec::new(), false, false);
+    for c in text.chars() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = quoted,
+            '"' => quoted = !quoted,
+            '{' if !quoted => open.push('}'),
+            '[' if !quoted => open.push(']'),
+            '}' | ']' if !quoted => _ = open.pop(),
+            _ => {}
         }
-        _ => String::new(),
     }
+    quoted.then_some('"').into_iter().chain(open.into_iter().rev()).collect()
 }
 
 /// `line` says which one is meant if the text occurs more than once.
@@ -754,6 +778,11 @@ mod tests {
         assert!(said.ends_with("[not valid JSON: trailing comma at line 1 column 13]"), "{said}");
         assert!(put("s.json", "{\"a\": [1, 2]}").ends_with("[it is valid JSON]"));
         assert!(put("t.json", "{\n// why\n\"a\": 1}").ends_with("lines)"));
+        let half = put("half.json", "{\n\"a\": [1, \"]\", {\"b\": 2");
+        assert!(half.ends_with("[not valid JSON: this is missing at its end: }]}]"), "{half}");
+        assert_eq!(std::fs::read_to_string(d.join("t.json")).unwrap().lines().count(), 3);
+        assert!(std::fs::read_to_string(d.join("t.json")).unwrap().ends_with("1}\n"));
+        assert_eq!(broken(&d.join("not there.json")), None);
         std::fs::remove_dir_all(d).unwrap();
     }
 

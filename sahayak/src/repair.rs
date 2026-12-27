@@ -5,7 +5,10 @@
 //! nothing. Sending it back to the model costs another slow turn.
 
 use crate::msg::ToolDef;
+use crate::text::bare;
+use crate::{files, verify};
 use serde_json::{Map, Value};
+use std::path::Path;
 
 /// Parses JSON, forgiving the usual mistakes. `None` means it is not recoverable, which includes
 /// a text that was cut off: closing its quote would turn it into half a file or half a command.
@@ -346,6 +349,66 @@ pub fn real_lines(text: &str) -> Option<String> {
     (breaks > 1).then_some(out)
 }
 
+/// What makes a file, and what changes one that is there. "Write a summary of a.py" doesn't.
+const MAKES: &[&str] = &["write", "create", "make", "generate", "save", "put", "implement", "finish", "complete", "add", "build"];
+const CHANGES: &[&str] = &[
+    "finish", "complete", "implement", "fix", "correct", "repair", "change", "update", "edit", "modify", "rewrite", "refactor",
+    "improve", "extend", "add",
+];
+/// What stands after ``` if it isn't the ending of the file.
+const LANGUAGES: &[(&str, &str)] = &[
+    ("python", "py"),
+    ("python3", "py"),
+    ("bash", "sh"),
+    ("shell", "sh"),
+    ("javascript", "js"),
+    ("typescript", "ts"),
+    ("rust", "rs"),
+    ("c++", "cpp"),
+    ("ruby", "rb"),
+    ("yaml", "yml"),
+    ("markdown", "md"),
+];
+
+/// The file that an answer only shows, though the user wants it made or changed: its name, its text,
+/// and the answer without it. Nothing that is defined in the file now may be missing.
+pub fn shown_file(request: &str, answer: &str, cwd: &Path) -> Option<(String, String, String)> {
+    let tests = verify::test_command(request).unwrap_or_default();
+    let mut names: Vec<&str> = Vec::new();
+    for s in verify::sentences(request) {
+        for name in s.split_whitespace().map(bare) {
+            let path = files::resolve(cwd, name);
+            let order = verify::order(s, if path.exists() { CHANGES } else { MAKES }).unwrap_or_default();
+            let ordered = path.extension().is_some() && order.split_whitespace().any(|w| bare(w) == name.to_lowercase());
+            if ordered && !names.contains(&name) && !tests.contains(name) {
+                names.push(name);
+            }
+        }
+    }
+    let mut found: Vec<(&str, String, String)> = Vec::new();
+    let mut parts = answer.split("```");
+    let mut rest = parts.next()?.to_string();
+    while let (Some(block), Some(after)) = (parts.next(), parts.next()) {
+        let (language, code) = block.split_once('\n')?;
+        let language = language.trim().to_lowercase();
+        let ending = LANGUAGES.iter().find(|(l, _)| *l == language).map_or(language.as_str(), |(_, e)| e);
+        let fits = |n: &&&str| files::resolve(cwd, n).extension().is_some_and(|e| language.is_empty() || *e == *ending);
+        match names.iter().filter(fits).collect::<Vec<_>>()[..] {
+            [name] => found.push((name, code.to_string(), format!("{rest}{after}"))),
+            [] => {}
+            _ => return None,
+        }
+        rest.push_str(&format!("```{block}```{after}"));
+    }
+    // Short ones around it may show how to use it.
+    found.sort_by_key(|(_, code, _)| std::cmp::Reverse(code.len()));
+    let (name, code, rest) = found.first()?;
+    let old = std::fs::read_to_string(files::resolve(cwd, name)).unwrap_or_default();
+    let whole = files::lost(&old, code).is_empty() && code.len() * 3 > old.len() * 2 && *code != old;
+    let clear = found.get(1).is_none_or(|(_, other, _)| other.len() * 2 < code.len());
+    (whole && clear).then(|| (name.to_string(), code.clone(), rest.trim().to_string()))
+}
+
 /// The names small models reach for, mapped to the tool that does it here.
 const NAME_ALIASES: &[(&str, &[&str])] = &[
     (
@@ -514,5 +577,35 @@ mod tests {
         assert_eq!(get("nmap_scan").as_deref(), Some("kali_nmap_scan"));
         assert_eq!(get("kali_nmap_scann").as_deref(), Some("kali_nmap_scan"));
         assert_eq!(get("teleport"), None);
+    }
+    #[test]
+    fn finds_a_file_that_is_only_shown() {
+        let dir = std::env::temp_dir().join(format!("sahayak-shown-{}", crate::sys::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.py"), "def f():\n    pass\n\ndef g():\n    pass\n").unwrap();
+        std::fs::write(dir.join("todo.md"), "Finish it").unwrap();
+        let shown = |request: &str, answer: &str| shown_file(request, answer, &dir);
+        let q = "Read todo.md and finish a.py so that the tests pass. They run with: python3 -m unittest a_test";
+        let code = "def f():\n    return 1\n\ndef g():\n    return 2\n";
+        let answer = format!("Here it is:\n\n```python\n{code}```\n\nTry it:\n```bash\npython3 a.py\n```");
+        let (name, text, rest) = shown(q, &answer).unwrap();
+        assert_eq!((name.as_str(), text.as_str()), ("a.py", code));
+        assert_eq!(rest, "Here it is:\n\n\n\nTry it:");
+        assert!(shown("Create the script now.sh that prints the date.", "```bash\ndate\n```").is_some());
+        for (request, answer) in [
+            // Only a part of the file, or cut off.
+            (q, "```python\ndef f():\n    return 1\n```"),
+            (q, "```python\ndef f():\n    return 1\n\ndef g():\n    return 2\n"),
+            // Nobody asked for a change, or for a file.
+            ("How can I improve a.py?", &answer),
+            ("Explain a.py", &answer),
+            ("Write a summary of a.py", &answer),
+            ("Write a python function that adds two numbers.", &answer),
+            // Two versions.
+            (q, &format!("```python\n{code}```\nor\n```python\n{code}\n```")),
+        ] {
+            assert_eq!(shown(request, answer), None, "{request}: {answer}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

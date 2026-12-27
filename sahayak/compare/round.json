@@ -32,11 +32,6 @@
     "count,edit,sum,json,rename,log",
     "ports,page,no-file,dead-site,no-program"
   ],
-  "include": [
-    {"harness": "harness2", "minutes": 150, "jobs": "count,edit"},
-    {"harness": "harness2", "minutes": 150, "jobs": "sum,json"},
-    {"harness": "harness2", "minutes": 150, "jobs": "rename,log"},
-    {"harness": "harness2", "minutes": 150, "jobs": "ports,page"}
-  ],
-  "again": [2]
+  "again": [3],
+  "try": ["", "files tree heat"]
 }

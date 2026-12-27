@@ -262,6 +262,11 @@ pub fn glob(pattern: &str, path: &str) -> bool {
     go(&p, &s)
 }
 
+/// A word without the quotes, brackets and punctuation around it.
+pub fn bare(word: &str) -> &str {
+    word.trim_matches(['"', '\'', '`', ',', ';', ':', '(', ')', '!', '?']).trim_end_matches('.')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

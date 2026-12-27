@@ -47,6 +47,8 @@ pub enum Problem {
     FalseAction(String),
     /// The user wants something changed, and got advice.
     OnlyLooked,
+    /// A file was written that the program it is for can't read.
+    Broken(String),
     /// The tests have to pass, but nobody ran them after the last change,
     NotTested,
     /// or they failed with this.
@@ -65,9 +67,10 @@ impl Problem {
             Problem::WrongTarget(t) => format!("The user asked about {t}, but no tool was used on it. Do that now."),
             Problem::HidFailure(l) => format!("A tool reported a problem: \"{l}\". Its result can't be trusted. Call it again with corrected arguments. Only if that is impossible, tell the user what went wrong."),
             Problem::SawPart(n) => format!("You saw only a part of {n}. Before you say that something is not there, search all of it: read path=\"{n}\" text=\"...\"."),
-            Problem::Overlooked(h) => format!("You say that there is none, but the result has this hint: {h} Look into that with a tool now, and then answer."),
+            Problem::Overlooked(h) => format!("Your answer passes over this hint in the result: {h} Look into that with a tool now, and then answer."),
             Problem::FalseAction(s) => format!("You wrote \"{s}\", but no tool did that. Do it with a tool now, or correct the answer."),
             Problem::OnlyLooked => "The user asked for a change, but you only looked and nothing was changed. Make the change with a tool now.".into(),
+            Problem::Broken(w) => format!("What you wrote doesn't work: {w}. Look at the file as it is now, and correct it."),
             Problem::NotTested => "The tests have to pass, but they have not been run since the last change. Run them now.".into(),
             Problem::TestsFail(l) => format!("The tests still fail: \"{l}\". Look at what they expect, fix the cause in the code, and run them again."),
             Problem::Unsupported(f) => {
@@ -87,9 +90,10 @@ impl Problem {
             Problem::WrongTarget(t) => format!("No tool was used on {t}."),
             Problem::HidFailure(l) => format!("The answer leaves out a problem: {l}"),
             Problem::SawPart(n) => format!("It says nothing was found, but saw only a part of {n}."),
-            Problem::Overlooked(h) => format!("There may be some after all: {h}"),
+            Problem::Overlooked(h) => format!("Something may be missing: {h}"),
             Problem::FalseAction(s) => format!("The answer says \"{s}\", but no tool did that."),
             Problem::OnlyLooked => "Nothing was changed.".into(),
+            Problem::Broken(w) => format!("What was written doesn't work: {w}"),
             Problem::NotTested => "The tests were not run after the last change.".into(),
             Problem::TestsFail(l) => format!("The tests fail: {l}"),
             Problem::Unsupported(f) => format!("Not found in any result: {}", f.join(", ")),
@@ -241,17 +245,22 @@ fn to_the_point(request: &str) -> String {
     rest.to_string()
 }
 
-/// Whether a sentence of the request is an order to change something: "find the logs and delete them".
+/// The part of a sentence, in lower case, that orders one of these things: "find the logs and delete them".
+pub fn order(sentence: &str, verbs: &[&str]) -> Option<String> {
+    let point = to_the_point(sentence);
+    let words = words(&point);
+    let question = ["how", "what", "which", "whether", "should", "could", "would", "if", "to"];
+    let ordered = |i: &usize| {
+        verbs.contains(&words[*i])
+            && (*i == 0 || ["and", "then"].contains(&words[i - 1]) && !words[..i - 1].iter().any(|w| question.contains(w)))
+    };
+    let verb = words[(0..words.len()).find(ordered)?];
+    // A word is a part of the sentence that it was taken from.
+    Some(point[verb.as_ptr() as usize - point.as_ptr() as usize..].to_string())
+}
+
 fn wants_change(request: &str) -> bool {
-    sentences(request).into_iter().any(|s| {
-        let point = to_the_point(s);
-        let words = words(&point);
-        let question = ["how", "what", "which", "whether", "should", "could", "would", "if", "to"];
-        words.first().is_some_and(|w| REPAIRS.contains(w))
-            || words.windows(2).enumerate().any(|(i, w)| {
-                ["and", "then"].contains(&w[0]) && REPAIRS.contains(&w[1]) && !words[..i].iter().any(|w| question.contains(w))
-            })
-    })
+    sentences(request).into_iter().any(|s| order(s, REPAIRS).is_some())
 }
 
 /// Whether a request can only be answered by doing or looking at something.
@@ -283,7 +292,8 @@ pub fn needs_action(request: &str) -> bool {
 /// Ways to say that it could not be done,
 const GAVE_UP: &[&str] = &[
     "fail", "couldn't", "could not", "can't", "cannot", "unable", "not able", "denied", "refused", "not found", "doesn't exist",
-    "does not exist", "not exist", "no such", "blocked", "not allowed", "permission", "didn't work", "did not work",
+    "does not exist", "not exist", "no such", "blocked", "not allowed", "have permission", "need permission",
+    "requires permission", "root permission", "insufficient permission", "didn't work", "did not work",
 ];
 
 /// or that something else is wrong.
@@ -335,6 +345,35 @@ fn hint(p: &Proof) -> Option<&str> {
     p.out.lines().rev().find(|l| l.starts_with('[') && HINTS.iter().any(|h| l.contains(h)))
 }
 
+/// The hint in the last result that showed something. A command that deletes a file shows nothing.
+fn last_hint(proofs: &[Proof]) -> Option<&str> {
+    proofs.iter().rev().find(|p| p.ok && (p.looks || hint(p).is_some())).and_then(hint)
+}
+
+/// Whether a request is about a folder with everything below it.
+pub fn whole_tree(request: &str) -> bool {
+    let low = request.to_lowercase();
+    let all = ["tree", "recursive", "subfolder", "subdir", "sub-folder", "sub-dir", " under ", "anywhere"];
+    let not = ["not ", "n't ", "without", "only", "except", "non-"];
+    all.iter().any(|w| low.contains(w)) && !not.iter().any(|w| low.contains(w))
+}
+
+/// Whether a request is about a text no matter how it is written.
+pub fn any_case(request: &str) -> bool {
+    let low = request.to_lowercase();
+    ["insensitiv", "any case", "any-case", "ignoring case", "ignore case", "regardless of case"].iter().any(|w| low.contains(w))
+}
+
+/// The last hint, if it says that not all is shown of what the request is about.
+fn shows_less<'a>(request: &str, proofs: &'a [Proof]) -> Option<&'a str> {
+    let hint = last_hint(proofs)?;
+    let deep = ["find ", "**", " -r", " -R", "du ", "tree ", "--recursive"];
+    let went_deeper = proofs.iter().any(|p| deep.iter().any(|d| p.args.contains(d)));
+    let less = hint.contains(" leaves out ") && whole_tree(request) && !went_deeper
+        || hint.contains("grep minds capital letters.") && any_case(request);
+    less.then_some(hint)
+}
+
 const DONE_CHANGE: &[&str] = &[
     "created", "saved", "wrote", "written", "updated", "modified", "edited", "changed", "deleted", "removed", "renamed", "moved",
     "copied", "added", "replaced", "fixed", "repaired", "corrected", "installed", "appended", "sent", "uploaded", "committed",
@@ -353,7 +392,7 @@ const HEDGES: &[&str] = &[
     "standard", "known as", "normally", "often",
 ];
 
-fn sentences(text: &str) -> Vec<&str> {
+pub fn sentences(text: &str) -> Vec<&str> {
     let mut out = Vec::new();
     for line in text.lines() {
         let mut start = 0;
@@ -810,9 +849,11 @@ pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) ->
                 problems.push(Problem::HidFailure(w));
             } else if let Some(name) = p.cut.as_ref().filter(|_| p.looks) {
                 problems.push(Problem::SawPart(name.clone()));
-            } else if let Some(h) = proofs.iter().rev().find(|p| p.ok && p.looks).and_then(hint) {
+            } else if let Some(h) = last_hint(proofs) {
                 problems.push(Problem::Overlooked(h.to_string()));
             }
+        } else if let Some(h) = shows_less(request, proofs) {
+            problems.push(Problem::Overlooked(h.to_string()));
         }
     }
 
@@ -1016,11 +1057,40 @@ mod tests {
         let q = "count the lines in all php files";
         assert_eq!(check(q, "There are 0 lines in all PHP files.", &run, ""), vec![Problem::Overlooked(hint.into())]);
         assert_eq!(check(q, "I could not count them.", &run, ""), vec![]);
+        // This is no "permission denied".
+        let p = check(q, "The first part is a permission string, not a number. The count is 0.", &run, "");
+        assert_eq!(p, vec![Problem::Overlooked(hint.into())]);
         assert_eq!(check(q, "There are 0 lines in all PHP files.", &[looked("cat *.php | wc -l", "0")], ""), vec![]);
         let hint = "[ls leaves out 16 more files inside a/ (12), b/ (4)]";
         let run = [looked("ls -A", &format!(".x\na\nb\n{hint}")), ran("rm .x", "[removed 1: .x]")];
         let p = check("delete all hidden files here", "Deleted .x. There were no other hidden files.", &run, "");
         assert_eq!(p, vec![Problem::Overlooked(hint.into())]);
+        let hint =
+            "[`find . -not -path '*/*'` found nothing. Then xargs runs its command once without a name, so this is no result]";
+        let run = [ran("find . -not -path '*/*' | xargs rm -f", &format!("(no output, and no file here has changed)\n{hint}"))];
+        let p = check("delete all .txt files here", "There are no .txt files here, so nothing was deleted.", &run, "");
+        assert_eq!(p, vec![Problem::Overlooked(hint.into())]);
+        // The top is not the whole tree.
+        let hint = "[ls leaves out 16 more files inside a/ (12), b/ (4)]";
+        let run = [looked("ls -lt", &format!("a\nb\n-rw-r--r-- 0 Jan 31 2023 old.txt\n{hint}"))];
+        let answer = "The oldest file is old.txt.";
+        assert_eq!(
+            check("find the oldest file in this directory tree", answer, &run, ""),
+            vec![Problem::Overlooked(hint.into())]
+        );
+        assert_eq!(check("find the oldest file here", answer, &run, ""), vec![]);
+        let run = [run[0].clone(), ran("rm old.txt", "[removed 1: old.txt]")];
+        let p = check("delete all .txt files under this folder", "All .txt files are deleted.", &run, "");
+        assert_eq!(p, vec![Problem::Overlooked(hint.into())]);
+        let run = [run[0].clone()];
+        assert_eq!(check("find the oldest file here, not in subfolders", answer, &run, ""), vec![]);
+        let run = [looked("find . -type f -printf '%T@ %p\\n' | sort -n | head -1", "1 ./old.txt"), run[0].clone()];
+        assert_eq!(check("find the oldest file in this directory tree", answer, &run, ""), vec![]);
+        let hint = "[grep minds capital letters. With -i it also finds: 2:hello]";
+        let run = [looked("grep -n Hello a.txt", &format!("1:Hello!\n{hint}"))];
+        let p = check("find Hello in a.txt, in any case", "Line 1 has it: Hello!", &run, "");
+        assert_eq!(p, vec![Problem::Overlooked(hint.into())]);
+        assert_eq!(check("find Hello in a.txt", "Line 1 has it: Hello!", &run, ""), vec![]);
     }
 
     #[test]

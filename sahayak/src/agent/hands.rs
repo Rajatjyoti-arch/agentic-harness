@@ -5,7 +5,7 @@ use crate::exec::{End, Fence, Job};
 use crate::keep::Before;
 use crate::policy::{self, Mode, Risk, Setting, Verdict};
 use crate::receipts::hide_secrets;
-use crate::text::{one_line, page};
+use crate::text::{bare, one_line, page};
 use crate::ui::Answer;
 use crate::verify::SAID_NO;
 use crate::{files, repair, scan, web};
@@ -35,7 +35,57 @@ impl From<Result<String, String>> for Did {
     }
 }
 
+/// With one of these words, a request is about what is in the files that it names.
+const READS: &[&str] = &[
+    "read", "finish", "complete", "implement", "fix", "correct", "explain", "summarise", "summarize", "review", "translate",
+    "proofread", "compare", "edit", "change", "update", "set", "rewrite", "refactor", "improve",
+];
+/// There is a tool for these, and small models calculate badly.
+const DATA: &[&str] = &["csv", "tsv", "log", "jsonl"];
+
 impl Agent {
+    /// What the model would do first in any case, so it needn't be asked: read the small files that the
+    /// request names, and those with the tests. It then also knows what is in a file that it replaces.
+    pub(super) fn first_steps(&self, request: &str) -> Vec<Call> {
+        let words: Vec<String> = request.split_whitespace().map(|w| bare(w).to_string()).collect();
+        let step = |name: &str, args| Call { id: String::new(), name: name.into(), args };
+        let experiment = std::env::var("SAHAYAK_TRY").unwrap_or_default();
+        let mut steps = vec![];
+        if words.iter().any(|w| READS.contains(&w.to_lowercase().as_str())) && experiment.contains("files") {
+            let tests = verify::test_command(request).unwrap_or_default();
+            let modules = tests.split(' ').map(|m| m.replace('.', "/") + ".py");
+            let (mut room, mut seen) = (self.llm.ep.ctx * 3 / 4, HashSet::new());
+            for name in words.iter().cloned().chain(modules) {
+                let path = files::resolve(&self.cwd, &name);
+                let Ok(size) = path.metadata().map(|m| if m.is_file() { m.len() as usize } else { usize::MAX }) else { continue };
+                let data = path.extension().is_some_and(|e| DATA.contains(&&*e.to_string_lossy()));
+                let fits = size > 0 && size < 50_000 && size.min(self.budget()) <= room;
+                if fits
+                    && !data
+                    && self.rule(false, |r| r.read_file(&path)) == Verdict::Allow
+                    && std::fs::read_to_string(&path).is_ok()
+                    && seen.insert(path)
+                {
+                    room -= size.min(self.budget());
+                    steps.push(step("read", json!({"path": name})));
+                }
+            }
+        }
+        if steps.is_empty() && experiment.contains("tree") {
+            let named: Vec<&String> = words.iter().filter(|w| w.contains('/') && files::resolve(&self.cwd, w).is_dir()).collect();
+            let about = ["file", "files", "folder", "folders", "directory", "directories"];
+            let folder = match named[..] {
+                [one] => one.as_str(),
+                [] if words.iter().any(|w| about.contains(&w.to_lowercase().as_str())) => ".",
+                _ => return steps,
+            };
+            if files::walk(&files::resolve(&self.cwd, folder), 60, Duration::from_millis(300)).is_some() {
+                steps.push(step("run", json!({"command": format!("find {folder}")})));
+            }
+        }
+        steps
+    }
+
     /// Runs the calls of one reply in order. False if one of them failed.
     pub(super) async fn calls(&mut self, text: String, mut calls: Vec<Call>, run: &mut Run) -> bool {
         calls.truncate(8);
@@ -123,6 +173,13 @@ impl Agent {
             // This is no result, or the address would count as found the next time.
             return (why, 0);
         }
+        if matches!(name, "write" | "edit")
+            && let Some(path) = args["path"].as_str().map(|p| files::resolve(&self.cwd, p))
+            && !run.wrote.iter().any(|(w, _)| *w == path)
+        {
+            let broken = files::broken(&path).is_some();
+            run.wrote.push((path, broken));
+        }
         let (begin, tainted) = (Instant::now(), self.tainted);
         let did = self.perform(name, &args, &detail, &run.request).await;
         let ms = if did.ms > 0 { did.ms } else { begin.elapsed().as_millis() as u64 };
@@ -199,6 +256,7 @@ impl Agent {
             text = "(done, no output)".into();
         }
         if test {
+            run.same_failures = failures.is_some() && failures == run.failures;
             run.failures = failures;
         }
         run.done.push((name.to_string(), args, tainted));
@@ -518,22 +576,33 @@ impl Agent {
             if !hit.is_empty() && self.undo.steps() > steps {
                 let back = self.undo.pop().unwrap_or_default();
                 let lost: Vec<&str> = back.lines().filter(|l| l.starts_with("couldn't")).collect();
+                let how = if command.contains("find ") && hit.contains(['/', '\\']) && !command.contains("-maxdepth") {
+                    " To stay out of subfolders, find needs -maxdepth 1."
+                } else {
+                    ""
+                };
                 return Did {
                     ms: out.ms,
                     ..failed(format!(
-                        "Taken back, so nothing is changed now: this removed or changed {hit}, which the user wants left alone. Do it again without that.{}",
+                        "Taken back, so nothing is changed now: this removed or changed {hit}, which the user wants left alone. Do it again without that.{how}{}",
                         lost.iter().map(|l| format!("\n{l}")).collect::<String>()
                     ))
                 };
             }
             same = changes.is_empty();
+            let broken: String = touched.iter().take(3).map(|p| files::syntax(p)).collect();
             // "No output" alone would tell the model nothing about a pattern that fits no file.
             let nothing = ok && text.trim().is_empty() && changes.is_empty();
             text = [text.trim_end(), if nothing { "(no output, and no file here has changed)" } else { &changes }].join("\n");
-            text = text.trim().to_string();
+            text = text.trim().to_string() + &broken;
         }
         if ok && same {
             text.push_str(&self.hints(command, &result, out.nothing, out.ms).await);
+        } else if ok
+            && verify::whole_tree(&self.last_request)
+            && let Some(more) = self.left_out(command)
+        {
+            text.push_str(&format!("\n{more}"));
         }
         if alone {
             text.push_str("\n[the sandbox hides all other programs. To see them, list them in a command that does nothing else]");
@@ -569,9 +638,7 @@ impl Agent {
                 break;
             }
         }
-        let low = self.last_request.to_lowercase();
-        let any_case = ["insensitiv", "any case", "any-case", "ignoring case", "ignore case", "regardless of case"];
-        if (nothing || any_case.iter().any(|w| low.contains(w)))
+        if (nothing || verify::any_case(&self.last_request))
             && ms < 1000
             && let Some(other) = policy::ignoring_case(command)
         {
@@ -584,16 +651,20 @@ impl Agent {
                 hints.push(format!("[grep minds capital letters. With -i it also finds: {}]", one_line(such, 200)));
             }
         }
+        hints.extend(self.left_out(command));
+        hints.iter().map(|h| format!("\n{h}")).collect()
+    }
+
+    /// What there is in subfolders that a command doesn't see.
+    fn left_out(&self, command: &str) -> Option<String> {
         let mut at = self.cwd.clone();
-        for words in policy::parts(command) {
+        policy::parts(command).iter().find_map(|words| {
             if words.first().is_some_and(|w| w == "cd") {
                 at = files::resolve(&at, words.get(1).map_or("~", String::as_str));
-            } else if let Some(more) = files::left_out(&at, &words) {
-                hints.push(more);
-                break;
+                return None;
             }
-        }
-        hints.iter().map(|h| format!("\n{h}")).collect()
+            files::left_out(&at, words)
+        })
     }
 
     /// Which part of a pipeline let nothing through, and what it got. Small models take an empty
@@ -605,11 +676,17 @@ impl Agent {
             if !out.nothing && out.ok() {
                 let filter = policy::cuts(&after).pop().map_or(after, |(first, _)| first);
                 let lines: Vec<&str> = out.text.lines().filter(|l| !l.trim().is_empty()).collect();
-                let such = one_line(lines[0], 200);
+                let such = match one_line(&lines.join(" | "), 700) {
+                    all if lines.len() < 7 && !all.ends_with('…') => format!(": {all}"),
+                    _ => {
+                        // "total 40" on top of `ls -l` is no example.
+                        let some = [1, lines.len() / 2, lines.len() - 1].map(|i| one_line(lines[i], 200));
+                        format!(", such as: {}", some.join(" | "))
+                    }
+                };
                 // It counts line ends, and the only line may have none.
                 let counts = filter.starts_with("wc");
-                return (!counts)
-                    .then(|| format!("[`{filter}` let nothing through. It got {} line(s), such as: {such}]", lines.len()));
+                return (!counts).then(|| format!("[`{filter}` let nothing through. It got {} line(s){such}]", lines.len()));
             }
         }
         None

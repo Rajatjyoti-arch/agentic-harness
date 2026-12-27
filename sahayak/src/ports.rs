@@ -6,9 +6,9 @@ use std::io::ErrorKind;
 use std::time::Duration;
 use tokio::net::TcpStream;
 
-/// The usual limit on open files is 1024.
-const AT_ONCE: usize = 500;
-/// Windows tries a closed port for two seconds before it says so.
+/// The usual limit on open files is 1024. Windows has none, but tries a closed port for two seconds
+/// before it says so.
+const AT_ONCE: usize = if cfg!(windows) { 4000 } else { 500 };
 const WAIT: Duration = Duration::from_millis(if cfg!(windows) { 3000 } else { 1000 });
 
 /// Above 1024, but often in use. If none of these and none below answers, the rest won't either.
@@ -20,7 +20,9 @@ const COMMON: &[u16] = &[
 pub async fn scan(target: &str, ports: &str) -> Result<String, String> {
     let ports = parse(ports)?;
     let host = if target.contains('/') && !target.contains("://") { String::new() } else { crate::web::host(target) };
-    let found = tokio::net::lookup_host((host.as_str(), 0)).await.ok().and_then(|mut all| all.next());
+    // Windows takes an empty name for this computer.
+    let found = tokio::net::lookup_host((host.as_str(), 0)).await.ok().filter(|_| !host.is_empty());
+    let found = found.and_then(|mut all| all.next());
     let ip = found.ok_or(format!("can't find a computer called \"{target}\". Give one name or address, not a network"))?.ip();
     let try_one = |port: u16| async move {
         match tokio::time::timeout(WAIT, TcpStream::connect((ip, port))).await {

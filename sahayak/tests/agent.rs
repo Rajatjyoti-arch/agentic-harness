@@ -311,6 +311,28 @@ fn a_long_task_fits_into_a_small_window_and_keeps_its_goal() {
 }
 
 #[test]
+fn old_versions_of_a_file_make_room_for_the_new_one() {
+    on(async {
+        let version =
+            |i: u32| call("write", json!({"path": "a.txt", "content": format!("version{i} {}", numbers(i * 1000, 300))}));
+        let mut script = vec![call("read", json!({"path": "goal.md"}))];
+        script.extend((1..=12).map(version));
+        script.push(say("Written."));
+        let w = World::new(Mode::Auto, 4000, script).await.with(&[("goal.md", "Write twelve versions.")]);
+        w.agent().turn("write a.txt the way goal.md wants it").await.unwrap();
+        // The server never has to read the beginning again.
+        let begin = w.msgs(2)[..4].to_vec();
+        assert!(begin[3]["content"].as_str().unwrap().contains("twelve versions"));
+        for n in 2..w.prompts() {
+            let m = w.msgs(n);
+            assert_eq!(m[..4], begin, "prompt {n}");
+            let all = Value::from(m).to_string();
+            assert!(all.contains(&format!("version{} ", n - 1)) && all.matches("version").count() < 5, "prompt {n}: {all}");
+        }
+    });
+}
+
+#[test]
 fn a_model_that_goes_in_circles_is_stopped() {
     on(async {
         let w = World::new(Mode::Ask, 8192, vec![run("ls")]).await.with(&[("only.txt", "")]);
@@ -455,6 +477,7 @@ fn what_the_user_wants_to_keep_comes_back_at_once() {
 }
 
 #[test]
+#[cfg(unix)] // for its commands
 fn says_why_there_is_nothing_and_what_was_left_out() {
     on(async {
         let files = [("a.php", "1"), ("sub/b.php", "2")];
@@ -463,12 +486,13 @@ fn says_why_there_is_nothing_and_what_was_left_out() {
         let t = w.agent().turn("how many .php files are in this folder?").await.unwrap();
         assert!(clean(&t), "{:?}", t.problems);
         let first = w.msgs(1).last().unwrap()["content"].as_str().unwrap().to_string();
-        assert!(first.starts_with("0\n[`grep '^[0-9]'` let nothing through. It got 1 line(s), such as: -rw"), "{first}");
+        assert!(first.starts_with("0\n[`grep '^[0-9]'` let nothing through. It got 1 line(s): -rw"), "{first}");
         assert!(w.last().ends_with("a.php\n[*.php leaves out 1 more with such a name: sub/b.php]"), "{}", w.last());
     });
 }
 
 #[test]
+#[cfg(unix)] // for its commands
 fn explains_what_a_result_does_not_show() {
     on(async {
         let files = [("a.log", "Error: disk\nok"), ("sub/b.log", "ok")];
@@ -491,6 +515,7 @@ fn explains_what_a_result_does_not_show() {
 }
 
 #[test]
+#[cfg(unix)] // for its commands
 fn steps_that_were_only_announced_get_done() {
     on(async {
         let files = [("a.php", "1\n"), ("b.php", "2\n")];
@@ -522,6 +547,30 @@ fn steps_that_were_only_announced_get_done() {
 }
 
 #[test]
+fn a_broken_file_is_not_finished() {
+    on(async {
+        let files = [("a.json", "{\n  \"tags\": [\"a\",],\n  \"debug\": false\n")];
+        let edit = |old: &str, new: &str| call("edit", json!({"path": "a.json", "old": old, "new": new}));
+        let (first, second) = (edit("[\"a\",]", "[\"a\"]"), edit("false\n", "false\n}\n"));
+        let script = vec![first, say("I repaired a.json. It is valid now."), second, say("I repaired a.json.")];
+        let w = World::new(Mode::Auto, 8192, script).await.with(&files);
+        let t = w.agent().turn("Repair a.json without changing any value.").await.unwrap();
+        assert!(clean(&t) && t.corrected && t.calls == 4, "{} {:?}", t.calls, t.problems);
+        let told = w.msgs(2).last().unwrap().to_string();
+        assert!(told.contains("a.json: not valid JSON: this is missing at its end: }"), "{told}");
+        // It was broken before, and nobody asked for that.
+        let script = vec![edit("false", "true"), say("I set debug to true in a.json.")];
+        let w = World::new(Mode::Auto, 8192, script).await.with(&files);
+        assert!(clean(&w.agent().turn("set debug to true in a.json").await.unwrap()));
+        // It is said each time, and in the end to the user.
+        let script = vec![edit("[\"a\",]", "[\"a\"]"), say("I repaired a.json."), say("I repaired a.json.")];
+        let w = World::new(Mode::Auto, 8192, script).await.with(&files);
+        let t = w.agent().turn("Repair a.json").await.unwrap();
+        assert!(matches!(t.problems[..], [Problem::Broken(_)]), "{:?}", t.problems);
+    });
+}
+
+#[test]
 fn tests_run_by_themselves_until_they_pass() {
     on(async {
         if sys::which("python3").is_none() || !exec::sandbox_available() {
@@ -549,6 +598,13 @@ fn tests_run_by_themselves_until_they_pass() {
             "{}",
             w.last()
         );
+        // Code that is only shown gets saved, and then the tests run.
+        let shown = "Here is one.py:\n\n```python\ndef one():\n    return 1\n```\n\nThe tests should pass now.";
+        let script = vec![call("read", json!({"path": "one.py"})), say(shown), say("one.py is finished, and its tests pass.")];
+        let w = World::new(Mode::Auto, 8192, script).await.with(&files);
+        let t = w.agent().turn(ask).await.unwrap();
+        assert!(clean(&t) && t.calls == 3 && w.last().contains("ran by itself:"), "{:?} {}", t.problems, w.last());
+        assert_eq!(std::fs::read_to_string(w.dir.join("one.py")).unwrap(), "def one():\n    return 1\n");
         // Somebody who can be asked is not asked after every change.
         let w = World::new(Mode::Ask, 8192, vec![write(1), say("one.py is finished.")]).await.with(&files);
         assert!(!w.agent().turn(ask).await.unwrap().problems.is_empty() && !w.last().contains("by itself"));

@@ -106,6 +106,8 @@ Each of these answers a failure that was seen with a 4B model:
 - A file that arrives as one long line with `\n` in it gets its line breaks. A file with a syntax error
   (Python, JSON, shell, JavaScript) is saved, but the result says where the error is. If functions that
   were in it are gone, they are named.
+- A file that is only shown in the answer, although the user named it and wants it made or changed, is
+  saved as if `write` had been called. Not if that would lose anything that the file defines now.
 - Failed Python tests: the code of the first three and what went wrong, instead of a hundred lines of
   frames. "The same failures as before" if a change made no difference.
 - A text to replace that occurs more than once: a whole word wins over a part of one, otherwise the
@@ -134,10 +136,12 @@ is one). Their thinking is shown as progress, and the user is told which model a
 ### Memory (`agent/memory.rs`, `llm.rs`)
 
 Ollama silently drops the oldest messages when a prompt is too long. Sahayak tells it not to
-(`truncate: false`, `shift: false`) and makes room itself. At 5/6 of the window it shrinks the
-conversation to 2/5 in one step, since every change empties the server's cache: old exchanges and
-finished steps become one line each, with the number of the receipt that has the rest. The last
-request always stays. No model call is spent on it.
+(`truncate: false`, `shift: false`) and makes room itself at 5/6 of the window. First goes what a later
+step has made worthless: old versions of a file with the tests that failed, commands that ran again,
+answers that were sent back. What comes before them stays as it is, so the server needn't read it again.
+If that isn't enough, the conversation shrinks to 2/5 in one step: old exchanges and finished steps
+become one line each, with the number of the receipt that has the rest. The last request always stays.
+No model call is spent on any of it.
 
 ### Receipts and the check (`receipts.rs`, `verify.rs`)
 
@@ -155,9 +159,10 @@ recomputed. If a result shows something very similar, the model is told what: it
 copies long things. The model gets one chance to fix it. After that the answer is shown with the problem
 stated underneath, and `-p` exits with code 3.
 
-Two problems get up to five chances, as long as something is done in between: tests that fail or didn't
-run after the last change, and a step that was only announced. "There is none" although the result has a
-hint that there may be some (see above) is sent back once, and accepted if it stays.
+Some problems get up to five chances, as long as something is done in between: tests that fail or didn't
+run after the last change, a file with a syntax error, and a step that was only announced. An answer
+that passes over a hint in the result (see above) is sent back once and accepted if it stays: "there is
+none", or anything that was only looked for at the top of a folder although the request is about all of it.
 
 It prefers missing a problem over a false alarm, because warnings that cry wolf get ignored. It
 understands English only.

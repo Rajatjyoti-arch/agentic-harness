@@ -65,8 +65,12 @@ pub fn digest(out: &str, cwd: &Path) -> Option<String> {
         let names: Vec<&str> = all[FULL..].iter().map(|f| f.name.as_str()).collect();
         text.push_str(&format!("These fail too: {}\n\n", one_line(&names.join(", "), 400)));
     }
-    let ran = out.lines().rev().find(|l| l.starts_with("Ran ")).unwrap_or("");
-    Some(format!("{text}{} failed. {ran}", all.len()).trim_end().to_string())
+    // Without the time it took and addresses in memory, the same failures give the same text.
+    let ran = out.lines().rev().find_map(|l| l.strip_prefix("Ran ")?.split(' ').next()).unwrap_or("1");
+    let mut parts = text.split(" at 0x");
+    let mut same = parts.next().unwrap_or("").to_string();
+    parts.for_each(|p| same.push_str(p.trim_start_matches(|c: char| c.is_ascii_hexdigit())));
+    Some(format!("{same}{} of {ran} failed.", all.len()))
 }
 
 /// The file and line in `  File "/a/b.py", line 3, in f`.
@@ -108,9 +112,9 @@ mod tests {
         std::fs::write(dir.join("m.py"), "class Matrix:\n    def row(self, i):\n        return self.rows[i]\n").unwrap();
         let d = dir.display();
         let out = format!(
-            "FE\n======\nFAIL: test_c (m_test.T.test_c)\n------\nTraceback (most recent call last):\n  File \"{d}/m_test.py\", line 12, in test_c\n    self.assertEqual(f(1), 2)\n    ~~~^^^\nAssertionError: 1 != 2\n\n======\nERROR: test_b (m_test.T.test_b) [case 1] (s='1')\n------\nTraceback (most recent call last):\n  File \"/usr/lib/python3.13/unittest/case.py\", line 58, in run\n    x\n  File \"{d}/m_test.py\", line 6, in test_b\n    self.assertEqual(\n    ~~~^^^\n  File \"{d}/m.py\", line 3, in row\n    return self.rows[i]\n           ~~~~~~~~~^^^\nIndexError: list index out of range\n\n------\nRan 5 tests in 0.002s\n\nFAILED (failures=1, errors=1)\n"
+            "FE\n======\nFAIL: test_c (m_test.T.test_c)\n------\nTraceback (most recent call last):\n  File \"{d}/m_test.py\", line 12, in test_c\n    self.assertEqual(f(1), 2)\n    ~~~^^^\nAssertionError: <m.X object at 0x7f12> != 2\n\n======\nERROR: test_b (m_test.T.test_b) [case 1] (s='1')\n------\nTraceback (most recent call last):\n  File \"/usr/lib/python3.13/unittest/case.py\", line 58, in run\n    x\n  File \"{d}/m_test.py\", line 6, in test_b\n    self.assertEqual(\n    ~~~^^^\n  File \"{d}/m.py\", line 3, in row\n    return self.rows[i]\n           ~~~~~~~~~^^^\nIndexError: list index out of range\n\n------\nRan 5 tests in 0.002s\n\nFAILED (failures=1, errors=1)\n"
         );
-        let want = "test_b [case 1] (s='1') fails:\n    m = Matrix(\"1 2\\n3 4\")\n    self.assertEqual(\n        m.row(2),\n        [3, 4],\n    )\nm.py line 3: return self.rows[i]\nIndexError: list index out of range\n\ntest_c fails:\n    self.assertEqual(f(1), 2)\nAssertionError: 1 != 2\n\n2 failed. Ran 5 tests in 0.002s";
+        let want = "test_b [case 1] (s='1') fails:\n    m = Matrix(\"1 2\\n3 4\")\n    self.assertEqual(\n        m.row(2),\n        [3, 4],\n    )\nm.py line 3: return self.rows[i]\nIndexError: list index out of range\n\ntest_c fails:\n    self.assertEqual(f(1), 2)\nAssertionError: <m.X object> != 2\n\n2 of 5 failed.";
         assert_eq!(digest(&out, &dir).as_deref(), Some(want));
         // An error before any test can run.
         std::fs::write(dir.join("m.py"), "def f(:\n").unwrap();
@@ -118,7 +122,7 @@ mod tests {
             "Traceback (most recent call last):\n  File \"{d}/m_test.py\", line 1, in <module>\n    import unittest\n  File \"{d}/m.py\", line 1\n    def f(:\n          ^\nSyntaxError: invalid syntax\n"
         );
         assert!(
-            digest(&out, &dir).unwrap().ends_with("m.py line 1: def f(:\nSyntaxError: invalid syntax\n\n1 failed."),
+            digest(&out, &dir).unwrap().ends_with("m.py line 1: def f(:\nSyntaxError: invalid syntax\n\n1 of 1 failed."),
             "{:?}",
             digest(&out, &dir)
         );

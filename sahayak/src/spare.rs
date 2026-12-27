@@ -196,7 +196,7 @@ mod tests {
             spared(request, &here)
                 .hit(&here, &paths)
                 .into_iter()
-                .map(|p| p.strip_prefix(&here).unwrap().display().to_string())
+                .map(|p| p.strip_prefix(&here).unwrap().display().to_string().replace('\\', "/"))
                 .collect::<Vec<_>>()
         };
         let all = ["a.txt", "a.log", "sub/b.txt", "raw/c.log"];

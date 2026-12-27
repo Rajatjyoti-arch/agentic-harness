@@ -54,6 +54,8 @@ pub struct Ask<'a> {
     pub names: &'a [String],
     pub think: bool,
     pub max_tokens: usize,
+    /// It did the same thing again, so it should try something else now.
+    pub stuck: bool,
 }
 
 /// What the user can be shown while the model works.
@@ -263,6 +265,7 @@ impl Llm {
             msgs.push(json!({"role": "assistant", "content": "", "thinking": format!("\n{thought}\n")}));
         }
         let mut body = json!({"model": self.ep.model, "messages": msgs, "stream": true});
+        let temperature = if ask.stuck { 0.8 } else { 0.2 };
         if !plain && !ask.tools.is_empty() {
             body["tools"] = ask.tools.iter().map(ToolDef::to_json).collect();
         }
@@ -275,7 +278,7 @@ impl Llm {
                 body["options"] = json!({
                     "num_ctx": self.ep.ctx,
                     "num_predict": ask.max_tokens,
-                    "temperature": 0.2,
+                    "temperature": temperature,
                 });
                 if let Part::Thought = part {
                     body["options"]["num_predict"] = json!(ask.max_tokens.min(THOUGHT));
@@ -291,7 +294,7 @@ impl Llm {
                 let limit = if self.ep.url.contains("api.openai.com") {
                     "max_completion_tokens"
                 } else {
-                    body["temperature"] = json!(0.2);
+                    body["temperature"] = json!(temperature);
                     "max_tokens"
                 };
                 body[limit] = json!(ask.max_tokens);
@@ -483,7 +486,7 @@ impl Llm {
 
     /// Asks Ollama to load the model and the fixed prompt now, so the first question is quick.
     pub async fn warm(&self, msgs: &[Msg], tools: &[ToolDef], cancel: &Cancel) -> Option<Stats> {
-        let ask = Ask { msgs, tools, names: &[], think: false, max_tokens: 1 };
+        let ask = Ask { msgs, tools, names: &[], think: false, max_tokens: 1, stuck: false };
         self.chat(&ask, cancel, &|_| {}).await.ok().map(|r| r.stats)
     }
 }
@@ -787,7 +790,7 @@ mod tests {
         };
         let llm = Llm::new(Endpoint { url, model: "m".into(), api: Api::Ollama, key_env: None, ctx: 8192, parallel: 1 });
         let msgs = [Msg::User { text: "How many?".into(), skip: 0 }];
-        let ask = Ask { msgs: &msgs, tools: &[], names: &[], think: false, max_tokens: 900 };
+        let ask = Ask { msgs: &msgs, tools: &[], names: &[], think: false, max_tokens: 900, stuck: false };
         let cancel = Cancel::default();
         let (seen, r) = tokio::join!(server, llm.chat(&ask, &cancel, &|_| {}));
         let r = r.unwrap();

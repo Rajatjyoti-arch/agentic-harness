@@ -211,8 +211,12 @@ struct Run {
     refused: Vec<String>,
     /// The command that the request names for its tests, as long as it doesn't take too long.
     tests: Option<String>,
+    /// Files that were written, and whether they were broken before.
+    wrote: Vec<(PathBuf, bool)>,
     /// What failed when tests last ran.
     failures: Option<String>,
+    /// The last change made no difference to that.
+    same_failures: bool,
 }
 
 /// An earlier run of the same call.
@@ -365,6 +369,9 @@ impl Agent {
                 }
             }
         }
+        for step in if t.replayed { vec![] } else { self.first_steps(request) } {
+            self.calls(String::new(), vec![step], &mut run).await;
+        }
         let result = self.work(&mut run, &mut t).await;
         // A browser takes hundreds of megabytes that the model may need more.
         if crate::sys::ram().1 < 1_500_000_000 {
@@ -411,7 +418,8 @@ impl Agent {
                     "[automatic] Stop calling tools now. Say what you found, and what is still open.".into(),
                 ));
             }
-            let r = match self.ask(t).await {
+            let stuck = run.repeats > 0 || run.same_failures;
+            let r = match self.ask(t, stuck && std::env::var("SAHAYAK_TRY").is_ok_and(|e| e.contains("heat"))).await {
                 Err(LlmError::BadCall(why)) if unreadable < 2 => {
                     unreadable += 1;
                     self.push(Msg::automatic(format!(
@@ -449,20 +457,31 @@ impl Agent {
                 continue;
             }
             let mut problems = verify::check(&run.request, &r.text, &run.proofs, &run.background);
+            problems.extend(self.broken(run));
+            let undone =
+                |p: &Problem| matches!(p, Problem::OnlyLooked | Problem::NotTested | Problem::TestsFail(_) | Problem::Broken(_));
+            if (run.changes == 0 || problems.iter().any(undone))
+                && !(closing || r.cut)
+                && let Some((path, content, rest)) = crate::repair::shown_file(&run.request, &r.text, &self.cwd)
+            {
+                let args = json!({"path": path, "content": content});
+                self.calls(rest, vec![Call { id: String::new(), name: "write".into(), args }], run).await;
+                continue;
+            }
             if sent_back > 0 || closing {
                 // It has been told, and may be right.
                 problems.retain(|p| !matches!(p, Problem::Overlooked(_)));
             }
             // Code seldom works at once, and many steps can be announced one by one. As long as
             // something is done about it, there are more chances.
-            let tests = problems.iter().any(|p| matches!(p, Problem::NotTested | Problem::TestsFail(_)));
+            let unfinished = problems.iter().any(undone);
             let plan = matches!(problems[..], [Problem::OnlyAnnounced(_)]);
             let now = (run.changes, run.proofs.len());
-            let more = sent_back == 0 || sent_back < 5 && (tests && now.0 > then.0 || plan && now.1 > then.1);
+            let more = sent_back == 0 || sent_back < 5 && (unfinished && now.0 > then.0 || plan && now.1 > then.1);
             if problems.is_empty() || closing || !more {
                 // The second try can be worse than the first.
                 let (mut text, problems) = match first_try {
-                    Some((text, p)) if p.len() < problems.len() && !tests => (text, p),
+                    Some((text, p)) if p.len() < problems.len() && !unfinished => (text, p),
                     _ => (r.text, problems),
                 };
                 if r.cut {
@@ -480,7 +499,10 @@ impl Agent {
             }
             t.corrected = true;
             self.ui.warn(&format!("check: {} Asking the model to fix it.", problems[0].to_user()));
-            let fix: Vec<String> = problems.iter().map(Problem::to_model).collect();
+            let mut fix: Vec<String> = problems.iter().map(Problem::to_model).collect();
+            if unfinished && r.text.contains("```") {
+                fix.push("What you only show in an answer is not saved. Call write or edit.".into());
+            }
             self.push(Msg::Assistant { text: r.text.clone(), calls: vec![] });
             self.push(Msg::automatic(format!("[automatic check] {}", fix.join(" "))));
             first_try = Some((r.text, problems));
@@ -488,7 +510,17 @@ impl Agent {
         }
     }
 
-    async fn ask(&mut self, t: &mut Turn) -> Result<Reply, LlmError> {
+    /// A file from this turn that has a syntax error, unless it had one before and nobody minds.
+    fn broken(&self, run: &Run) -> Option<Problem> {
+        let low = run.request.to_lowercase();
+        let mend = ["repair", "fix", "correct", "valid", "syntax", "broken"].iter().any(|w| low.contains(w));
+        run.wrote.iter().filter(|(_, before)| mend || !before).find_map(|(path, _)| {
+            let why = crate::files::broken(path)?;
+            Some(Problem::Broken(format!("{}: {}", path.file_name()?.display(), crate::text::one_line(&why, 300))))
+        })
+    }
+
+    async fn ask(&mut self, t: &mut Turn, stuck: bool) -> Result<Reply, LlmError> {
         let (mut think, max_tokens) = {
             let c = self.shared.cfg.borrow();
             (c.think, c.max_tokens)
@@ -508,7 +540,7 @@ impl Agent {
             let mut state = State::load(&self.shared.home);
             let rate = state.speed.get(&self.llm.ep.model).map_or(0.0, |s| s.read);
             self.ui.start_reply();
-            let ask = Ask { msgs: &self.msgs, tools: &self.tools, names: &self.names, think, max_tokens };
+            let ask = Ask { msgs: &self.msgs, tools: &self.tools, names: &self.names, think, max_tokens, stuck };
             match self.llm.chat(&ask, &self.shared.cancel, &|l| self.ui.live(l, new, rate)).await {
                 Ok(r) => {
                     let guess = self.size() as f64 / self.scale;
