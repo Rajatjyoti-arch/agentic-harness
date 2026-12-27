@@ -11,6 +11,16 @@ type Line = (&'static [&'static str], &'static str, &'static str);
 
 const ALL: &[Line] = &[
     (
+        &["differ", "differs", "differing", "difference", "differences"],
+        "diff TWO | grep -c '^[<>]'COUNTS",
+        "how many lines are only in one of them, so a changed line counts twice",
+    ),
+    (
+        &["differ", "differs", "differing", "difference", "differences", "different", "compare", "changed"],
+        "diff TWO",
+        "< is only in the first one, > only in the second",
+    ),
+    (
         &["in each folder", "in every folder", "in each directory", "in every directory", "in all folders", "in all directories"],
         "find FOLDERGIT -type dCALLED -exec touch {}/FILE \\;MAKES",
         "does something in each folder, here it makes an empty file",
@@ -94,11 +104,7 @@ const ALL: &[Line] = &[
         "find FOLDERGIT -type f -name '*.*' | sed 's/.*\\.//' | sort | uniq -c",
         "how often there is each extension",
     ),
-    (
-        &["differ", "differs", "differing", "difference", "differences"],
-        "diff TWO",
-        "< is only in the first one, > only in the second; | grep -c '^[<>]' counts these lines",
-    ),
+    (&["most space"], "du -ah FOLDER | sort -rh | head", "size of each folder and file, the biggest first"),
     (&["space", "disk"], "du -sh FOLDER; df -h FOLDER", "how much space it takes, and how full its disk is"),
     (&["average", "mean", "percent", "percentage", "divided", "ratio"], verify::CALCULATE, "calculates"),
 ];
@@ -406,8 +412,11 @@ mod tests {
         ] {
             assert_eq!(fit(other, Some("."), false), "", "{other}");
         }
-        let diff = fit("How many lines differ between a.txt and sub/b.txt?", Some("."), false);
-        assert!(diff.contains("\ndiff a.txt sub/b.txt   ("), "{diff}");
+        // What a small model sees, it runs: a count would be no answer to "what is different?".
+        let diff = |request: &str| fit(request, Some("."), false).lines().nth(1).unwrap_or("").to_string();
+        assert!(diff("How many lines differ between a.txt and sub/b.txt?").starts_with("diff a.txt sub/b.txt | grep -c "));
+        assert!(diff("What are the differences between a.txt and sub/b.txt?").starts_with("diff a.txt sub/b.txt   ("));
+        assert!(diff("What takes up the most space here?").starts_with("du -ah . | sort -rh | head   ("));
         assert!(
             fit("make an empty file \"x.txt\" in every folder", Some("."), true)
                 .contains("find . ! -path '*/.git/*' ! -name .git -type d -exec touch {}/x.txt \\;")

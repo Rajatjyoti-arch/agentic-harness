@@ -83,9 +83,9 @@ Everything else sits on the **shelf**: the browser, `delegate`, `table` (sums, c
 a CSV file, since small models get `awk` wrong), `scan_ports` (so that it needs neither nmap nor
 root), every MCP tool and every skill. If the request names an MCP server, only that one is offered. For
 each request the harness compares words and describes the few that fit in one line each, inside the
-user's message. If none fits, only their names are given, once. Folder, date, the user's notes and
-`AGENTS.md` also go into the first user message, never into the system prompt. So the prefix never
-changes and is read once.
+user's message. If none fits, only their names are given, once. Folder, date, the name of the system (or a small
+model tries `apt` on Arch), the user's notes and `AGENTS.md` also go into the first user message, never into the
+system prompt. So the prefix never changes and is read once.
 
 There is one exception. Ollama drops a call of a tool that it wasn't told about, and hands on an empty reply.
 When that happens, the described tools are declared like the core ones and the model is asked again. Tools stand
@@ -145,7 +145,9 @@ Each of these answers a failure that was seen with a 4B model:
 - Long paths: below the current folder only the rest of the name is kept in the conversation, because the
   model copies it from there. One that differs from the current folder by a slip is corrected, unless
   the user or a result has spoken of that other folder.
-- `sudo` in front of a command that doesn't need it, with nobody there to say yes: "try it without".
+- `sudo` in front of a command that doesn't need it, with nobody there to say yes: "try it without". In front of a
+  package manager and others that do need it: "tell the user to run this command".
+- `mv *.jpg *.jpeg pics` where there is no .jpeg file: if the rest was done, that is no failure.
 - `find` and `ls` show names with a blank in quotes, because a 4B model took `./photo 5.jpeg` for a file in the
   folder `photo`. If `xargs` or `for f in $(...)` takes one for two files, it gets the real name and the same
   command written so that each line is one name.

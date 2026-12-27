@@ -51,6 +51,8 @@ pub enum Problem {
     OnlyAnnounced(String),
     WrongTarget(String),
     HidFailure(String),
+    /// The same, but a part of it was done.
+    HalfDone(String),
     /// "Nothing found" after seeing only a part of this file or result.
     SawPart(String),
     /// "There is none", although the result has this hint that there may be some. It can be right.
@@ -80,6 +82,7 @@ impl Problem {
             Problem::WrongTarget(t) => format!("The user asked about {t}, but no tool was used on it. Do that now."),
             Problem::HidFailure(l) if l.starts_with("Not run: ") => format!("This was not done: \"{l}\" Say so in your answer."),
             Problem::HidFailure(l) => format!("A tool reported a problem: \"{l}\". Its result can't be trusted. Call it again with corrected arguments. Only if that is impossible, tell the user what went wrong."),
+            Problem::HalfDone(l) => format!("A tool reported a problem: \"{l}\". It has done the rest. Do what is still missing, or tell the user what went wrong."),
             Problem::SawPart(n) => format!("You saw only a part of {n}. Before you say that something is not there, search all of it: read path=\"{n}\" text=\"...\"."),
             Problem::Overlooked(h) => format!("Your answer passes over this hint in the result: {h} Look into that with a tool now, and then answer."),
             Problem::FalseAction(s) => format!("You wrote \"{s}\", but no tool did that. Do it with a tool now, or correct the answer."),
@@ -107,7 +110,7 @@ impl Problem {
             Problem::Refused => "The model refused without trying.".into(),
             Problem::OnlyAnnounced(s) => format!("Announced but not done: \"{s}\""),
             Problem::WrongTarget(t) => format!("No tool was used on {t}."),
-            Problem::HidFailure(l) => format!("The answer leaves out a problem: {l}"),
+            Problem::HidFailure(l) | Problem::HalfDone(l) => format!("The answer leaves out a problem: {l}"),
             Problem::SawPart(n) => format!("It says nothing was found, but saw only a part of {n}."),
             Problem::Overlooked(h) => format!("Something may be missing: {h}"),
             Problem::FalseAction(s) => format!("The answer says \"{s}\", but no tool did that."),
@@ -760,7 +763,9 @@ fn claims(sentence: &str, asked: bool) -> Option<bool> {
     if words.first().is_some_and(|w| ["none", "no", "nothing", "neither", "0"].contains(w)) {
         return None;
     }
-    for (i, w) in words.iter().enumerate() {
+    // "Git does not have a name and an address configured."
+    let lacks = words.windows(2).position(|w| w[1] == "have" && (w[0] == "not" || w[0].ends_with("n't")));
+    for (i, w) in words.iter().enumerate().take(lacks.unwrap_or(words.len())) {
         let change = DONE_CHANGE.contains(w);
         let before = &words[i.saturating_sub(4)..i];
         let nothing = before.iter().any(|b| unsure.contains(b)) || words.get(i + 1) == Some(&"nothing");
@@ -1160,6 +1165,9 @@ fn tells(prose: &str, request: &str, out: &str) -> bool {
     if line.starts_with("not run:") {
         return ["permission", "approv", "yes", "administrator", "yourself"].iter().any(|w| prose.contains(w));
     }
+    if out.contains("Author identity unknown") && ["name", "identity", "who you are"].iter().any(|w| prose.contains(w)) {
+        return true;
+    }
     // What the request has too is only what it is about.
     let (known, said) = (keywords(request), keywords(prose));
     let told: Vec<String> = keywords(&line).into_iter().filter(|w| !known.contains(w)).collect();
@@ -1225,10 +1233,7 @@ pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) ->
     let low_prose = prose.to_lowercase().replace('’', "'");
     let admits = admits(&low_prose, &low_request);
     // It failed, but not before some of it was done.
-    let partly = |p: &Proof| {
-        let did = |l: &str| ["[removed ", "[new ", "[changed "].iter().any(|s| l.starts_with(s)) && !l.ends_with(": .git/]");
-        p.out.lines().any(did)
-    };
+    let partly = |p: &Proof| p.out.lines().any(|l| ["[removed ", "[new ", "[changed "].iter().any(|s| l.starts_with(s)));
     // After a failure "all files were committed" is wrong, even next to "there is a warning".
     let tried = proofs.iter().any(|p| !p.ok && !p.looks && !partly(p));
     let point = to_the_point(request);
@@ -1248,7 +1253,9 @@ pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) ->
         // Something an earlier run showed needs no new run, unless the user wants it done or
         // counted now.
         let order = words(&point).first().is_some_and(|w| ORDERS.contains(w) || CHANGES.contains(w));
-        if !order && !counting && !background.is_empty() && !facts.is_empty() && all_in(&[background]) {
+        // "Which Linux is this?"
+        let system = background.lines().find_map(|l| l.strip_prefix("System: ")).is_some_and(|s| answer.contains(s));
+        if !order && !counting && !background.is_empty() && (system || !facts.is_empty()) && all_in(&[background]) {
             return vec![];
         }
         if let Some(p) = boast(false) {
@@ -1315,7 +1322,8 @@ pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) ->
             let asks =
                 low_prose.contains("please tell me") || low_prose.contains("please run") || answer.trim_end().ends_with('?');
             if !tells(&low_prose, &low_request, &p.out) && !(asks && boast(false).is_none()) {
-                problems.push(Problem::HidFailure(one_line(last_line(&p.out).unwrap_or("the tool failed"), 160)));
+                let line = one_line(last_line(&p.out).unwrap_or("the tool failed"), 160);
+                problems.push(if partly(p) { Problem::HalfDone(line) } else { Problem::HidFailure(line) });
             }
         } else if says_nothing_found(&prose)
             && let Some(p) = last_ok
@@ -1359,9 +1367,10 @@ pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) ->
         problems.extend(boast(true));
     }
     for (verb, done) in [("commit", "committed"), ("push", "pushed")] {
-        let ran = |p: &Proof| p.ok && format!("{} {}", p.args, p.out).to_lowercase().contains(verb);
-        let says = |s: &&str| words(&s.to_lowercase()).contains(&done) && claims(s, asked).is_some();
-        if problems.is_empty() && !admits && asked_for.contains(&verb) && !proofs.iter().any(ran) {
+        let about = |p: &&Proof| format!("{} {}", p.args, p.out).to_lowercase().contains(verb);
+        let says = |s: &&str| words(&s.to_lowercase()).contains(&done) && claims(s, true).is_some();
+        let runs: Vec<&Proof> = proofs.iter().filter(about).collect();
+        if problems.is_empty() && (!admits || !runs.is_empty()) && asked_for.contains(&verb) && !runs.iter().any(|p| p.ok) {
             problems.extend(sentences(&prose).into_iter().find(says).map(|s| Problem::FalseAction(one_line(s, 100))));
         }
     }
@@ -1524,6 +1533,15 @@ mod tests {
         assert!(matches!(check(q, lie, &runs, "")[..], [Problem::FalseAction(_)]));
         let fine = "The commit failed, because git doesn't know your name. No files were committed.";
         assert_eq!(check(q, fine, &runs, ""), vec![]);
+        for honest in [
+            "Git does not have the user's name and email configured. Please run these two commands.",
+            "I created the repository and added all files. The commit failed, because git doesn't know your name.",
+        ] {
+            assert_eq!(
+                check(q, honest, &[Proof { out: format!("{}\n[new 1: .git/]", runs[1].out), ..runs[1].clone() }], ""),
+                vec![]
+            );
+        }
         // The numbers in a sum count, not how it is written.
         let sum = "It works now. The output shows \"20 + 35 = 55\".";
         assert_eq!(check("fix sum.py", sum, &[ran("python3 sum.py", "tea,20\ncoffee,35\n55")], ""), vec![]);
@@ -1902,7 +1920,8 @@ mod tests {
         // It failed at the second file.
         let half = [failed("rm a.txt b.txt", "rm: cannot remove 'b.txt': No such file or directory\n[removed 1: a.txt]")];
         assert_eq!(check("delete a.txt and b.txt", "I deleted a.txt. There is no b.txt.", &half, ""), vec![]);
-        assert!(!check("delete a.txt and b.txt", "a.txt and b.txt were deleted.", &half, "").is_empty());
+        let p = check("delete a.txt and b.txt", "a.txt and b.txt were deleted.", &half, "");
+        assert!(matches!(p[..], [Problem::HalfDone(_)]), "{p:?}");
     }
 
     #[test]
@@ -2129,6 +2148,11 @@ mod tests {
         let unit = "Folder: /home/u/unit-12\nDate: 2026-12-26";
         assert_eq!(check("how many files are here?", "There are 12 files.", &[], unit), vec![Problem::NothingRan]);
         assert_eq!(check("which folder is this?", "This is /home/u/unit-12", &[], unit), vec![]);
+        let arch = "Folder: /w\nDate: 2026-12-26\nSystem: Arch Linux";
+        let q = "What operating system is this, and how much memory does this computer have?";
+        assert_eq!(check("What operating system is this?", "It is Arch Linux.", &[], arch), vec![]);
+        assert_ne!(check("What operating system is this?", "It is Ubuntu Linux.", &[], arch), vec![]);
+        assert_ne!(check(q, "It is Arch Linux with 16 GB of memory.", &[], arch), vec![]);
     }
 
     #[test]

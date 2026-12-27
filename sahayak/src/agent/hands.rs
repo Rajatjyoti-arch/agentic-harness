@@ -41,9 +41,21 @@ fn is_address(target: &str) -> bool {
     web::is_nearby(target) || target.contains("://") || !target.contains(' ') && scan::facts(target).iter().any(host)
 }
 
+const NEEDS_ROOT: &[&str] = &[
+    "pacman", "apt", "apt-get", "dnf", "yum", "zypper", "apk", "snap", "systemctl", "service", "mount", "umount", "useradd",
+    "usermod", "passwd", "ufw", "reboot", "shutdown",
+];
+
 /// What takes longer runs by itself only once.
 pub(super) const SLOW: Duration = Duration::from_secs(20);
 const LIMIT: &str = "timeout 30 ";
+
+/// Whether nothing went wrong but that a pattern fits no file. Models add some to be on the safe side:
+/// `mv *.jpg *.jpeg photos`.
+fn no_file_fits(out: &str) -> bool {
+    let mut lines = out.lines().filter(|l| !l.trim().is_empty()).peekable();
+    lines.peek().is_some() && lines.all(|l| l.contains('*') && l.ends_with("No such file or directory"))
+}
 
 /// A server that works never ends, but tests do.
 /// shortcut: only where there is a program for this; Windows needs a limit in `exec` once somebody repairs servers there.
@@ -631,8 +643,13 @@ impl Agent {
         };
         if !self.ui.has_person() {
             self.unapproved.set(true);
-            // Small models put sudo in front of commands that work without it.
-            let hint = if detail.contains("sudo ") { " Try it without sudo." } else { "" };
+            let words = || detail.split_whitespace();
+            let hint = match words().any(|w| w == "sudo") {
+                true if words().any(|w| NEEDS_ROOT.contains(&w)) => " Tell the user to run this command themselves.",
+                // Small models put sudo in front of commands that work without it.
+                true => " Try it without sudo.",
+                false => "",
+            };
             return Err(format!("Not run: this needs a yes from the user, and nobody is here to give it.{hint}"));
         }
         // The short line above may have cut something off. Never ask about hidden text.
@@ -778,7 +795,7 @@ impl Agent {
             out.text = files::quote_names(&policy::works_in(&self.cwd, command), &out.text);
         }
         let empty = out.text.trim().is_empty();
-        let (ok, note) = match out.end {
+        let (mut ok, note) = match out.end {
             End::NotStarted => (false, String::new()),
             _ if out.ok() => (true, String::new()),
             End::Exited(n) if policy::means_no(command, n) || n == 1 && empty && looks => {
@@ -797,6 +814,9 @@ impl Agent {
                 Err(why) => return Did { ms: out.ms, ..failed(why) },
             };
             same = c.said.is_empty();
+            if !ok && !same && no_file_fits(&out.text) {
+                (ok, text) = (true, format!("{}\n[no file fits that pattern, but the rest is done]", out.text.trim_end()));
+            }
             // The user wants it here, and `cd sub && ...` has put it there.
             let asked_for = |p: &&PathBuf| {
                 let name = p.file_name().unwrap_or_default().to_string_lossy();

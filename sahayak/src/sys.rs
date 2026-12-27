@@ -145,6 +145,13 @@ pub fn cpu() -> String {
     std::env::var("PROCESSOR_IDENTIFIER").unwrap_or_else(|_| std::env::consts::ARCH.into())
 }
 
+/// "Arch Linux", "Ubuntu 24.04.5 LTS", "windows"
+pub fn system() -> String {
+    let text = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
+    let name = text.lines().find_map(|l| l.strip_prefix("PRETTY_NAME="));
+    name.map_or_else(|| std::env::consts::OS.into(), |n| n.trim_matches('"').into())
+}
+
 pub fn user_home() -> PathBuf {
     let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
     std::env::var_os(var).map_or_else(|| PathBuf::from("."), PathBuf::from)

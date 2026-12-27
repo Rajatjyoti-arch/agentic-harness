@@ -961,6 +961,21 @@ fn only_does_what_the_user_wants() {
 }
 
 #[test]
+fn a_pattern_too_many_is_no_failure() {
+    on(async {
+        let files = [("a.jpg", "a"), ("b.jpg", "b"), ("pics/c.jpg", "c")];
+        let script = vec![run("mv *.jpg *.jpeg pics/"), say("The two .jpg files are in pics now.")];
+        let w = World::new(Mode::Auto, 8192, script.clone()).await.with(&files);
+        let t = w.agent().turn("move all pictures into the folder pics").await.unwrap();
+        assert!(clean(&t) && t.calls == 2 && w.dir.join("pics/a.jpg").exists(), "{} {:?}", t.calls, t.problems);
+        assert!(w.last().contains("[no file fits that pattern, but the rest is done]"), "{}", w.last());
+        // If it did nothing at all, it is one.
+        let w = World::new(Mode::Auto, 8192, script).await.with(&files[2..]);
+        assert!(!w.agent().turn("move all pictures into the folder pics").await.unwrap().problems.is_empty());
+    });
+}
+
+#[test]
 fn a_broken_file_is_not_finished() {
     on(async {
         let files = [("a.json", "{\n  \"tags\": [\"a\",],\n  \"debug\": false\n")];
