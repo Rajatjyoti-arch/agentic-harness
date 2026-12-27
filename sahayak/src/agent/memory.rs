@@ -50,7 +50,7 @@ impl Agent {
 
     /// Where we are, and what the user wants us to know. Only in the first message.
     pub(super) fn opening(&self) -> String {
-        let mut s = format!("Folder: {}\nDate: {}\n", self.cwd.display(), crate::sys::today());
+        let mut s = format!("Folder: {} (names start from here)\nDate: {}\n", self.cwd.display(), crate::sys::today());
         let project = ["AGENTS.md", "CLAUDE.md"].map(|n| self.cwd.join(n)).into_iter().find(|p| p.exists());
         let max = (self.llm.ep.ctx / 4).min(2000);
         for (title, path) in

@@ -86,6 +86,19 @@ impl Agent {
         steps
     }
 
+    /// Whether these calls have been made before, and nothing has changed since. A quick look may
+    /// be worth it, because something may have changed by itself.
+    pub(super) fn repeats(&self, calls: &[Call], run: &Run) -> bool {
+        calls.iter().all(|c| {
+            let Ok((name, args)) = self.resolve(&c.name, c.args.clone()) else { return false };
+            if name == "write" {
+                let there = std::fs::read_to_string(files::resolve(&self.cwd, &flat(&args["path"]))).unwrap_or_default();
+                return !there.is_empty() && there.trim_end() == flat(&args["content"]).trim_end();
+            }
+            run.seen.get(&format!("{name} {args}")).is_some_and(|s| !s.quick && s.changes == run.changes && (s.ok || s.tries > 1))
+        })
+    }
+
     /// Runs the calls of one reply in order. False if one of them failed.
     pub(super) async fn calls(&mut self, text: String, mut calls: Vec<Call>, run: &mut Run) -> bool {
         calls.truncate(8);
@@ -96,7 +109,13 @@ impl Agent {
             }
             // What stays in the conversation is an example to the model, so it is the right form.
             match m {
-                Ok((name, args)) if self.tools.iter().any(|t| t.name == *name) => (c.name, c.args) = (name.clone(), args.clone()),
+                Ok((name, args)) if self.tools.iter().any(|t| t.name == *name) => {
+                    (c.name, c.args) = (name.clone(), args.clone());
+                    // It copies names from there, and long ones take time and go wrong.
+                    if let Some(short) = args["path"].as_str().and_then(|p| repair::from_here(&self.cwd, p)) {
+                        c.args["path"] = short.into();
+                    }
+                }
                 Ok((name, args)) => (c.name, c.args) = ("use_tool".into(), json!({"name": name, "args": args})),
                 Err(_) if !c.args.is_object() => c.args = json!({}),
                 Err(_) => {}
@@ -294,6 +313,9 @@ impl Agent {
         {
             args["content"] = lines.into();
         }
+        if let Some(path) = args["path"].as_str().and_then(|p| repair::mistyped(&self.cwd, p, &self.last_request)) {
+            args["path"] = path.into();
+        }
         for r in def.params["required"].as_array().into_iter().flatten().filter_map(Value::as_str) {
             if args[r].is_null() {
                 return Err(format!("{} needs \"{r}\". {}", def.name, shelf::describe(def)));
@@ -372,6 +394,7 @@ impl Agent {
                 } else {
                     files::edit(&path, &s("old"), &s("new"), args["line"].as_u64(), &mut self.undo)
                 };
+                let r = r.map(|did| did.replacen(&*path.to_string_lossy(), &s("path"), 1));
                 Did { looks: false, content: false, ..Did::from(r) }
             }
             "web" => self.web(&s("target")).await,

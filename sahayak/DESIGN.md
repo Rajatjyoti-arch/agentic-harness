@@ -109,12 +109,16 @@ Each of these answers a failure that was seen with a 4B model:
 - A file that is only shown in the answer, although the user named it and wants it made or changed, is
   saved as if `write` had been called. Not if that would lose anything that the file defines now.
 - Failed Python tests: the code of the first three and what went wrong, instead of a hundred lines of
-  frames. "The same failures as before" if a change made no difference.
+  frames. "The same failures as before" if a change made no difference, and "one is a string, the other
+  a list" if that is the cause.
 - A text to replace that occurs more than once: a whole word wins over a part of one, otherwise the
   lines are listed, and the model is told to give the whole line.
 - A missing file: names that are close are listed. A text that isn't in a file: the closest line.
 - The same call again: quick looks run again and say "exactly the same as r3". Anything slow or
-  changing is refused, unless it failed only once.
+  changing is not even put into the conversation, where a copy would make the next one more likely. The
+  model is asked again at a higher temperature, twice at most, and told if that didn't help.
+- Long paths: below the current folder only the rest of the name is kept in the conversation, because the
+  model copies it from there. One that differs from the current folder by a slip is corrected.
 - `sudo` in front of a command that doesn't need it, with nobody there to say yes: "try it without".
 
 **Exceptions (`spare.rs`).** "All but the .txt files", "don't touch a.ini", "not in subfolders" are read by

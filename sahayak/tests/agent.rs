@@ -352,6 +352,23 @@ fn a_model_that_goes_in_circles_is_stopped() {
 }
 
 #[test]
+fn copies_stay_out_of_the_conversation() {
+    on(async {
+        let write = |text: &str| call("write", json!({"path": "a.txt", "content": text}));
+        let script = vec![write("one"), write("one"), write("one"), write("two"), say("a.txt says two.")];
+        let w = World::new(Mode::Auto, 8192, script).await;
+        let t = w.agent().turn("write a.txt until it says two").await.unwrap();
+        assert!(clean(&t) && t.calls == 5 && t.receipts.len() == 2, "{:?}", t.problems);
+        let heat: Vec<f64> = w.seen.borrow().iter().map(|b| b["options"]["temperature"].as_f64().unwrap()).collect();
+        assert_eq!(heat, [0.2, 0.2, 0.8, 1.1, 0.2]);
+        assert_eq!(w.msgs(3).len(), w.msgs(1).len());
+        // If nothing helps, it is told, and stopped in the end.
+        let w = World::new(Mode::Auto, 8192, vec![write("one")]).await;
+        assert!(w.agent().turn("write a.txt until it says two").await.unwrap().calls <= 8);
+    });
+}
+
+#[test]
 fn looking_again_shows_what_changed_by_itself() {
     on(async {
         let look = || run(if cfg!(windows) { "cat state; get-date -format ffffff" } else { "cat state; date +%N" });

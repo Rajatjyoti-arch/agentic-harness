@@ -457,6 +457,23 @@ pub fn tool_name(wrote: &str, exists: &[String]) -> Option<String> {
         .map(|(_, n)| n.clone())
 }
 
+/// The part of a path below a folder.
+pub fn from_here(folder: &Path, path: &str) -> Option<String> {
+    let rest = Path::new(path).strip_prefix(folder).ok()?.to_str()?;
+    (!rest.is_empty()).then(|| rest.to_string())
+}
+
+/// A path below a folder that doesn't exist, and whose name differs from this one by a slip.
+pub fn mistyped(cwd: &Path, path: &str, request: &str) -> Option<String> {
+    let all: Vec<_> = Path::new(path).components().collect();
+    let (folder, rest) = all.split_at_checked(cwd.components().count())?;
+    let folder: std::path::PathBuf = folder.iter().collect();
+    let (near, here) = (folder.to_str()?, cwd.to_str()?);
+    let slip = Path::new(path).is_absolute() && !folder.exists() && here.len() > 8 && (1..3).contains(&distance(near, here));
+    let rest: std::path::PathBuf = rest.iter().collect();
+    (slip && !request.contains(near)).then(|| cwd.join(rest).to_string_lossy().into_owned())
+}
+
 fn distance(a: &str, b: &str) -> usize {
     let b: Vec<char> = b.chars().collect();
     let mut row: Vec<usize> = (0..=b.len()).collect();
@@ -607,5 +624,18 @@ mod tests {
             assert_eq!(shown(request, answer), None, "{request}: {answer}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn a_slip_in_a_long_path() {
+        let here = Path::new("/tmp/sahayak-bench-17983/run-length");
+        let slip = "/tmp/sahay-ak-bench-17983/run-length/src/a.py";
+        let right = "/tmp/sahayak-bench-17983/run-length/src/a.py";
+        assert_eq!(mistyped(here, slip, "finish a.py").as_deref(), Some(right));
+        assert_eq!(from_here(here, right).as_deref(), Some("src/a.py"));
+        for other in [right, "src/a.py", "/etc/passwd", "/tmp/b.py", "/tmp/sahayak-bench-99999/run-length/a.py"] {
+            assert_eq!(mistyped(here, other, "finish a.py"), None, "{other}");
+        }
+        assert_eq!(mistyped(here, slip, "read /tmp/sahay-ak-bench-17983/run-length/src/a.py"), None);
+        assert_eq!((from_here(here, "a.py"), from_here(here, "/tmp/sahayak-bench-17983/run-length")), (None, None));
     }
 }

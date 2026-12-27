@@ -407,7 +407,7 @@ impl Agent {
 
     async fn work(&mut self, run: &mut Run, t: &mut Turn) -> Result<(), LlmError> {
         let max_steps = self.shared.cfg.borrow().max_steps;
-        let (mut closing, mut nudged, mut cut, mut unreadable) = (false, false, 0, 0);
+        let (mut closing, mut nudged, mut cut, mut unreadable, mut again) = (false, false, 0, 0, 0);
         let mut first_try: Option<(String, Vec<Problem>)> = None;
         // How often an answer was sent back, and how much had been changed and done by then.
         let (mut sent_back, mut then) = (0, (0, 0));
@@ -419,7 +419,10 @@ impl Agent {
                 ));
             }
             let stuck = run.repeats > 0 || run.same_failures;
-            let r = match self.ask(t, stuck && std::env::var("SAHAYAK_TRY").is_ok_and(|e| e.contains("heat"))).await {
+            let stuck = stuck && std::env::var("SAHAYAK_TRY").is_ok_and(|e| e.contains("heat"));
+            // The higher, the more it differs from what is likely.
+            let temperature = [if stuck { 0.8 } else { 0.2 }, 0.8, 1.1][again];
+            let r = match self.ask(t, temperature).await {
                 Err(LlmError::BadCall(why)) if unreadable < 2 => {
                     unreadable += 1;
                     self.push(Msg::automatic(format!(
@@ -440,6 +443,14 @@ impl Agent {
                             .into(),
                     ));
                 } else {
+                    let repeats = self.repeats(&r.calls, run);
+                    if repeats && again < 2 {
+                        // In the conversation, a copy would only make the next one more likely.
+                        again += 1;
+                        self.ui.quiet("the same step again, so asking for another one");
+                        continue;
+                    }
+                    again = if repeats { again } else { 0 };
                     self.calls(r.text, r.calls, run).await;
                 }
                 continue;
@@ -475,6 +486,10 @@ impl Agent {
             // Code seldom works at once, and many steps can be announced one by one. As long as
             // something is done about it, there are more chances.
             let unfinished = problems.iter().any(undone);
+            if unfinished && again < 2 && first_try.as_ref().is_some_and(|(text, _)| *text == r.text) {
+                again += 1;
+                continue;
+            }
             let plan = matches!(problems[..], [Problem::OnlyAnnounced(_)]);
             let now = (run.changes, run.proofs.len());
             let more = sent_back == 0 || sent_back < 5 && (unfinished && now.0 > then.0 || plan && now.1 > then.1);
@@ -520,7 +535,7 @@ impl Agent {
         })
     }
 
-    async fn ask(&mut self, t: &mut Turn, stuck: bool) -> Result<Reply, LlmError> {
+    async fn ask(&mut self, t: &mut Turn, temperature: f64) -> Result<Reply, LlmError> {
         let (mut think, max_tokens) = {
             let c = self.shared.cfg.borrow();
             (c.think, c.max_tokens)
@@ -540,7 +555,7 @@ impl Agent {
             let mut state = State::load(&self.shared.home);
             let rate = state.speed.get(&self.llm.ep.model).map_or(0.0, |s| s.read);
             self.ui.start_reply();
-            let ask = Ask { msgs: &self.msgs, tools: &self.tools, names: &self.names, think, max_tokens, stuck };
+            let ask = Ask { msgs: &self.msgs, tools: &self.tools, names: &self.names, think, max_tokens, temperature };
             match self.llm.chat(&ask, &self.shared.cancel, &|l| self.ui.live(l, new, rate)).await {
                 Ok(r) => {
                     let guess = self.size() as f64 / self.scale;

@@ -31,6 +31,7 @@ pub fn digest(out: &str, cwd: &Path) -> Option<String> {
             own.extend(frame(l).filter(|(p, _)| crate::files::inside(cwd, p)));
         }
         let mut error = one_line(lines.next().unwrap_or(""), 400);
+        error.push_str(&kinds(&error).unwrap_or_default());
         if error.contains(" chars]") {
             // It is too long to be shown, so this is what counts.
             let first =
@@ -71,6 +72,23 @@ pub fn digest(out: &str, cwd: &Path) -> Option<String> {
     let mut same = parts.next().unwrap_or("").to_string();
     parts.for_each(|p| same.push_str(p.trim_start_matches(|c: char| c.is_ascii_hexdigit())));
     Some(format!("{same}{} of {ran} failed.", all.len()))
+}
+
+/// Small models overlook that 'A' and ['A'] are not the same kind of thing.
+fn kinds(error: &str) -> Option<String> {
+    let kind = |s: &str| match s.chars().next()? {
+        '\'' | '"' => Some("a string"),
+        '[' => Some("a list"),
+        '(' => Some("a tuple"),
+        '{' => Some("a dict or set"),
+        '0'..='9' | '-' => Some("a number"),
+        'N' => Some("None"),
+        'T' | 'F' => Some("a yes or no"),
+        _ => None,
+    };
+    let (a, b) = error.strip_prefix("AssertionError: ")?.split_once(" != ")?;
+    let (a, b) = (kind(a)?, kind(b)?);
+    (a != b).then(|| format!(" (one is {a}, the other {b})"))
 }
 
 /// The file and line in `  File "/a/b.py", line 3, in f`.
@@ -127,6 +145,9 @@ mod tests {
             digest(&out, &dir)
         );
         assert_eq!(digest("test result: FAILED. 1 passed; 1 failed", &dir), None);
+        assert_eq!(kinds("AssertionError: 'A' != ['A']").as_deref(), Some(" (one is a string, the other a list)"));
+        assert_eq!(kinds("AssertionError: None != 3").as_deref(), Some(" (one is None, the other a number)"));
+        assert_eq!((kinds("AssertionError: 1 != 2"), kinds("AssertionError: ValueError not raised")), (None, None));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
