@@ -726,7 +726,7 @@ fn what_the_user_wants_to_keep_is_kept_in_the_whole_conversation() {
         assert!(!w.dir.join("a.tmp").exists() && notes() == "oldmine\n");
         assert!(w.last().contains("not done: the user wants") && w.last().contains("notes.md left alone"), "{}", w.last());
         a.turn("Now write an x into notes.md").await.unwrap();
-        assert_eq!(notes(), "x");
+        assert_eq!(notes(), "x\n");
     });
 }
 
@@ -867,7 +867,7 @@ fn tests_run_by_themselves_until_they_pass() {
         assert!(clean(&t) && t.corrected && t.calls == 6, "{} {:?}", t.calls, t.problems);
         assert_eq!(t.receipts.len(), 6, "each write and each test has a receipt");
         assert!(
-            w.msgs(2).last().unwrap().to_string().contains("The tests still fail: \\\"AssertionError: 3 != 1"),
+            w.msgs(2).last().unwrap().to_string().contains("It still fails: \\\"AssertionError: 3 != 1"),
             "{:?}",
             w.msgs(2).last()
         );
@@ -893,6 +893,36 @@ fn tests_run_by_themselves_until_they_pass() {
         // Somebody who can be asked is not asked after every change.
         let w = World::new(Mode::Ask, 8192, vec![write(1), say("one.py is finished.")]).await.with(&files);
         assert!(!w.agent().turn(ask).await.unwrap().problems.is_empty() && !w.last().contains("by itself"));
+    });
+}
+
+#[test]
+fn what_does_not_work_is_tried_first_and_after_each_change() {
+    on(async {
+        if sys::which("python3").is_none() || !exec::sandbox_available() {
+            eprintln!("skipped: no python3 or no sandbox here");
+            return;
+        }
+        let files = [("sum.py", "import sys\nprint(1 + sys.argv[1])\n")];
+        let edit = |old: &str, new: &str| call("edit", json!({"path": "sum.py", "old": old, "new": new}));
+        let script = vec![
+            edit("1 + sys.argv[1]", "1 + sys.argv[2]"),
+            say("I fixed sum.py. It works now."),
+            edit("sys.argv[2]", "int(sys.argv[1])"),
+            say("I fixed it. It prints 3 now."),
+        ];
+        let w = World::new(Mode::Auto, 8192, script).await.with(&files);
+        let t = w.agent().turn("python3 sum.py 2 gives an error. Find out why and fix it.").await.unwrap();
+        assert!(clean(&t) && t.calls == 4, "{} {:?}", t.calls, t.problems);
+        let told = |n: usize| w.msgs(n).last().unwrap()["content"].as_str().unwrap().to_string();
+        assert!(told(0).contains("TypeError"), "{}", told(0));
+        assert!(told(1).contains("ran by itself:") && told(1).contains("IndexError"), "{}", told(1));
+        assert!(told(2).contains("It still fails: \"IndexError"), "{}", told(2));
+        assert!(told(3).ends_with("ran by itself:\n3"), "{}", told(3));
+        // What needs a yes isn't tried without one.
+        let w = World::new(Mode::Ask, 8192, vec![say("Which numbers?")]).await.with(&files);
+        w.agent().turn("python3 sum.py 2 gives an error. Fix it.").await.unwrap();
+        assert_eq!(w.msgs(0).last().unwrap()["role"], "user");
     });
 }
 

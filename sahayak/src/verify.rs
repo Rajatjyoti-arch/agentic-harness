@@ -53,9 +53,9 @@ pub enum Problem {
     OnlyLooked,
     /// A file was written that the program it is for can't read.
     Broken(String),
-    /// The tests have to pass, but nobody ran them after the last change,
+    /// The tests have to pass, or a command has to work, but nobody ran it after the last change,
     NotTested,
-    /// or they failed with this.
+    /// or it failed with this.
     TestsFail(String),
     Unsupported(Vec<String>),
 }
@@ -76,8 +76,8 @@ impl Problem {
             Problem::FalseAction(s) => format!("You wrote \"{s}\", but no tool did that. Do it with a tool now, or correct the answer."),
             Problem::OnlyLooked => "The user asked for a change, but you only looked and nothing was changed. Make the change with a tool now.".into(),
             Problem::Broken(w) => format!("What you wrote doesn't work: {w}. Look at the file as it is now, and correct it."),
-            Problem::NotTested => "The tests have to pass, but they have not been run since the last change. Run them now.".into(),
-            Problem::TestsFail(l) => format!("The tests still fail: \"{l}\". Look at what they expect, fix the cause in the code, and run them again."),
+            Problem::NotTested => "It has to work, but nobody has tried since the last change. Run it now, or its tests.".into(),
+            Problem::TestsFail(l) => format!("It still fails: \"{l}\". Look at what is expected, fix the cause in the code, and run it again."),
             Problem::Unsupported(f) => {
                 let maths = f.iter().any(|f| f.parse::<f64>().is_ok());
                 let how = if maths {
@@ -103,8 +103,8 @@ impl Problem {
             Problem::FalseAction(s) => format!("The answer says \"{s}\", but no tool did that."),
             Problem::OnlyLooked => "Nothing was changed.".into(),
             Problem::Broken(w) => format!("What was written doesn't work: {w}"),
-            Problem::NotTested => "The tests were not run after the last change.".into(),
-            Problem::TestsFail(l) => format!("The tests fail: {l}"),
+            Problem::NotTested => "Nobody has tried whether it works since the last change.".into(),
+            Problem::TestsFail(l) => format!("It still fails: {l}"),
             Problem::Unsupported(f) => format!("Not found in any result: {}", f.join(", ")),
         }
     }
@@ -210,6 +210,73 @@ pub fn is_test(command: &str, named: Option<&str>) -> bool {
     })
 }
 
+/// What runs or translates a script, and what builds or starts a whole project.
+const SCRIPTS: &[&str] = &[
+    "python", "python3", "node", "bash", "sh", "ruby", "perl", "php", "lua", "java", "javac", "gcc", "g++", "cc", "rustc", "tsc",
+];
+const BUILDERS: &[&str] = &["cargo", "npm", "pnpm", "yarn", "go", "uv", "make", "mvn", "gradle"];
+const TARGETS: &[&str] =
+    &["build", "run", "test", "check", "start", "install", "ci", "lint", "clippy", "vet", "compile", "package"];
+/// After a command the sentence goes on with one of these, or with a verb such as "gives" or "crashes".
+const GOES_ON: &[&str] = &[
+    "it", "i", "we", "you", "and", "but", "the", "a", "an", "there", "then", "with", "now", "always", "still", "because", "when",
+    "if", "after", "on", "in", "for", "to", "again", "please", "so", "or", "is", "isn't", "does", "doesn't", "has", "which",
+    "that", "won't", "can't", "should", "must", "would", "will", "only", "as", "at",
+];
+const VERBS: &[&str] = &[
+    "giv", "show", "say", "throw", "rais", "print", "return", "fail", "crash", "break", "stop", "exit", "hang", "report",
+    "complain", "produc", "end", "output", "display", "get", "work",
+];
+const MENDS: &[&str] = &["fix", "repair", "correct", "solve", "debug"];
+
+/// "Find out why and fix it", "get it to run".
+fn wants_repair(request: &str) -> bool {
+    let low = request.to_lowercase().replace('’', "'");
+    let works = |o: String| words(&o).iter().any(|w| w.starts_with("work") || w.starts_with("run"));
+    clauses(&low).iter().any(|c| order(c, MENDS).is_some() || order(c, &["make", "get"]).is_some_and(works))
+}
+
+/// The command that doesn't work and shall: "python3 sum.py prices.txt gives an error. Fix it."
+/// `exists` tells whether there is such a file.
+pub fn failing_command(request: &str, exists: impl Fn(&str) -> bool) -> Option<String> {
+    if !wants_repair(request) || forbids(&request.to_lowercase(), &["run", "start", "execute", "call"], |_| true) {
+        return None;
+    }
+    let goes_wrong = |w: &str| VERBS.iter().any(|v| w.starts_with(v));
+    let argument = |w: &str| w.starts_with('-') || w.contains(['.', '/', '_', ':', '=', '*']) || w.contains(char::is_numeric);
+    request.lines().find_map(|line| {
+        let all: Vec<&str> = line.split_whitespace().map(|w| w.trim_start_matches('(')).collect();
+        (0..all.len()).find_map(|i| {
+            let mut command: Vec<&str> = Vec::new();
+            if let Some(quote) = all[i].chars().next().filter(|c| "`\"'".contains(*c)) {
+                command = line[all[i].as_ptr() as usize - line.as_ptr() as usize..].split(quote).nth(1)?.split(' ').collect();
+            } else {
+                for w in &all[i..] {
+                    let arg = w.trim_end_matches(['.', ',', ';', ':', '!', '?', ')']);
+                    let low = arg.to_lowercase();
+                    if !command.is_empty() && !argument(arg) && (GOES_ON.contains(&low.as_str()) || goes_wrong(&low)) {
+                        break;
+                    }
+                    command.push(arg);
+                    if arg != *w {
+                        break;
+                    }
+                }
+            }
+            if all.get(i + command.len()).is_some_and(|w| w.starts_with("work")) {
+                return None;
+            }
+            let (program, next) = (*command.first()?, command.get(1).copied().unwrap_or(""));
+            let runs = i > 0 && all[i - 1].to_lowercase().starts_with("run");
+            let fits = program.starts_with("./") && exists(program)
+                || SCRIPTS.contains(&program) && command[1..].iter().any(|w| *w == "-m" || exists(w))
+                || BUILDERS.contains(&program) && TARGETS.contains(&next)
+                || program == "make" && command.len() == 1 && (runs || all.get(i + 1).is_some_and(|w| goes_wrong(w)));
+            fits.then(|| command.join(" "))
+        })
+    })
+}
+
 /// "Test" is about the tests before one of these, but not in "the test page".
 const AFTER_TEST: &[&str] = &[
     "suite", "case", "cases", "file", "files", "pass", "passes", "passing", "fail", "fails", "failing", "failed", "is", "are",
@@ -233,8 +300,7 @@ pub fn wants_tests(request: &str) -> bool {
     let parts: Vec<&str> = sentences(&low).into_iter().flat_map(|s| s.split(", ")).collect();
     let orders = |verbs: &[&str]| parts.iter().any(|p| order(p, verbs).is_some());
     let has = |words: &[&str], list: &[&str]| words.iter().any(|w| list.contains(w));
-    let mends = ["fix", "repair", "correct", "solve", "debug"];
-    let mending = orders(&mends);
+    let mending = orders(MENDS);
     let working = orders(MAKING) || orders(CHANGING);
     let meant = parts.iter().any(|p| {
         let words = words(p);
@@ -252,7 +318,7 @@ pub fn wants_tests(request: &str) -> bool {
                 && (gets || working && has(before, &["so", "sure", "check", "ensure", "still", "must", "should", "have", "to"]))
         });
         let object = |p: &str| {
-            order(p, &mends).is_some_and(|o| {
+            order(p, MENDS).is_some_and(|o| {
                 speaks_of_tests(
                     o.split_whitespace().skip(1).take(4).collect::<Vec<_>>().join(" ").split(" in ").next().unwrap_or(""),
                 )
@@ -382,9 +448,9 @@ fn named_command(line: &str, at: usize, runner: &str) -> Option<String> {
     (led && !prose.contains(&bare(next)) && !denied).then(|| command.to_string())
 }
 
-/// What is missing if the user wants tests to pass.
+/// What is missing if the user wants tests to pass, or a command to work.
 pub fn tests(request: &str, proofs: &[Proof]) -> Option<Problem> {
-    if !wants_tests(request) {
+    if !wants_tests(request) && !(wants_repair(request) && proofs.iter().any(|p| p.test)) {
         return None;
     }
     let last = proofs.iter().rev().find(|p| p.test);
@@ -947,15 +1013,18 @@ pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) ->
         return vec![Problem::NoAnswer];
     }
     let (prose, blocks) = split_code(answer);
-    if let Some(s) = announces(&prose) {
-        return vec![Problem::OnlyAnnounced(s)];
-    }
     let low_request = request.to_lowercase();
     let asked_for = words(&low_request);
+    let changing = |words: &[&str]| words.iter().any(|w| CHANGES.contains(w) || REPAIRS.contains(w));
+    // Who only asks what is wrong with a file doesn't want it changed yet.
+    let asks = request.trim_end().ends_with('?') && !changing(&asked_for);
+    if let Some(s) = announces(&prose).filter(|s| !(asks && changing(&words(&s.to_lowercase())))) {
+        return vec![Problem::OnlyAnnounced(s)];
+    }
     let counting = asked_for.windows(2).any(|w| w == ["how", "many"] || w == ["number", "of"]) || asked_for.contains(&"count");
     let low_prose = prose.to_lowercase().replace('’', "'");
     let admits = admits(&low_prose, &low_request);
-    let asked = !admits && asked_for.iter().any(|w| CHANGES.contains(w) || REPAIRS.contains(w));
+    let asked = !admits && changing(&asked_for);
     let boast = |changes_only: bool| {
         let hit = |s: &&str| claims(s, asked).is_some_and(|change| change || !changes_only);
         sentences(&prose).into_iter().find(hit).map(|s| Problem::FalseAction(one_line(s, 100)))
@@ -1142,6 +1211,36 @@ mod tests {
     }
 
     #[test]
+    fn finds_the_command_that_has_to_work() {
+        let there = |f: &str| ["sum.py", "a.txt", "./a.sh", "server.js", "main.c"].contains(&f);
+        for (request, command) in [
+            ("python3 sum.py a.txt gives an error. Find out why and fix it.", "python3 sum.py a.txt"),
+            ("When I run ./a.sh it says permission denied. Fix that.", "./a.sh"),
+            ("`node server.js --port 80` crashes, please repair it", "node server.js --port 80"),
+            ("Can you fix this? I get a TypeError from python3 sum.py add 3 4.", "python3 sum.py add 3 4"),
+            ("python3 sum.py a.txt prints 50 instead of 55. Correct it.", "python3 sum.py a.txt"),
+            ("gcc -o main main.c doesn't work\nfix it", "gcc -o main main.c"),
+            ("cargo build fails. Can you fix it?", "cargo build"),
+            ("npm run build throws an error, get it to work", "npm run build"),
+            ("make fails. Fix it", "make"),
+            ("node server.js works, but python3 sum.py 2 3 should print 5. Fix that.", "python3 sum.py 2 3"),
+        ] {
+            assert_eq!(failing_command(request, there).as_deref(), Some(command), "{request}");
+        }
+        for other in [
+            "python3 sum.py a.txt gives an error. Why?",
+            "python3 other.py gives an error. Fix it.",
+            "Fix the python3 script",
+            "Make it work",
+            "Go through the code and fix it",
+            "python3 is too old for sum.py. Fix the script.",
+            "Fix sum.py, but don't run python3 sum.py",
+        ] {
+            assert_eq!(failing_command(other, there), None, "{other}");
+        }
+    }
+
+    #[test]
     fn a_plan_is_not_a_result() {
         let a = "The scan type was wrong.\n\nI will now correct the command and scan for open ports using a TCP scan.";
         assert!(matches!(&check(SCAN, a, &[ran("nmap 192.168.1.20", "x")], "")[0], Problem::OnlyAnnounced(_)));
@@ -1161,6 +1260,10 @@ mod tests {
                 "{fine}"
             );
         }
+        let a = "Line 3 is indented by one more space. I'll fix this by editing the file.";
+        let of = |request: &str| check(request, a, &[looked("config.yaml", "a:\n  b: 1\n   c: 2")], "");
+        assert_eq!(of("Is there anything wrong with config.yaml?"), vec![]);
+        assert!(matches!(of("Can you fix config.yaml?")[..], [Problem::OnlyAnnounced(_)]));
     }
 
     #[test]

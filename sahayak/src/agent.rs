@@ -213,7 +213,8 @@ struct Run {
     repeats: usize,
     /// What needed a yes while nobody was there, and has not been done since.
     refused: Vec<String>,
-    /// The command that the request names for its tests, and whether it takes too long to run by itself.
+    /// The command that the request names for its tests, or says doesn't work, and whether it takes
+    /// too long to run by itself.
     tests: Option<String>,
     slow: bool,
     /// Files that were written, and whether they were broken before.
@@ -398,7 +399,9 @@ impl Agent {
         text.push_str(&self.shorten(request));
         self.push(Msg::User { text, skip });
 
-        let mut run = Run { background, tests: verify::test_command(request), ..Run::default() };
+        let broken = verify::failing_command(request, |f| crate::files::resolve(&self.cwd, f).is_file());
+        let tests = verify::test_command(request).or(broken.clone());
+        let mut run = Run { background, tests, ..Run::default() };
         let (mut t, steps) = (Turn::default(), self.undo.steps());
         let learn = self.shared.cfg.borrow().learn;
         if learn && let Some(known) = Learned::load(&home).recall(request, &self.cwd) {
@@ -411,7 +414,7 @@ impl Agent {
                 }
             }
         }
-        for step in if t.replayed { vec![] } else { self.first_steps(request) } {
+        for step in if t.replayed { vec![] } else { self.first_steps(request, broken) } {
             self.calls(String::new(), vec![step], &mut run).await;
         }
         let result = self.work(&mut run, &mut t).await;

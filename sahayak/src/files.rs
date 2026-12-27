@@ -2,7 +2,6 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use std::fs::Metadata;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -118,12 +117,22 @@ pub fn read_text(path: &Path) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// Says what is missing and what is close to it, because small models misspell paths.
+/// Says what is missing and what is close to it, because small models misspell paths and leave
+/// out folders.
 fn not_found(path: &Path) -> String {
     let want = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-    let Some(dir) = path.parent().filter(|d| d.is_dir()) else {
-        return format!("there is no folder {}", path.parent().unwrap_or(path).display());
+    let (dir, there) = (path.parent().unwrap_or(path), path.ancestors().skip(1).find(|d| d.is_dir()));
+    let missing = if there == Some(dir) {
+        format!("{} does not exist", path.display())
+    } else {
+        format!("there is no folder {}", dir.display())
     };
+    let named = |rel: &str| rel.rsplit('/').next().unwrap_or(rel).to_lowercase() == want;
+    let all = there.and_then(much).unwrap_or_default().into_iter().filter(|(rel, is_folder)| !is_folder && named(rel));
+    let below: Vec<String> = all.take(5).map(|(rel, _)| there.unwrap_or(dir).join(rel).display().to_string()).collect();
+    if !below.is_empty() {
+        return format!("{missing}. But there is {}", below.join(", "));
+    }
     let stem = want.split('.').next().unwrap_or("").to_string();
     let near: Vec<String> = std::fs::read_dir(dir)
         .into_iter()
@@ -136,11 +145,7 @@ fn not_found(path: &Path) -> String {
         })
         .take(5)
         .collect();
-    let mut s = format!("{} does not exist", path.display());
-    if !near.is_empty() {
-        let _ = write!(s, ". Similar files there: {}", near.join(", "));
-    }
-    s
+    if near.is_empty() { missing } else { format!("{missing}. Similar files there: {}", near.join(", ")) }
 }
 
 /// What was at a path before something changed it.
@@ -345,11 +350,11 @@ pub fn write(path: &Path, content: &str, undo: &mut Undo) -> Result<String, Stri
     if path.is_dir() {
         return Err(format!("{} is a folder", path.display()));
     }
-    // A text consists of lines, and small models forget the end of the last one.
-    let whole = content.contains('\n') && !content.ends_with('\n');
-    let mut content = content.to_string() + if whole { "\n" } else { "" };
     let existed = path.exists();
     let old = if existed { std::fs::read(path).map_err(|e| e.to_string())? } else { vec![] };
+    // A text consists of lines, and small models forget the end of the last one.
+    let lines = content.contains('\n') || !content.is_empty() && old.ends_with(b"\n");
+    let mut content = content.to_string() + if lines && !content.ends_with('\n') { "\n" } else { "" };
     if windows_ends(&String::from_utf8_lossy(&old)) && !content.contains('\r') {
         content = content.replace('\n', "\r\n");
     }
@@ -822,6 +827,9 @@ mod tests {
         std::fs::write(&f, "one\r\ntwo\r\n").unwrap();
         write(&f, "1\n2\n3", &mut undo).unwrap();
         assert_eq!(std::fs::read(&f).unwrap(), b"1\r\n2\r\n3\r\n", "Windows programs may need them");
+        std::fs::write(&f, "one\n").unwrap();
+        write(&f, "two", &mut undo).unwrap();
+        assert_eq!(std::fs::read(&f).unwrap(), b"two\n");
         std::fs::write(&f, b"caf\xe9\n").unwrap();
         assert!(edit(&f, "caf", "tea", None, &mut undo).unwrap_err().contains("UTF-8"));
         std::fs::remove_dir_all(d).unwrap();
@@ -833,6 +841,12 @@ mod tests {
         std::fs::write(d.join("report_final.txt"), "x").unwrap();
         let e = read_text(&d.join("report.txt")).unwrap_err();
         assert!(e.contains("does not exist") && e.contains("report_final.txt"), "{e}");
+        std::fs::create_dir(d.join("sub")).unwrap();
+        std::fs::write(d.join("sub/b.txt"), "x").unwrap();
+        for wrong in ["b.txt", "other/B.txt", "sub/more/b.txt"] {
+            let e = read_text(&d.join(wrong)).unwrap_err();
+            assert!(e.ends_with(&format!(". But there is {}", d.join("sub").join("b.txt").display())), "{e}");
+        }
         std::fs::remove_dir_all(d).unwrap();
     }
 

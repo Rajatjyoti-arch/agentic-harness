@@ -40,6 +40,14 @@ fn is_address(target: &str) -> bool {
     web::is_nearby(target) || target.contains("://") || !target.contains(' ') && scan::facts(target).iter().any(host)
 }
 
+const LIMIT: &str = "timeout 30 ";
+
+/// A server that works never ends, but tests do.
+/// shortcut: only where there is a program for this; Windows needs a limit in `exec` once somebody repairs servers there.
+fn limited(command: String) -> String {
+    if cfg!(target_os = "linux") && !verify::is_test(&command, None) { LIMIT.to_string() + &command } else { command }
+}
+
 fn failed(why: impl Into<String>) -> Did {
     Did { ok: false, looks: true, content: false, out: why.into(), ms: 0 }
 }
@@ -54,10 +62,14 @@ impl From<Result<String, String>> for Did {
 }
 
 impl Agent {
-    /// What there is in the folder that a request is about, if that isn't much. Small models look into
-    /// a folder with `ls` and forget what is below it, and they go on with the command they see.
-    pub(super) fn first_steps(&self, request: &str) -> Vec<Call> {
+    /// What doesn't work is tried first, so that the model sees how it fails.
+    /// Otherwise: what there is in the folder that a request is about, if that isn't much. Small models
+    /// look into a folder with `ls` and forget what is below it, and they go on with the command they see.
+    pub(super) fn first_steps(&self, request: &str, broken: Option<String>) -> Vec<Call> {
         let experiment = std::env::var("SAHAYAK_TRY").unwrap_or_default();
+        if let Some(command) = broken.map(limited).filter(|c| self.may_run_alone(c)) {
+            return vec![Call { id: String::new(), name: "run".into(), args: json!({"command": command}) }];
+        }
         let folder = self.about(request).filter(|_| experiment.contains("tree") && !verify::wants_tests(request));
         let small = |f: &&str| files::walk(&files::resolve(&self.cwd, f), 60, Duration::from_millis(300)).is_some();
         let list = |f: &str| Call { id: String::new(), name: "run".into(), args: json!({"command": format!("find {f}")}) };
@@ -186,10 +198,8 @@ impl Agent {
     /// to, and say that the tests "should pass".
     async fn test(&mut self, budget: usize, run: &mut Run) -> String {
         let due = !run.slow && verify::untested(&run.proofs);
-        let Some(command) = run.tests.clone().filter(|_| due) else { return String::new() };
-        let boxed = self.shared.cfg.borrow().sandbox && exec::sandbox_available();
-        // Asking for a yes after every change would be a nuisance.
-        if self.shared.cancel.is_set() || self.verdict(&command, boxed, false) != Verdict::Allow {
+        let Some(command) = run.tests.clone().filter(|_| due).map(limited) else { return String::new() };
+        if self.shared.cancel.is_set() || !self.may_run_alone(&command) {
             return String::new();
         }
         let begin = Instant::now();
@@ -203,6 +213,12 @@ impl Agent {
             ""
         };
         format!("\n\nThen `{command}` ran by itself:\n{text}{hint}")
+    }
+
+    /// Whether a command needs no yes. Asking for one after every change would be a nuisance.
+    fn may_run_alone(&self, command: &str) -> bool {
+        let boxed = self.shared.cfg.borrow().sandbox && exec::sandbox_available();
+        self.verdict(command, boxed, false) == Verdict::Allow
     }
 
     /// Runs one call and records it. Returns what the model is told, and the receipt.
@@ -708,6 +724,7 @@ impl Agent {
             End::Exited(n) if policy::means_no(command, n) || n == 1 && empty && looks => {
                 (true, if empty { format!("(no output, exit code {n}: that means no, or nothing found)") } else { String::new() })
             }
+            End::Exited(124) if command.starts_with(LIMIT) => (true, "\n[it was still running then, without a failure]".into()),
             End::Exited(n) => (false, format!("\n[failed with exit code {n}]")),
             End::TimedOut => (false, format!("\n[stopped after {minutes} minutes]")),
             End::Cancelled => (false, "\n[stopped by the user]".into()),
