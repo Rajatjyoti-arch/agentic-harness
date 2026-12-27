@@ -15,6 +15,7 @@ use crate::msg::{Call, Msg, ToolDef};
 use crate::receipts::Ledger;
 use crate::session::Session;
 use crate::shelf::{self, Item, Source};
+use crate::spare::Spared;
 use crate::text::{clip, count, est_tokens, secs};
 use crate::ui::Ui;
 use crate::verify::{self, Problem, Proof};
@@ -165,6 +166,10 @@ pub struct Agent {
     private: String,
     helper: bool,
     last_request: String,
+    /// What the user wants left alone.
+    spared: Spared,
+    /// The user has spoken of something in /tmp, so this is about the real one.
+    real_tmp: bool,
     /// Exchanges and finished steps that no longer fit, as a line each.
     earlier: Vec<String>,
     steps: Vec<String>,
@@ -275,6 +280,8 @@ impl Agent {
             tainted: false,
             private: String::new(),
             last_request: String::new(),
+            spared: Spared::default(),
+            real_tmp: false,
             earlier: vec![],
             steps: vec![],
             facts: String::new(),
@@ -301,6 +308,8 @@ impl Agent {
         let mut a = Self::new(self.shared.clone(), llm, ui, self.cwd.clone(), session, true);
         a.tainted = self.tainted;
         a.private.clone_from(&self.private);
+        a.spared = self.spared.clone();
+        a.real_tmp = self.real_tmp;
         a
     }
 
@@ -362,6 +371,7 @@ impl Agent {
             l.save(&home);
         }
         self.last_request = request.to_string();
+        self.hear(request);
         self.steps.clear();
 
         // What the model itself said proves nothing. Neither do corrections and summaries of

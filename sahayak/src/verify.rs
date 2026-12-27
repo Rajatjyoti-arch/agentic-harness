@@ -348,7 +348,7 @@ const WARNINGS: &[&str] = &[
     "host seems down", "0 hosts up", "permission denied", "access is denied", "access denied", "command not found",
     "is not recognized", "timed out", "connection refused", "no such file or directory", "network is unreachable",
     "could not resolve", "name or service not known", "failed to resolve", "operation not permitted", "requires root",
-    "temporary failure in name resolution", "no route to host",
+    "temporary failure in name resolution", "no route to host", "[not confirmed:",
 ];
 
 /// A line saying that a command which "worked" did not do what was wanted. Long outputs are
@@ -516,7 +516,7 @@ fn says_nothing_found(prose: &str) -> bool {
 }
 
 /// Whether `part` appears as a whole, so that 10.0.0.2 is not found in 10.0.0.20.
-fn whole(text: &str, part: &str) -> bool {
+pub fn whole(text: &str, part: &str) -> bool {
     text.match_indices(part).any(|(i, _)| ends_here(text, i, part.len()))
 }
 

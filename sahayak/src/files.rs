@@ -221,6 +221,14 @@ impl Undo {
         self.note();
     }
 
+    /// Takes back only what the last step did to some of its files.
+    pub fn pop_only(&mut self, these: impl Fn(&Path) -> bool) -> Option<String> {
+        let (back, rest): (Vec<_>, Vec<_>) = self.log.pop()?.into_iter().partition(|(p, _)| these(p));
+        let none = back.is_empty();
+        self.log.extend([rest, back].into_iter().filter(|step| !step.is_empty()));
+        if none { None } else { self.pop() }
+    }
+
     /// Takes the last step back. Returns what was done.
     pub fn pop(&mut self) -> Option<String> {
         let mut step = self.log.pop()?;

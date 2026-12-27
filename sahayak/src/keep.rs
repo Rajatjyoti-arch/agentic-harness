@@ -35,6 +35,18 @@ pub struct Before {
     pub complete: bool,
 }
 
+/// What a command did in the folder.
+pub struct Changes {
+    /// In words. Empty if nothing is different.
+    pub said: String,
+    /// What is gone or changed.
+    pub touched: Vec<PathBuf>,
+    /// Something is there that wasn't, apart from `.git`.
+    pub new: bool,
+    /// Changed in place, and nobody kept a copy.
+    pub lost: Vec<PathBuf>,
+}
+
 /// Tells whether a file is still the same: its number, size, time and permissions. Those of a
 /// folder change with every file in it, so only the permissions count there.
 type State = (u64, u64, Option<SystemTime>, u32);
@@ -55,7 +67,8 @@ fn mode(m: &Metadata) -> u32 {
 }
 
 impl Before {
-    pub fn look(folder: &Path, undo: &Undo, command: &str) -> Option<Self> {
+    /// `about` names the files that are likely to change: the command, and what the user said.
+    pub fn look(folder: &Path, undo: &Undo, about: &str) -> Option<Self> {
         let (folder, begin) = (real(folder)?, Instant::now());
         let (found, complete) = walk(&folder, MANY, LONG)?;
         let mut new = Self { folder, place: undo.place()?, all: BTreeMap::new(), complete };
@@ -74,7 +87,7 @@ impl Before {
                 }
                 done
             };
-            let named = path.file_name().is_some_and(|n| command.contains(&*n.to_string_lossy()));
+            let named = path.file_name().is_some_and(|n| about.contains(&*n.to_string_lossy()));
             let was = if meta.is_dir() {
                 Some(Was::Folder(mode(&meta)))
             } else if (few && meta.len() <= SMALL || named) && copy() || fs::hard_link(&path, &to).is_ok() || copy() {
@@ -89,10 +102,9 @@ impl Before {
         Some(new)
     }
 
-    /// Says what is different now, and which files are gone or changed. All of it can then be undone
-    /// in one step.
-    pub fn after(mut self, undo: &mut Undo) -> (String, Vec<PathBuf>) {
-        let (mut removed, mut changed, mut step, mut size) = (vec![], vec![], vec![], 0);
+    /// Says what is different now. All of it can then be undone in one step.
+    pub fn after(mut self, undo: &mut Undo) -> Changes {
+        let (mut removed, mut changed, mut lost, mut step, mut size) = (vec![], vec![], vec![], vec![], 0);
         let new = walk(&self.folder, MANY, LONG).map(|(found, _)| found).unwrap_or_default();
         let new: Vec<PathBuf> = new.into_keys().filter(|p| !self.all.contains_key(p)).collect();
         for (path, (before, was)) in std::mem::take(&mut self.all) {
@@ -108,46 +120,57 @@ impl Before {
             }
             // If the command wrote into the file itself, its second name shows the same.
             let same = |kept: &Path| now.is_some() && fs::symlink_metadata(kept).ok().map(|m| state(&m)) == now;
-            if let Some(was) = was.filter(|w| !matches!(w, Was::File(kept) if same(kept))) {
-                step.push((path, was));
+            match was.filter(|w| !matches!(w, Was::File(kept) if same(kept))) {
+                Some(was) => step.push((path, was)),
+                None => lost.push(path),
             }
         }
         let mut said: Vec<String> = [("removed", &removed), ("changed", &changed), ("new", &new)]
             .into_iter()
             .filter(|(_, paths)| !paths.is_empty())
-            .map(|(what, paths)| self.list(what, paths))
+            .map(|(what, paths)| list(&self.folder, what, paths))
             .collect();
+        if !lost.is_empty() {
+            said.push(list(&self.folder, "undo can't bring back", &lost));
+        }
         if size > BIG {
             let place = self.place.parent().unwrap_or(&self.place).display();
             said.push(format!("[kept for undo, so the disk has no more room yet. To free {} MB: rm -r {place}]", size >> 20));
         }
+        // What git or the sandbox puts in there is nothing that was moved.
+        let any = new.iter().any(|p| !p.components().any(|c| c.as_os_str() == ".git"));
         step.extend(new.into_iter().map(|p| (p, Was::Nothing)));
         undo.push(step);
         removed.append(&mut changed);
-        (said.join("\n"), removed)
+        Changes { said: said.join("\n"), touched: removed, new: any, lost }
     }
+}
 
-    /// "[removed 13: a.out, build/ and 11 more]". A folder stands for everything in it.
-    fn list(&self, what: &str, paths: &[PathBuf]) -> String {
-        const SHOWN: usize = 12;
-        let mut names: Vec<String> = Vec::new();
-        let mut folder: Option<&Path> = None;
-        for (i, p) in paths.iter().enumerate() {
-            // What git does in there means nothing to anybody.
-            let p = p.ancestors().find(|a| a.ends_with(".git")).unwrap_or(p);
-            if folder.is_some_and(|f| p.starts_with(f)) {
-                continue;
-            }
-            // What was removed can't be asked any more, but what was in it comes right after it.
-            let is_folder = p.is_dir() || paths.get(i + 1).is_some_and(|next| next.starts_with(p));
-            folder = is_folder.then_some(p);
-            let name = p.strip_prefix(&self.folder).unwrap_or(p).display();
-            names.push(format!("{name}{}", if is_folder { "/" } else { "" }));
+fn list(root: &Path, what: &str, paths: &[PathBuf]) -> String {
+    let (n, names) = names(root, paths);
+    format!("[{what} {n}: {names}]")
+}
+
+/// How many there are, and "a.out, build/ and 11 more". A folder stands for everything in it.
+pub fn names(root: &Path, paths: &[impl AsRef<Path>]) -> (usize, String) {
+    const SHOWN: usize = 12;
+    let mut names: Vec<String> = Vec::new();
+    let mut folder: Option<&Path> = None;
+    for (i, p) in paths.iter().map(AsRef::as_ref).enumerate() {
+        // What git does in there means nothing to anybody.
+        let p = p.ancestors().find(|a| a.ends_with(".git")).unwrap_or(p);
+        if folder.is_some_and(|f| p.starts_with(f)) {
+            continue;
         }
-        let more = names.len().saturating_sub(SHOWN);
-        let list = names[..names.len().min(SHOWN)].join(", ");
-        format!("[{what} {}: {list}{}]", names.len(), if more > 0 { format!(" and {more} more") } else { String::new() })
+        // What was removed can't be asked any more, but what was in it comes right after it.
+        let is_folder = p.is_dir() || paths.get(i + 1).is_some_and(|next| next.as_ref().starts_with(p));
+        folder = is_folder.then_some(p);
+        let name = p.strip_prefix(root).unwrap_or(p).display();
+        names.push(format!("{name}{}", if is_folder { "/" } else { "" }));
     }
+    let more = names.len().saturating_sub(SHOWN);
+    let list = names[..names.len().min(SHOWN)].join(", ");
+    (names.len(), if more > 0 { format!("{list} and {more} more") } else { list })
 }
 
 impl Drop for Before {
@@ -175,7 +198,7 @@ mod tests {
 
         let before = Before::look(&dir, &undo, "").unwrap();
         assert!(before.complete);
-        assert_eq!(before.after(&mut undo).0, "");
+        assert_eq!(before.after(&mut undo).said, "");
         assert!(undo.pop().is_none());
 
         let before = Before::look(&dir, &undo, "").unwrap();
@@ -185,7 +208,7 @@ mod tests {
         fs::write(at("a.txt"), "new").unwrap();
         fs::create_dir(at("out")).unwrap();
         fs::write(at("out/f.txt"), "f").unwrap();
-        let said = before.after(&mut undo).0;
+        let said = before.after(&mut undo).said;
         assert_eq!(said, "[removed 3: b.txt, big.bin, sub/]\n[changed 1: a.txt]\n[new 2: e.txt, out/]");
         // Another process can do it too.
         let mut undo = Undo::new(base.join("undo"));
@@ -221,7 +244,9 @@ mod tests {
             // This writes into the file that is there.
             fs::write(dir.join(name), "\n").unwrap();
         }
-        assert_eq!(before.after(&mut undo).0, "[changed 2: data.csv, other.csv]");
+        let done = before.after(&mut undo);
+        assert_eq!(done.said, "[changed 2: data.csv, other.csv]\n[undo can't bring back 1: other.csv]");
+        assert_eq!(done.lost, [dir.canonicalize().unwrap().join("other.csv")]);
         undo.pop().unwrap();
         assert!(fs::read(dir.join("data.csv")).unwrap() == data);
         // shortcut: this one is lost. Copy all if disks get faster.
@@ -240,10 +265,10 @@ mod tests {
         for name in [".git/index", ".git/refs/new", "code.rs"] {
             fs::write(dir.join(name), "22").unwrap();
         }
-        assert_eq!(before.after(&mut undo).0, "[changed 1: .git/]\n[new 2: .git/, code.rs]");
+        assert_eq!(before.after(&mut undo).said, "[changed 1: .git/]\n[new 2: .git/, code.rs]");
         let before = Before::look(&dir, &undo, "").unwrap();
         fs::remove_file(dir.join("film.iso")).unwrap();
-        let said = before.after(&mut undo).0;
+        let said = before.after(&mut undo).said;
         assert!(said.starts_with("[removed 1: film.iso]\n[kept for undo, so the disk has no more room yet."), "{said}");
         fs::remove_dir_all(base).unwrap();
     }
@@ -272,6 +297,29 @@ mod tests {
         assert_eq!(fs::read_link(dir.join("link")).unwrap(), Path::new("b"));
         assert!(!dir.join("b").is_symlink());
         assert_eq!(fs::read_to_string(dir.join("link")).unwrap(), "b");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn some_of_it_can_be_undone() {
+        let base = std::env::temp_dir().join(format!("sahayak-keep-{}", crate::sys::new_id()));
+        let (dir, mut undo) = (base.join("work"), Undo::new(base.join("undo")));
+        fs::create_dir_all(dir.join("src")).unwrap();
+        for name in ["a", "b", "src/c"] {
+            fs::write(dir.join(name), name).unwrap();
+        }
+        let before = Before::look(&dir, &undo, "").unwrap();
+        fs::remove_file(dir.join("a")).unwrap();
+        fs::remove_file(dir.join("b")).unwrap();
+        fs::remove_dir_all(dir.join("src")).unwrap();
+        before.after(&mut undo);
+        assert!(undo.pop_only(|_| false).is_none());
+        let done = undo.pop_only(|p| p.ends_with("a") || p.ends_with("src") || p.ends_with("c")).unwrap();
+        assert!(done.matches("restored").count() == 3 && !dir.join("b").exists(), "{done}");
+        assert_eq!(fs::read_to_string(dir.join("src/c")).unwrap(), "src/c");
+        // The rest is still one step.
+        undo.pop().unwrap();
+        assert!(dir.join("b").exists() && undo.pop().is_none());
         fs::remove_dir_all(base).unwrap();
     }
 

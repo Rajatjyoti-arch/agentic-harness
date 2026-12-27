@@ -34,6 +34,9 @@ impl Agent {
             }
         }
         for m in &old {
+            if let Some(request) = m.request() {
+                self.hear(request);
+            }
             if let Msg::User { text, skip } = m {
                 let told = text.get(..*skip).unwrap_or("");
                 self.described.extend(self.names.iter().filter(|n| told.contains(&format!("\n- {n}: "))).cloned());

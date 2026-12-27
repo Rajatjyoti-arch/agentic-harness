@@ -564,30 +564,96 @@ fn what_a_command_deletes_can_be_brought_back() {
 }
 
 #[test]
+#[cfg(unix)] // for its commands
 fn what_the_user_wants_to_keep_comes_back_at_once() {
     on(async {
         if !exec::sandbox_available() {
             eprintln!("skipped: no sandbox here");
             return;
         }
-        let files = [("a.txt", "1"), ("b.txt", "2"), ("c.log", "3")];
-        // Meant to spare the .txt files, but it doesn't.
-        let wrong = || run("rm -rf *[^.txt]*");
-        let script = vec![wrong(), wrong(), run("rm c.log"), say("It removed c.log.")];
+        let mut files = vec![("a.txt", "1"), ("b.txt", "2"), ("c.log", "3"), ("src/d.log", "4")];
+        // The sandbox needs the last two.
+        files.extend([(".git/HEAD", "x"), (".git/config", "x"), (".git/hooks/x", "x")]);
+        let all = "a.txt b.txt c.log src/d.log .git/HEAD";
+        for (request, command, left, told) in [
+            // Meant to spare the .txt files, but it doesn't. The rest of it is right.
+            (
+                "delete all files but the .txt files",
+                "rm -f *[^.txt]*",
+                "a.txt b.txt src/d.log .git/HEAD",
+                "[removed 3: a.txt, b.txt, c.log]\n[brought back a.txt, b.txt: the user wants that left alone]",
+            ),
+            ("delete everything except src and a.txt", "rm -rf *", "a.txt src/d.log .git/HEAD", "[brought back a.txt, src/:"),
+            // Nobody says "all but .git".
+            ("delete all files except a.txt", "find . -type f ! -name a.txt -delete", "a.txt .git/HEAD", "[brought back .git/:"),
+            (
+                "remove all logs, but not in subfolders", "find . -name '*.log' -delete", "a.txt b.txt src/d.log .git/HEAD",
+                "[brought back src/d.log:",
+            ),
+            // What was moved is somewhere else.
+            (
+                "clean up, but don't touch b.txt",
+                "mkdir old; mv *.txt old",
+                all,
+                "Taken back, so nothing is changed now: this removed or changed b.txt, which",
+            ),
+            (
+                "clean up, but don't touch b.txt",
+                "rm b.txt",
+                all,
+                "Taken back, so nothing is changed now: this removed or changed b.txt, which",
+            ),
+        ] {
+            let w = World::new(Mode::Auto, 8192, vec![run(command), say("This is what I did.")]).await.with(&files);
+            let mut a = w.agent();
+            a.turn(request).await.unwrap();
+            for name in all.split(' ') {
+                assert_eq!(w.dir.join(name).exists(), left.split(' ').any(|l| l == name), "{request}: {name}");
+            }
+            assert!(!w.dir.join("old").exists());
+            let said = w.msgs(1).last().unwrap()["content"].as_str().unwrap().to_string();
+            assert!(said.contains(told), "{request}: {said}");
+            // The rest can still be undone.
+            a.undo.pop();
+            assert!(all.split(' ').all(|name| w.dir.join(name).exists()) && a.undo.pop().is_none(), "{request}");
+        }
+    });
+}
+
+#[test]
+#[cfg(unix)] // for its commands
+fn what_the_user_wants_to_keep_is_kept_in_the_whole_conversation() {
+    on(async {
+        if !exec::sandbox_available() {
+            eprintln!("skipped: no sandbox here");
+            return;
+        }
+        let write = |name: &str| call("write", json!({"path": name, "content": "x"}));
+        let script = vec![
+            // Whoever changed the notes, it wasn't this command. It may have been the user.
+            run("sh build.sh"),
+            say("It is built. Shall I clean up?"),
+            run("rm -f *"),
+            write("notes.md"),
+            say("a.tmp is gone. I could not change notes.md, because you want it left alone."),
+            write("notes.md"),
+            say("I changed notes.md."),
+        ];
+        let files = [("notes.md", "old"), ("a.tmp", "1"), ("build.sh", "echo mine >> notes.md")];
         let w = World::new(Mode::Auto, 8192, script).await.with(&files);
+        let notes = || std::fs::read_to_string(w.dir.join("notes.md")).unwrap();
         let mut a = w.agent();
-        let t = a.turn("delete all files but the .txt files").await.unwrap();
-        assert!(clean(&t), "{:?}", t.problems);
-        let told = w.msgs(1).last().unwrap()["content"].as_str().unwrap().to_string();
-        assert!(told.starts_with("Taken back, so nothing is changed now: this removed or changed a.txt, b.txt, which"), "{told}");
-        assert!(told.contains("find FOLDER -type f ! -name '*.txt' -delete"), "{told}");
-        assert_eq!(t.receipts.len(), 2, "the second try would be no better");
-        assert!(w.dir.join("a.txt").exists() && w.dir.join("b.txt").exists() && !w.dir.join("c.log").exists());
-        assert!(a.undo.pop().unwrap().contains("c.log") && a.undo.pop().is_none(), "only one step is left to undo");
-        let edit = call("write", json!({"path": "a.txt", "content": "x"}));
-        let w = World::new(Mode::Auto, 8192, vec![edit, say("a.txt was left alone.")]).await.with(&files);
-        w.agent().turn("tidy up these files, but don't touch a.txt").await.unwrap();
-        assert_eq!(std::fs::read_to_string(w.dir.join("a.txt")).unwrap(), "1");
+        a.turn("Run build.sh. Don't touch notes.md, I'm working on it.").await.unwrap();
+        assert_eq!(notes(), "oldmine\n");
+        assert!(w.msgs(1).last().unwrap()["content"].as_str().unwrap().contains("[notes.md changed too, which"));
+        // Another process goes on with it.
+        drop(a);
+        let mut a = w.agent_in(Session::last(&w.home, &w.dir).unwrap());
+        a.turn("yes, please do that").await.unwrap();
+        assert!(!w.dir.join("a.tmp").exists() && notes() == "oldmine\n");
+        assert!(w.last().contains("not done: the user wants") && w.last().contains("notes.md left alone"), "{}", w.last());
+        a.turn("Now write an x into notes.md").await.unwrap();
+        assert_eq!(notes(), "x");
     });
 }
 

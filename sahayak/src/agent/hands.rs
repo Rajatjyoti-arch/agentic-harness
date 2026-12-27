@@ -2,9 +2,10 @@
 
 use super::*;
 use crate::exec::{End, Fence, Job};
-use crate::keep::Before;
+use crate::keep::{self, Before, Changes};
 use crate::policy::{self, Mode, Risk, Setting, Verdict};
 use crate::receipts::hide_secrets;
+use crate::spare::covers;
 use crate::text::{bare, one_line, page};
 use crate::ui::Answer;
 use crate::verify::{CALCULATE, SAID_NO};
@@ -427,8 +428,8 @@ impl Agent {
                         return failed(format!("another agent already wrote {}. Use a different file.", path.display()));
                     }
                 }
-                let spared = crate::spare::spared(&self.last_request, &self.cwd);
-                if path.exists() && !spared.hit(&self.cwd, std::slice::from_ref(&path)).is_empty() {
+                let real = files::real(&path).unwrap_or_else(|| path.clone());
+                if !own && path.exists() && !self.spared.hit(&self.cwd, &[path.clone(), real]).is_empty() {
                     return failed(format!("not done: the user wants {} left alone", path.display()));
                 }
                 let may = self.rule(false, |r| if own { r.change_here() } else { r.change_file(&path) });
@@ -478,10 +479,14 @@ impl Agent {
         files::read_text(&path)
     }
 
-    /// Whether the user talks about something in /tmp.
-    fn means_real_tmp(&self) -> bool {
-        let there = |p: &Path| p.starts_with("/tmp") && !files::inside(&self.cwd, p);
-        self.last_request.split_whitespace().any(|w| there(Path::new(bare(w))))
+    /// What the user says once counts for the rest of the conversation.
+    pub(super) fn hear(&mut self, request: &str) {
+        // The task of a helper is in the words of the model.
+        if !self.helper {
+            self.spared.hear(request, &self.cwd);
+        }
+        let real = |p: &Path| p.starts_with("/tmp") && !files::inside(&self.cwd, p);
+        self.real_tmp |= request.split_whitespace().any(|w| real(Path::new(bare(w))));
     }
 
     /// Commands in the sandbox have a /tmp of their own, and small models like to put things there.
@@ -491,7 +496,7 @@ impl Agent {
             let c = self.shared.cfg.borrow();
             c.sandbox && c.mode != Mode::Full
         };
-        (on && exec::sandbox_available() && !self.means_real_tmp()).then(|| self.session.dir.join("tmp"))
+        (on && exec::sandbox_available() && !self.real_tmp).then(|| self.session.dir.join("tmp"))
     }
 
     /// Where a file is that the model names, and whether that is in its own /tmp.
@@ -601,6 +606,10 @@ impl Agent {
             return failed("Every command starts in the working folder again. Do it in one: cd ... && ...");
         }
         let risk = policy::risk(command);
+        // In a swarm nothing is kept to bring it back, because others are at work in the same folder.
+        if self.helper && risk != Risk::Reads && self.spared.meant(&self.cwd, &self.paths_in(command)) {
+            return failed(format!("not done: this could change {}, which the user wants left alone", self.spared.names()));
+        }
         let programs = if let Risk::Changes(p) = &risk { p.clone() } else { vec![] };
         let outside: Vec<String> = programs.iter().map(|p| format!("out:{p}")).collect();
         let (minutes, offline, fenced, trusted) = {
@@ -612,11 +621,12 @@ impl Agent {
             (c.command_minutes, c.offline, fenced, trusted && !c.offline)
         };
         let names_tmp = command.contains("/tmp");
-        let boxed = fenced && exec::sandbox_available() && !(names_tmp && risk != Risk::Reads && self.means_real_tmp());
+        let boxed = fenced && exec::sandbox_available() && !(names_tmp && risk != Risk::Reads && self.real_tmp);
         let background = policy::in_background(command);
         // Another agent may be at work in the same folder, and a program in the background goes on.
         let keep = risk != Risk::Reads && !self.helper && !background;
-        let look = |me: &Self| keep.then(|| Before::look(&me.cwd, &me.undo, command)).flatten();
+        let about = format!("{command} {} {}", self.last_request, self.spared.names());
+        let look = |me: &Self| keep.then(|| Before::look(&me.cwd, &me.undo, &about)).flatten();
         let rule = |me: &Self, undoable| me.rule(boxed, |r| Setting { undoable, ..*r }.command(command));
         // This takes a while in a big folder, so not before a question that is asked in any case.
         let mut before = if rule(self, true) == Verdict::Allow { look(self) } else { None };
@@ -688,19 +698,17 @@ impl Agent {
             End::Cancelled => (false, "\n[stopped by the user]".into()),
         };
         let (mut text, mut same) = (format!("{}{note}", out.text), looks);
-        let steps = self.undo.steps();
-        if let Some((changes, touched)) = before.map(|b| b.after(&mut self.undo)) {
-            if self.undo.steps() > steps
-                && let Some(why) = self.take_back(command, &touched)
-            {
-                return Did { ms: out.ms, ..failed(why) };
-            }
-            same = changes.is_empty();
-            let broken: String = touched.iter().take(3).map(|p| files::syntax(p)).collect();
+        if let Some(c) = before.map(|b| b.after(&mut self.undo)) {
+            let back = match self.bring_back(command, &c, asked) {
+                Ok(remark) => remark,
+                Err(why) => return Did { ms: out.ms, ..failed(why) },
+            };
+            same = c.said.is_empty();
+            let broken: String = c.touched.iter().take(3).map(|p| files::syntax(p)).collect();
             // "No output" alone would tell the model nothing about a pattern that fits no file.
-            let nothing = ok && text.trim().is_empty() && changes.is_empty();
-            text = [text.trim_end(), if nothing { "(no output, and no file here has changed)" } else { &changes }].join("\n");
-            text = text.trim().to_string() + &broken;
+            let nothing = ok && text.trim().is_empty() && same;
+            text = [text.trim_end(), if nothing { "(no output, and no file here has changed)" } else { &c.said }].join("\n");
+            text = text.trim().to_string() + &back + &broken;
         }
         let mut hints = if ok && same { self.hints(command, &out).await } else { vec![] };
         if ok && (same || verify::whole_tree(&self.last_request)) {
@@ -722,26 +730,81 @@ impl Agent {
         Did { ok, looks, content: looks, out: text, ms: out.ms }
     }
 
-    /// Takes a command back if it touched something that the user wants left alone, and says so.
-    fn take_back(&mut self, command: &str, touched: &[PathBuf]) -> Option<String> {
-        let spared = crate::spare::spared(&self.last_request, &self.cwd);
-        let hit = spared.hit(&self.cwd, touched);
-        let names: Vec<String> =
-            hit.iter().take(6).map(|p| p.strip_prefix(&self.cwd).unwrap_or(p).display().to_string()).collect();
-        let back = if hit.is_empty() { return None } else { self.undo.pop()? };
-        let how = if policy::parts(command).iter().any(|p| p[0] == "rm") {
-            spared.all_but()
-        } else if command.contains("find ") && names.concat().contains(['/', '\\']) && !command.contains("-maxdepth") {
-            " To stay out of subfolders, find needs -maxdepth 1.".into()
-        } else {
-            String::new()
+    /// The paths and patterns in a command.
+    fn paths_in(&self, command: &str) -> Vec<PathBuf> {
+        let at = self.works_in(command);
+        let at = files::real(&at).unwrap_or(at);
+        let parts = policy::parts(command);
+        let words = parts.iter().filter(|p| p[0] != "cd").flat_map(|p| &p[1..]);
+        words.filter(|w| !w.is_empty() && !w.starts_with('-')).map(|w| files::resolve(&at, w)).collect()
+    }
+
+    /// Brings back what the user wants left alone, if the command removed or changed it, and says so.
+    /// An error means that nothing is left of what the command did.
+    fn bring_back(&mut self, command: &str, c: &Changes, asked: bool) -> Result<String, String> {
+        let cwd = files::real(&self.cwd).unwrap_or_else(|| self.cwd.clone());
+        let gone = |p: &Path| p.symlink_metadata().is_err();
+        let mut hit = self.spared.hit(&cwd, &c.touched);
+        // Without its HEAD it is no repository any more, and nobody says "all files except .git".
+        if !self.last_request.contains(".git")
+            && !(asked && command.contains(".git"))
+            && c.touched.iter().any(|p| p.ends_with(".git/HEAD") && gone(p))
+        {
+            hit.extend(c.touched.iter().filter(|p| p.components().any(|c| c.as_os_str() == ".git")));
+        }
+        let said = self.paths_in(command);
+        let named = |p: &Path| {
+            let below = p.strip_prefix(&cwd).unwrap_or(p);
+            below.components().any(|c| verify::whole(command, &c.as_os_str().to_string_lossy()))
         };
-        let more = if hit.len() > 6 { format!(" and {} more", hit.len() - 6) } else { String::new() };
-        let lost: String = back.lines().filter(|l| l.starts_with("couldn't")).map(|l| format!("\n{l}")).collect();
-        Some(format!(
-            "{TAKEN_BACK}, so nothing is changed now: this removed or changed {}{more}, which the user wants left alone. Do it again without that.{how}{lost}",
-            names.join(", ")
-        ))
+        // Somebody else may be at work on the rest, such as the user. And what they said yes to by
+        // name, they want.
+        let ours = |p: &Path| if named(p) { !asked } else { gone(p) || covers(&said, p) };
+        let (back, stay): (Vec<&PathBuf>, Vec<&PathBuf>) = hit.into_iter().partition(|p| ours(p));
+        let mut remark = String::new();
+        if !stay.is_empty() {
+            let what = if stay.iter().all(|p| gone(p)) { "is gone" } else { "changed" };
+            let names = keep::names(&cwd, &stay).1;
+            self.ui.warn(&format!("{names} {what} too, which you wanted left alone. /undo takes that back."));
+            remark = format!("\n[{names} {what} too, which the user wants left alone]");
+        }
+        if back.is_empty() {
+            return Ok(remark);
+        }
+        // What was moved is somewhere else now. Then only all of it can be taken back.
+        let all = if c.new { back.iter().any(|p| gone(p)) } else { back.len() == c.touched.len() };
+        // With the folders they are in.
+        let with: HashSet<&Path> = back.iter().flat_map(|p| p.ancestors()).collect();
+        let done = self.undo.pop_only(|p| if all { !stay.iter().any(|s| *s == p) } else { with.contains(p) });
+        let (lost, back): (Vec<&PathBuf>, Vec<&PathBuf>) = back.into_iter().partition(|p| c.lost.contains(p));
+        let mut trouble: Vec<String> = vec![];
+        for l in done.iter().flat_map(|d| d.lines()) {
+            if l.starts_with("couldn't") {
+                trouble.push(l.into());
+            } else if l.contains("(what was there") {
+                self.ui.quiet(l);
+            }
+        }
+        if !lost.is_empty() {
+            trouble.push(format!("couldn't bring back {}: there is no copy", keep::names(&cwd, &lost).1));
+        }
+        for t in trouble {
+            self.ui.warn(&t);
+            remark.push_str(&format!("\n[{t}]"));
+        }
+        let names = keep::names(&cwd, &back).1;
+        if all {
+            let flat = command.contains("find ") && names.contains(['/', '\\']) && !command.contains("-maxdepth");
+            let how = if flat { " To stay out of subfolders, find needs -maxdepth 1." } else { "" };
+            return Err(format!(
+                "{TAKEN_BACK}, so nothing is changed now: this removed or changed {names}, which the user wants left alone. Do it again without that.{how}{remark}"
+            ));
+        }
+        if !back.is_empty() {
+            self.ui.quiet(&format!("brought back {names}, which you wanted left alone"));
+            remark.push_str(&format!("\n[brought back {names}: the user wants that left alone]"));
+        }
+        Ok(remark)
     }
 
     /// What the output of a command that changed nothing doesn't say by itself.
