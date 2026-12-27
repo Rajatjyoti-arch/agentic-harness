@@ -974,6 +974,7 @@ fn only_does_what_the_user_wants() {
     });
 }
 
+#[cfg(unix)] // for its command
 #[test]
 fn a_list_says_how_long_it_is_if_the_user_wants_to_know() {
     on(async {
@@ -988,6 +989,7 @@ fn a_list_says_how_long_it_is_if_the_user_wants_to_know() {
     });
 }
 
+#[cfg(unix)] // for its commands
 #[test]
 fn a_pattern_too_many_is_no_failure() {
     on(async {

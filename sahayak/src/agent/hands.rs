@@ -112,7 +112,7 @@ impl Agent {
     }
 
     /// The first command of the cheat sheet, if it only looks and is quick.
-    pub(super) fn from_sheet(&self, sheet: &str, name: &str) -> Option<Call> {
+    pub(super) fn sheet_first(&self, sheet: &str, name: &str) -> Option<Call> {
         let command = sheet.lines().nth(1)?.split("   (").next()?.to_string();
         let looks = ["find ", "grep ", "diff ", "du "].iter().any(|p| command.starts_with(p));
         files::walk(&files::resolve(&self.cwd, name), 20_000, Duration::from_millis(300))?;
@@ -1024,7 +1024,7 @@ impl Agent {
         let all: Vec<&str> = out.lines().map(|l| l.trim_matches('\'')).filter(|l| !l.is_empty()).collect();
         let whole = |l: &&&str| all.len() > 1 && all.iter().all(|other| other.starts_with(**l));
         let is = |l: &&&str| files::resolve(&at, l).symlink_metadata().is_ok_and(|m| m.is_dir());
-        let (folders, rest): (Vec<&str>, Vec<&str>) = all.iter().filter(|l| !whole(l)).partition(|l| is(&l));
+        let (folders, rest): (Vec<&str>, Vec<&str>) = all.iter().filter(|l| !whole(l)).partition(|l| is(l));
         if folders.len() + rest.len() < 2 || rest.first().is_some_and(|l| files::resolve(&at, l).symlink_metadata().is_err()) {
             return None;
         }

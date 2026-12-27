@@ -411,7 +411,7 @@ impl Agent {
         }
         if !fails
             && trying == "first"
-            && let Some(step) = self.from_sheet(&sheet, about.unwrap_or("."))
+            && let Some(step) = self.sheet_first(&sheet, about.unwrap_or("."))
         {
             (first, from_sheet) = (Some(step), true);
         }

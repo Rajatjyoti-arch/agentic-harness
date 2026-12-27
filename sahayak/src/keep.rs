@@ -326,15 +326,16 @@ mod tests {
         }
         assert!(!at("videos").exists() && !at("d.mp4").exists());
 
-        // Here the new file is all there is of the old one, so it stays.
-        for how in ["cat a.mp4 b.mp4 > both && rm a.mp4 b.mp4", "cp old/c.mp4 c.bak && printf x >> old/c.mp4"] {
+        // Here the new file is all there is of the old one, so it stays. `cp` leaves out the zeros, because
+        // there isn't much room here in a container.
+        for how in ["cp a.mp4 more && printf x >> more && rm a.mp4", "cp old/c.mp4 c.bak && printf x >> old/c.mp4"] {
             let before = Before::look(&dir, &undo, "").unwrap();
             assert!(std::process::Command::new("sh").args(["-c", how]).current_dir(&dir).status().unwrap().success());
             let done = before.after(&mut undo);
             assert!(!done.lost.is_empty() && done.moved.is_empty(), "{how}");
             undo.pop();
         }
-        assert_eq!(fs::metadata(at("both")).unwrap().len(), 2 * ROOM + 3);
+        assert_eq!(fs::metadata(at("more")).unwrap().len(), ROOM + 2);
         assert_eq!(fs::metadata(at("c.bak")).unwrap().len(), ROOM + 3);
         for d in [dir, home] {
             fs::remove_dir_all(d).unwrap();
