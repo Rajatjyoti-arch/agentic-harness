@@ -19,11 +19,13 @@ struct Failure {
 /// How many are shown in full.
 const FULL: usize = 3;
 
+const TRACE: &str = "Traceback (most recent call last):";
+
 pub fn digest(out: &str, cwd: &Path) -> Option<String> {
     let (mut all, mut name, mut lines) = (Vec::<Failure>::new(), "", out.lines().peekable());
     while let Some(l) = lines.next() {
         name = l.strip_prefix("ERROR: ").or(l.strip_prefix("FAIL: ")).unwrap_or(name);
-        if l != "Traceback (most recent call last):" {
+        if l != TRACE {
             continue;
         }
         let mut own = Vec::new();
@@ -32,12 +34,8 @@ pub fn digest(out: &str, cwd: &Path) -> Option<String> {
         }
         let mut error = one_line(lines.next().unwrap_or(""), 400);
         error.push_str(&kinds(&error).unwrap_or_default());
-        if error.contains(" chars]") {
-            // It is too long to be shown, so this is what counts.
-            let first =
-                lines.by_ref().take_while(|l| !l.starts_with("====")).skip_while(|l| !l.starts_with("First diff")).take(3);
-            error.push_str(&first.map(|l| format!("\n{}", one_line(l, 300))).collect::<String>());
-        }
+        let notes: Vec<&str> = std::iter::from_fn(|| lines.next_if(|l| !l.starts_with("====") && *l != TRACE)).collect();
+        error.push_str(&difference(&notes).unwrap_or_default());
         let (Some((test, line)), Some((last, at))) = (own.first(), own.last()) else { continue };
         let place = match std::fs::read_to_string(last).ok().filter(|_| last != test) {
             Some(text) => {
@@ -96,6 +94,21 @@ fn kinds(error: &str) -> Option<String> {
     (a != b).then(|| format!(" (one is {a}, the other {b})"))
 }
 
+/// Python's notes about two lists that differ, in one line. In two long lists small models don't see
+/// that only the last item is missing.
+fn difference(notes: &[&str]) -> Option<String> {
+    let after = |what: &str, n: usize| {
+        let i = notes.iter().position(|l| l.starts_with(what))?;
+        Some((notes[i].trim_end_matches(':').rsplit(' ').next()?, one_line(notes.get(i + n)?, 200)))
+    };
+    if let (Some((at, a)), Some((_, b))) = (after("First differing element", 1), after("First differing element", 2)) {
+        return Some(format!(" (the first difference is at index {at}: {a} and {b})"));
+    }
+    let more = notes.iter().find(|l| l.contains(" contains ") && l.ends_with(" additional elements."))?;
+    let (which, how_many) = (more.split(' ').next()?.to_lowercase(), more.split(' ').rev().nth(2)?);
+    Some(format!(" (the {which} one has {how_many} more at its end: {})", after("First extra element", 1)?.1))
+}
+
 /// The file and line in `  File "/a/b.py", line 3, in f`.
 fn frame(l: &str) -> Option<(PathBuf, usize)> {
     let (path, rest) = l.trim().strip_prefix("File \"")?.split_once("\", line ")?;
@@ -149,9 +162,32 @@ mod tests {
             "{:?}",
             digest(&out, &dir)
         );
+        // An error while another one was handled: the last one counts.
+        let first = format!(
+            "  File \"{d}/m_test.py\", line 6, in test_b\n    x\n  File \"{d}/m.py\", line 1, in f\n    x\nValueError: x\n"
+        );
+        let then = first.replace("ValueError: x", "KeyError: 'x'");
+        let out = format!(
+            "===\nERROR: test_b (m_test.T.test_b)\n---\n{TRACE}\n{first}\nDuring handling of the above exception, another exception occurred:\n\n{TRACE}\n{then}\n---\nRan 2 tests in 0.001s\n"
+        );
+        let said = digest(&out, &dir).unwrap();
+        assert!(said.contains("KeyError: 'x'") && !said.contains("ValueError") && said.ends_with("1 of 2 failed."), "{said}");
         assert_eq!(digest("test result: FAILED. 1 passed; 1 failed", &dir), None);
         assert_eq!(kinds("AssertionError: 'A' != ['A']").as_deref(), Some(" (one is a string, the other a list)"));
         assert_eq!(kinds("AssertionError: None != 3").as_deref(), Some(" (one is None, the other a number)"));
+        let notes = [
+            "",
+            "Second list contains 2 additional elements.",
+            "First extra element 1:",
+            "' A '",
+            "",
+            "- ['B']",
+            "+ ['B', ' A ', 'C']",
+        ];
+        assert_eq!(difference(&notes).as_deref(), Some(" (the second one has 2 more at its end: ' A ')"));
+        let notes = ["", "First differing element 1:", "'B'", "'B B'", "", "First list contains 1 additional elements."];
+        assert_eq!(difference(&notes).as_deref(), Some(" (the first difference is at index 1: 'B' and 'B B')"));
+        assert_eq!(difference(&["", "- abc", "+ abd"]), None);
         assert!(kinds("AssertionError: 9.79 != 9.78").unwrap().starts_with(" (nearly right"));
         assert_eq!((kinds("AssertionError: 1.5 != 9.78"), kinds("AssertionError: 1000 != 1001")), (None, None));
         assert_eq!((kinds("AssertionError: 1 != 2"), kinds("AssertionError: ValueError not raised")), (None, None));

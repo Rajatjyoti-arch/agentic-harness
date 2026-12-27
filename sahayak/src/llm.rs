@@ -2,7 +2,7 @@
 //! make the model read something twice, and never leave the user staring at a blank screen.
 
 use crate::cancel::Cancel;
-use crate::msg::{Call, Msg, ToolDef};
+use crate::msg::{Call, Msg, ToolDef, spaced};
 use crate::{repair, web};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -70,6 +70,8 @@ pub enum Live<'a> {
     },
     Thinking(&'a str),
     Text(&'a str),
+    /// A tool call as far as it is written.
+    Call(&'a str),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -154,6 +156,26 @@ pub enum Thoughts {
     Long,
 }
 
+/// What `/api/show` tells about a model.
+#[derive(Clone, Copy)]
+struct Kind {
+    thoughts: Thoughts,
+    /// It has learned to write tool calls the way Qwen and Hermes models do. Ollama reads those too,
+    /// but passes them on only when they are complete, and gives up on the whole reply if one is not.
+    /// Read here, a file can be watched while it is written, and stopped if it goes round in circles.
+    writes_calls: bool,
+}
+
+/// What those models have learned about tools, before and after the list. Others understand it too.
+const TOOLS: [&str; 2] = [
+    "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function \
+     signatures within <tools></tools> XML tags:\n<tools>\n",
+    "\n</tools>\n\nFor each function call, return a json object with function name and arguments within \
+     <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": \
+     <args-json-object>}\n</tool_call>",
+];
+const CALL: &str = "<tool_call>";
+
 /// A request can be made in two parts, so that a thought ends when we want it to.
 enum Part<'a> {
     All,
@@ -171,7 +193,7 @@ pub struct Llm {
     pub ep: Endpoint,
     http: reqwest::Client,
     without: Mutex<Without>,
-    thoughts: tokio::sync::OnceCell<Thoughts>,
+    kind: tokio::sync::OnceCell<Kind>,
 }
 
 const RETRIES: u32 = 3;
@@ -186,11 +208,11 @@ impl Llm {
             .user_agent(concat!("sahayak/", env!("CARGO_PKG_VERSION")))
             .build()
             .unwrap_or_default();
-        Self { ep, http, without: Mutex::new(Without::default()), thoughts: tokio::sync::OnceCell::new() }
+        Self { ep, http, without: Mutex::new(Without::default()), kind: tokio::sync::OnceCell::new() }
     }
 
     pub async fn chat(&self, ask: &Ask<'_>, cancel: &Cancel, live: &dyn Fn(Live<'_>)) -> Result<Reply, LlmError> {
-        if ask.think || self.thoughts().await != Thoughts::Short {
+        if self.kind().await.thoughts != Thoughts::Short || ask.think {
             return self.send(ask, &Part::All, cancel, live).await;
         }
         // The thought comes back as a finished one, and the model goes on from there. This costs
@@ -242,7 +264,7 @@ impl Llm {
     }
 
     fn body(&self, ask: &Ask<'_>, part: &Part<'_>, without: Without) -> Value {
-        let plain = without.tools;
+        let plain = without.tools || self.kind.get().is_some_and(|k| k.writes_calls);
         let mut msgs: Vec<Value> = ask
             .msgs
             .iter()
@@ -253,11 +275,8 @@ impl Llm {
             })
             .collect();
         if plain && !ask.tools.is_empty() {
-            let list: Vec<String> = ask.tools.iter().map(crate::shelf::describe).collect();
-            let how = format!(
-                "\n\nTools:\n{}\n\nTo use one, reply with only:\n<tool_call>\n{{\"name\": \"...\", \"arguments\": {{...}}}}\n</tool_call>",
-                list.join("\n")
-            );
+            let list: Vec<String> = ask.tools.iter().map(|t| spaced(&t.to_json())).collect();
+            let how = TOOLS.join(&list.join("\n"));
             if let Some(Value::String(s)) = msgs.first_mut().and_then(|m| m.get_mut("content")) {
                 s.push_str(&how);
             }
@@ -352,7 +371,7 @@ impl Llm {
         let mut buf: Vec<u8> = Vec::new();
         let mut reply = Reply::default();
         let mut first = None;
-        let mut said = 0;
+        let (mut said, mut circles) = (0, false);
         'reply: loop {
             let quiet = first.is_none();
             let chunk = ticking(resp.chunk(), cancel, || {
@@ -380,7 +399,7 @@ impl Llm {
                         }
                         Piece::Text(s) => {
                             first.get_or_insert_with(|| begin.elapsed());
-                            live(Live::Text(&s));
+                            live(reply.text.find(CALL).map_or(Live::Text(&s), |i| Live::Call(&reply.text[i..])));
                         }
                     }
                 }
@@ -391,13 +410,14 @@ impl Llm {
                     && reply.calls.is_empty()
                     && (ask.enough)(told)
                 {
-                    break;
+                    break 'reply;
                 }
                 // Small models can go round in circles until the output limit, which takes minutes.
                 // Leaving stops the server too.
                 for s in [&mut reply.text, &mut reply.thought] {
                     if let Some(end) = crate::text::repeats(s) {
                         s.truncate(end);
+                        circles = true;
                         break 'reply;
                     }
                 }
@@ -408,6 +428,7 @@ impl Llm {
             parse.line(line.trim(), &mut reply).map_err(Fail::Final)?;
         }
         parse.finish(&mut reply);
+        reply.cut |= circles && reply.text.rfind(CALL) > reply.text.rfind("</tool_call>");
         if reply.stats.output == 0 {
             reply.stats.output = said;
         }
@@ -416,13 +437,20 @@ impl Llm {
         reply.stats.first_ms = first.map_or(reply.stats.total_ms, |d| d.as_millis() as u64);
 
         if reply.calls.is_empty() {
-            let (calls, rest) = repair::calls_in_text(&reply.text, ask.names);
+            let (mut calls, rest) = repair::calls_in_text(&reply.text, ask.names);
             if !calls.is_empty() {
                 reply.text = rest;
-                reply.calls = calls.into_iter().map(|(name, args)| Call { id: String::new(), name, args }).collect();
+            } else if let Some(i) = reply.text.find(CALL).filter(|_| reply.cut) {
+                // Whatever this was going to be, it is no answer.
+                reply.text.truncate(i);
+                calls.push((String::new(), Value::Null));
             }
+            reply.calls = calls.into_iter().map(|(name, args)| Call { id: String::new(), name, args }).collect();
         }
-        reply.text = reply.text.trim().to_string();
+        // In front of a call it stays as it is, but for the line break that is always added there. If
+        // the server finds just what the model wrote, it needn't read the call again.
+        let whole = if reply.calls.is_empty() { reply.text.trim() } else { reply.text.strip_suffix('\n').unwrap_or(&reply.text) };
+        reply.text = whole.to_string();
         Ok(reply)
     }
 
@@ -472,8 +500,13 @@ impl Llm {
     /// Some models always reason first, whatever they are told. Ollama's `qwen3:4b` is one. The
     /// reasoning then has to be asked for, or it comes back mixed into the answer.
     pub async fn thoughts(&self) -> Thoughts {
+        self.kind().await.thoughts
+    }
+
+    async fn kind(&self) -> Kind {
+        let unknown = Kind { thoughts: Thoughts::None, writes_calls: false };
         if self.ep.api != Api::Ollama {
-            return Thoughts::None;
+            return unknown;
         }
         let look = || async {
             let url = format!("{}/api/show", self.ep.url.trim_end_matches('/'));
@@ -481,16 +514,19 @@ impl Llm {
             let r = self.http.post(url).timeout(Duration::from_secs(10)).body(body).send().await?;
             let v: Value = serde_json::from_str(&r.text().await?).unwrap_or_default();
             let always = v["model_info"]["general.finetune"].as_str().is_some_and(|f| f.contains("Thinking"));
+            let template = v["template"].as_str().unwrap_or("");
             // Whether its replies start inside a thought and may go on after a given one.
-            let open = v["template"].as_str().is_some_and(|t| t.contains("<think>\n{{") && t.contains("{{ .Thinking }}</think>"));
-            Ok::<_, reqwest::Error>(match (always, open) {
+            let open = template.contains("<think>\n{{") && template.contains("{{ .Thinking }}</think>");
+            let thoughts = match (always, open) {
                 (false, _) => Thoughts::None,
                 (true, true) => Thoughts::Short,
                 (true, false) => Thoughts::Long,
-            })
+            };
+            let text = std::env::var("SAHAYAK_TRY").is_ok_and(|e| e.contains("text"));
+            Ok::<_, reqwest::Error>(Kind { thoughts, writes_calls: text && template.contains("<args-json-object>") })
         };
         // Asked again next time if the server didn't answer.
-        self.thoughts.get_or_try_init(look).await.copied().unwrap_or(Thoughts::None)
+        self.kind.get_or_try_init(look).await.copied().unwrap_or(unknown)
     }
 
     /// Asks Ollama to load the model and the fixed prompt now, so the first question is quick.

@@ -371,7 +371,8 @@ fn hint(p: &Proof) -> Option<&str> {
 
 /// The hint in the last result that showed something. A command that deletes a file shows nothing.
 fn last_hint(proofs: &[Proof]) -> Option<&str> {
-    proofs.iter().rev().find(|p| p.ok && (p.looks || hint(p).is_some())).and_then(hint)
+    let shows = |p: &Proof| p.looks || p.out.lines().any(|l| !l.trim().is_empty() && !l.starts_with(['[', '(']));
+    proofs.iter().rev().find(|p| p.ok && (shows(p) || hint(p).is_some())).and_then(hint)
 }
 
 /// Whether a request is about a folder with everything below it.
@@ -876,8 +877,13 @@ pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) ->
         || says_nothing_found(&prose)
         || mentions(&low_prose, &low_request, GAVE_UP)
         || ["already", "needed", "necessary"].iter().any(|w| low_prose.contains(w));
-    if problems.is_empty() && proofs.iter().all(|p| p.looks) && !has_reason && wants_change(request) {
-        problems.push(Problem::OnlyLooked);
+    if problems.is_empty() && proofs.iter().all(|p| p.looks) && wants_change(request) {
+        let refuses = ["i cannot ", "i can't ", "i am unable ", "i'm unable ", "i am not able ", "i'm not able "];
+        if !has_reason {
+            problems.push(Problem::OnlyLooked);
+        } else if proofs.iter().all(|p| p.ok) && refuses.iter().any(|r| low_prose.contains(r)) {
+            problems.push(Problem::Refused);
+        }
     }
 
     let mut known = vec![request, background];

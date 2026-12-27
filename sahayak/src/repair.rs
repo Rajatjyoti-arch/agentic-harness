@@ -170,7 +170,7 @@ pub fn calls_in_text(text: &str, names: &[String]) -> (Vec<(String, Value)>, Str
         }
         if !found.is_empty() {
             rest.push_str(left);
-            return (found, rest.trim().to_string());
+            return (found, rest);
         }
     }
     // The whole reply is a bare call.
@@ -185,8 +185,8 @@ fn call_from(s: &str, names: &[String], tagged: bool) -> Option<(String, Value)>
     let v = if v["function"].is_object() { v["function"].clone() } else { v };
     let (key, name) =
         ["tool", "tool_name", "function", "action", "name"].iter().find_map(|k| Some((*k, v[*k].as_str()?.to_string())))?;
-    let known = if tagged { tool_name(&name, names).is_some() } else { names.contains(&name) };
-    if !known {
+    // With a tag it was meant to be one, and it helps the model to hear that there is no such tool.
+    if !names.contains(&name) && (!tagged || names.is_empty()) {
         return None;
     }
     let args = ["arguments", "args", "parameters", "input", "action_input"].iter().find_map(|k| v.get(*k)).cloned();
@@ -530,7 +530,7 @@ mod tests {
             &names,
         );
         assert_eq!(calls, vec![("run".into(), j!({"command": "ls"}))]);
-        assert_eq!(rest, "Let me look.");
+        assert_eq!(rest, "Let me look.\n");
 
         let (calls, _) = calls_in_text("```json\n{\"tool\": \"read\", \"path\": \"a.txt\"}\n```", &names);
         assert_eq!(calls, vec![("read".into(), j!({"path": "a.txt"}))]);

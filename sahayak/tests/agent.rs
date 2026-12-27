@@ -15,10 +15,11 @@ use sahayak::ui::Ui;
 use sahayak::verify::Problem;
 use sahayak::{exec, swarm, sys};
 use serde_json::{Value, json};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 
 fn say(text: &str) -> Value {
@@ -46,6 +47,8 @@ struct World {
     llm: Rc<Llm>,
     /// Every prompt the model server got.
     seen: Rc<RefCell<Vec<Value>>>,
+    /// How many lines of its replies somebody listened to.
+    heard: Rc<Cell<usize>>,
 }
 
 impl World {
@@ -59,6 +62,8 @@ impl World {
         let url = format!("http://{}", l.local_addr().unwrap());
         let seen: Rc<RefCell<Vec<Value>>> = Rc::default();
         let log = seen.clone();
+        let heard: Rc<Cell<usize>> = Rc::default();
+        let sent = heard.clone();
         tokio::task::spawn_local(async move {
             while let Ok((mut s, _)) = l.accept().await {
                 let Some(r) = request(&mut s).await else { continue };
@@ -93,8 +98,16 @@ impl World {
                     let mut all: Vec<Value> = lines.map(|l| json!({"message": {"content": l}, "done": false})).collect();
                     all.push(json!({"message": {"content": "", "tool_calls": reply["tool_calls"]}, "done": false}));
                     all.push(json!({"message": {"content": ""}, "done": true, "done_reason": why, "prompt_eval_count": tokens, "eval_count": 5}));
-                    let all: String = all.iter().map(|v| format!("{v}\n")).collect();
-                    respond(&mut s, "200 OK", "application/x-ndjson", &all).await;
+                    // A real one sends each line when it has it, and stops when nobody listens any more.
+                    let head = "HTTP/1.1 200 OK\r\ncontent-type: application/x-ndjson\r\nconnection: close\r\n\r\n";
+                    let mut open = s.write_all(head.as_bytes()).await.is_ok();
+                    for line in &all {
+                        open = open && s.write_all(format!("{line}\n").as_bytes()).await.is_ok();
+                        if open && all.len() < 100 {
+                            sent.set(sent.get() + 1);
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                    }
                 }
             }
         });
@@ -110,7 +123,7 @@ impl World {
             written: RefCell::default(),
             home: home.clone(),
         });
-        Self { home, dir, shared, llm, seen }
+        Self { home, dir, shared, llm, seen, heard }
     }
 
     fn with(self, files: &[(&str, &str)]) -> Self {
@@ -707,8 +720,11 @@ fn tests_run_by_themselves_until_they_pass() {
             w.last()
         );
         // Code that is only shown gets saved, and then the tests run.
-        let shown = "Here is one.py:\n\n```python\ndef one():\n    return 1\n```\n\nThe tests should pass now.";
-        let script = vec![call("read", json!({"path": "one.py"})), say(shown), say("one.py is finished, and its tests pass.")];
+        let shown = format!(
+            "Here is one.py:\n\n```python\ndef one():\n    return 1\n```\n\nThe tests should pass now.{}",
+            "\nThis is why.".repeat(50)
+        );
+        let script = vec![call("read", json!({"path": "one.py"})), say(&shown), say("one.py is finished, and its tests pass.")];
         let w = World::new(Mode::Auto, 8192, script).await.with(&files);
         let t = w.agent().turn(ask).await.unwrap();
         assert!(clean(&t) && t.calls == 3 && w.last().contains("ran by itself:"), "{:?} {}", t.problems, w.last());
@@ -716,9 +732,40 @@ fn tests_run_by_themselves_until_they_pass() {
         // Nobody waited for what comes after it.
         let all = Value::from(w.msgs(2)).to_string();
         assert!(all.contains("Here is one.py:") && !all.contains("should pass now"), "{all}");
+        assert!(w.heard.get() < 30, "it listened to {} lines", w.heard.get());
         // Somebody who can be asked is not asked after every change.
         let w = World::new(Mode::Ask, 8192, vec![write(1), say("one.py is finished.")]).await.with(&files);
         assert!(!w.agent().turn(ask).await.unwrap().problems.is_empty() && !w.last().contains("by itself"));
+    });
+}
+
+#[test]
+fn starts_over_when_the_tests_keep_failing() {
+    on(async {
+        if sys::which("python3").is_none() || !exec::sandbox_available() || std::env::var("SAHAYAK_TRY").is_err() {
+            eprintln!("skipped: no Python or no sandbox here");
+            return;
+        }
+        let test = "import unittest\nfrom one import one\nclass T(unittest.TestCase):\n    def test_one(self):\n        self.assertEqual(one(), 1)\n";
+        let files = [("one.py", "def one():\n    pass\n"), ("one_test.py", test)];
+        let ask = "Make the tests pass. They run with: python3 -m unittest one_test";
+        let write = |n: u32| call("write", json!({"path": "one.py", "content": format!("def one():\n    return {n}\n")}));
+        let look = run("cat one.py");
+        let script = vec![look.clone(), write(3), write(4), write(5), look, write(1), say("The tests pass.")];
+        let w = World::new(Mode::Auto, 8192, script).await.with(&files);
+        let t = w.agent().turn(ask).await.unwrap();
+        assert!(clean(&t) && t.calls == 7, "{} {:?}", t.calls, t.problems);
+        // All it still knows is what it had seen before, and what went wrong.
+        let msgs = w.msgs(4);
+        assert_eq!(msgs[..4], w.msgs(1)[..], "the server has read this before");
+        let told = msgs.last().unwrap().to_string();
+        assert!(msgs.len() == 5 && told.contains("An earlier try was undone") && told.contains("5 != 1"), "{told}");
+        assert!(w.msgs(5).last().unwrap().to_string().contains("pass"), "the file is as it was: {:?}", w.msgs(5).last());
+        // The same mistake twice is enough.
+        let same = call("write", json!({"path": "one.py", "content": "def one():\n    x = 3\n    return x\n"}));
+        let w = World::new(Mode::Auto, 8192, vec![write(3), same, write(1), say("The tests pass.")]).await.with(&files);
+        let t = w.agent().turn(ask).await.unwrap();
+        assert!(clean(&t) && t.calls == 4 && w.msgs(2).len() == 3, "{} {:?}", t.calls, w.msgs(2));
     });
 }
 

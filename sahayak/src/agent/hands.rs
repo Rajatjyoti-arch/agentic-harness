@@ -51,43 +51,15 @@ impl From<Result<String, String>> for Did {
     }
 }
 
-/// With one of these words, a request is about what is in the files that it names.
-const READS: &[&str] = &[
-    "read", "finish", "complete", "implement", "fix", "correct", "explain", "summarise", "summarize", "review", "translate",
-    "proofread", "compare", "edit", "change", "update", "set", "rewrite", "refactor", "improve",
-];
-/// There is a tool for these, and small models calculate badly.
-const DATA: &[&str] = &["csv", "tsv", "log", "jsonl"];
-
 impl Agent {
-    /// What the model would do first in any case, so it needn't be asked: read the small files that the
-    /// request names, and those with the tests. It then also knows what is in a file that it replaces.
+    /// What there is in the folder that a request is about, if that isn't much. Small models look into
+    /// a folder with `ls` and forget what is below it, and they go on with the command they see.
     pub(super) fn first_steps(&self, request: &str) -> Vec<Call> {
-        let words: Vec<String> = request.split_whitespace().map(|w| bare(w).to_string()).collect();
-        let step = |name: &str, args| Call { id: String::new(), name: name.into(), args };
         let experiment = std::env::var("SAHAYAK_TRY").unwrap_or_default();
-        let mut steps = vec![];
-        if words.iter().any(|w| READS.contains(&w.to_lowercase().as_str())) && experiment.contains("files") {
-            let tests = verify::test_command(request).unwrap_or_default();
-            let modules = tests.split(' ').map(|m| m.replace('.', "/") + ".py");
-            let (mut room, mut seen) = (self.llm.ep.ctx * 3 / 4, HashSet::new());
-            for name in words.iter().cloned().chain(modules) {
-                let path = files::resolve(&self.cwd, &name);
-                let Ok(size) = path.metadata().map(|m| if m.is_file() { m.len() as usize } else { usize::MAX }) else { continue };
-                let data = path.extension().is_some_and(|e| DATA.contains(&&*e.to_string_lossy()));
-                let fits = size > 0 && size < 50_000 && size.min(self.budget()) <= room;
-                if fits
-                    && !data
-                    && self.rule(false, |r| r.read_file(&path)) == Verdict::Allow
-                    && std::fs::read_to_string(&path).is_ok()
-                    && seen.insert(path)
-                {
-                    room -= size.min(self.budget());
-                    steps.push(step("read", json!({"path": name})));
-                }
-            }
-        }
-        steps
+        let folder = self.about(request).filter(|_| experiment.contains("tree") && !verify::wants_tests(request));
+        let small = |f: &&str| files::walk(&files::resolve(&self.cwd, f), 60, Duration::from_millis(300)).is_some();
+        let list = |f: &str| Call { id: String::new(), name: "run".into(), args: json!({"command": format!("find {f}")}) };
+        folder.filter(small).map(list).into_iter().collect()
     }
 
     /// The folder that a request is about, as it is named there.
@@ -158,6 +130,8 @@ impl Agent {
                 Err(_) => {}
             }
         }
+        let start = run.start.is_none().then(|| (self.msgs.clone(), self.undo.steps()));
+        let (changes, failed) = (run.changes, run.failed);
         self.push(Msg::Assistant { text, calls: calls.clone() });
         let budget = if calls.len() > 1 { self.budget() * 2 / calls.len() } else { self.budget() };
         let mut all_ok = true;
@@ -178,7 +152,32 @@ impl Agent {
             }
             self.push(Msg::Tool { id: c.id, name: c.name, text, receipt });
         }
+        if run.start.is_none() && run.changes > changes && run.failed > failed {
+            (run.start, run.failed) = (start, 1);
+        }
+        if run.failed > 2 && run.fresh < 3 && std::env::var("SAHAYAK_TRY").is_ok_and(|e| e.contains("fresh")) {
+            self.start_over(run);
+        }
         all_ok
+    }
+
+    /// Goes back to where nothing was changed yet. A small model seldom finds a mistake that it has
+    /// missed twice, but often gets it right on a new try. The model server still knows all of the
+    /// conversation up to there, so this costs no time.
+    fn start_over(&mut self, run: &mut Run) {
+        let Some((msgs, steps)) = run.start.take() else { return };
+        for _ in steps..self.undo.steps() {
+            self.undo.pop();
+        }
+        self.ui.quiet("the tests keep failing, so starting over");
+        self.known = self.msgs.iter().zip(&msgs).take_while(|(a, b)| a == b).count().min(self.known);
+        self.msgs = msgs;
+        let last = || run.proofs.last().map_or(String::new(), |p| clip(&p.out, 1500, p.n, ""));
+        let failures = run.failures.clone().unwrap_or_else(last);
+        self.push(Msg::automatic(format!(
+            "[automatic] An earlier try was undone, because its tests failed like this:\n{failures}\nNow do it right."
+        )));
+        (run.failed, run.fresh, run.changes) = (0, run.fresh + 1, run.changes + 1);
     }
 
     /// Runs the tests that the request names if something has changed since. Small models forget
@@ -195,7 +194,12 @@ impl Agent {
         if begin.elapsed() > Duration::from_secs(20) {
             run.tests = None;
         }
-        format!("\n\nThen `{command}` ran by itself:\n{text}")
+        let hint = if run.failed > 0 && std::env::var("SAHAYAK_TRY").is_ok_and(|e| e.contains("edit")) {
+            "\nChange only the lines that are wrong, with edit."
+        } else {
+            ""
+        };
+        format!("\n\nThen `{command}` ran by itself:\n{text}{hint}")
     }
 
     /// Runs one call and records it. Returns what the model is told, and the receipt.
@@ -321,6 +325,10 @@ impl Agent {
             text = "(done, no output)".into();
         }
         if test {
+            run.failed += 1 + usize::from(failures.is_some() && failures == run.failures);
+            if did.ok {
+                (run.start, run.failed) = (None, 0);
+            }
             run.failures = failures;
         }
         run.done.push((name.to_string(), args, tainted));
@@ -817,7 +825,14 @@ impl Agent {
                 };
                 // It counts line ends, and the only line may have none.
                 let counts = filter.starts_with("wc");
-                return (!counts).then(|| format!("[`{filter}` let nothing through. It got {} line(s){such}]", lines.len()));
+                let long =
+                    |w: &Vec<String>| w.iter().any(|w| w == "ls") && w.iter().any(|w| w.starts_with('-') && w.contains('l'));
+                let why = if filter.contains("grep") && filter.contains('^') && policy::parts(&before).last().is_some_and(long) {
+                    ". Lines of ls -l begin with the rights, not with the size or the name"
+                } else {
+                    ""
+                };
+                return (!counts).then(|| format!("[`{filter}` let nothing through. It got {} line(s){such}{why}]", lines.len()));
             }
         }
         None

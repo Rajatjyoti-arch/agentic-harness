@@ -1,7 +1,9 @@
 //! Conversation messages, and how each model server wants them written.
 
 use serde::{Deserialize, Serialize};
+use serde_json::ser::Formatter;
 use serde_json::{Value, json};
+use std::io::Write;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Call {
@@ -99,15 +101,16 @@ impl Msg {
         }
     }
 
-    /// For models without built-in tool support: calls and results become plain text.
+    /// Calls and results as plain text, the way Qwen and Hermes models learned it.
     pub fn to_plain(&self) -> Value {
         match self {
             Msg::Assistant { text, calls } if !calls.is_empty() => {
                 let mut out = text.clone();
                 for c in calls {
-                    out.push_str(&format!("\n<tool_call>\n{}\n</tool_call>", json!({"name": c.name, "arguments": c.args})));
+                    let call = spaced(&json!({"name": c.name, "arguments": c.args}));
+                    out.push_str(&format!("\n<tool_call>\n{call}\n</tool_call>"));
                 }
-                json!({"role": "assistant", "content": out.trim()})
+                json!({"role": "assistant", "content": if text.is_empty() { out.trim_start() } else { &out }})
             }
             Msg::Tool { text, .. } => json!({
                 "role": "user",
@@ -116,6 +119,26 @@ impl Msg {
             other => other.to_ollama(),
         }
     }
+}
+
+/// JSON with blanks after : and , as Python writes it. That is what models have seen most, and what
+/// they write themselves. A server that finds the same text again needn't read it again.
+pub fn spaced(v: &Value) -> String {
+    struct Blanks;
+    impl Formatter for Blanks {
+        fn begin_array_value<W: ?Sized + Write>(&mut self, w: &mut W, first: bool) -> std::io::Result<()> {
+            w.write_all(if first { b"" } else { b", " })
+        }
+        fn begin_object_key<W: ?Sized + Write>(&mut self, w: &mut W, first: bool) -> std::io::Result<()> {
+            w.write_all(if first { b"" } else { b", " })
+        }
+        fn begin_object_value<W: ?Sized + Write>(&mut self, w: &mut W) -> std::io::Result<()> {
+            w.write_all(b": ")
+        }
+    }
+    let mut out = vec![];
+    let _ = v.serialize(&mut serde_json::Serializer::with_formatter(&mut out, Blanks));
+    String::from_utf8(out).unwrap_or_default()
 }
 
 /// A tool as the model sees it.

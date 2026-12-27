@@ -1,7 +1,7 @@
 //! The terminal. Progress goes to stderr and answers to stdout, so scripts get only the answer.
 
 use crate::llm::Live;
-use crate::text::{count, printable, secs};
+use crate::text::{count, one_line, printable, secs};
 use rustyline::config::Behavior;
 use rustyline::{DefaultEditor, error::ReadlineError};
 use std::cell::{Cell, RefCell};
@@ -164,6 +164,14 @@ impl Ui {
                 words += s.split_whitespace().count();
                 self.thinking.set(Some((since, words)));
                 self.status(&format!("thinking… {words} words, {}", secs(since.elapsed().as_millis() as u64)));
+            }
+            Live::Call(s) => {
+                // Writing a file can take minutes.
+                let line = one_line(&s.rsplit("\\n").next().unwrap_or("").replace("\\\"", "\""), 90);
+                match s.matches("\\n").count() {
+                    0 => self.status("writing…"),
+                    n => self.status(&format!("writing line {}: {line}", n + 1)),
+                }
             }
             Live::Text(s) => {
                 let mut r = self.reply.borrow_mut();

@@ -215,6 +215,12 @@ struct Run {
     wrote: Vec<(PathBuf, bool)>,
     /// What failed when tests last ran.
     failures: Option<String>,
+    /// The conversation before the first change, and how many changes could be undone by then.
+    start: Option<(Vec<Msg>, usize)>,
+    /// How often the tests have failed since then. A change without effect counts twice.
+    failed: usize,
+    /// How often it went back there.
+    fresh: usize,
 }
 
 /// An earlier run of the same call.
@@ -422,7 +428,7 @@ impl Agent {
                 ));
             }
             // The higher, the more it differs from what is likely.
-            let temperature = [0.2, 0.8, 1.1][again];
+            let temperature = [if run.fresh > 0 { 0.7 } else { 0.2 }, 0.8, 1.1][again];
             // Something is still to be done. Then a file that the model only shows is meant to be saved.
             let open = !closing
                 && (run.changes == 0 || verify::tests(&run.request, &run.proofs).is_some() || self.broken(run).is_some());
