@@ -783,10 +783,13 @@ impl Agent {
             hints.extend(self.own_tmp_note());
         }
         hints.extend(elsewhere);
-        if !same && policy::echoes_backslashes(command) {
-            hints.push(
-                "[echo has written \\n as these two characters and begun no new line. Write the file again with write]".into(),
-            );
+        if policy::echoes_backslashes(command) {
+            hints.extend(match (same, command.contains('|')) {
+                (false, _) => Some("[echo has written \\n as these two characters and begun no new line. Write the file again with write]".into()),
+                // Models retype a result there, instead of putting `|` behind the command that gave it.
+                (true, true) => Some("[echo passes \\n on as these two characters, not as a new line. Use the command that printed these lines instead of echo]".into()),
+                _ => None,
+            });
         }
         hints.extend(files::split_name(&self.works_in(command), &out.text));
         if !ok && out.text.contains("Author identity unknown") {

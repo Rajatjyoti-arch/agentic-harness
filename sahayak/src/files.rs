@@ -845,7 +845,8 @@ mod tests {
         std::fs::write(d.join("sub/b.txt"), "x").unwrap();
         for wrong in ["b.txt", "other/B.txt", "sub/more/b.txt"] {
             let e = read_text(&d.join(wrong)).unwrap_err();
-            assert!(e.ends_with(&format!(". But there is {}", d.join("sub").join("b.txt").display())), "{e}");
+            let (_, there) = e.split_once(". But there is ").unwrap();
+            assert_eq!(Path::new(there), d.join("sub").join("b.txt"));
         }
         std::fs::remove_dir_all(d).unwrap();
     }

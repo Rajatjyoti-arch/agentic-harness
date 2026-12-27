@@ -1155,9 +1155,6 @@ pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) ->
         }
     }
 
-    if !proofs.iter().any(|p| p.ok && !p.looks) {
-        problems.extend(boast(true));
-    }
     let has_reason = answer.trim_end().ends_with('?')
         || says_nothing_found(&prose)
         || mentions(&low_prose, &low_request, GAVE_UP)
@@ -1169,6 +1166,9 @@ pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) ->
         } else if proofs.iter().all(|p| p.ok) && refuses.iter().any(|r| low_prose.contains(r)) {
             problems.push(Problem::Refused);
         }
+    }
+    if !proofs.iter().any(|p| p.ok && !p.looks) && !problems.contains(&Problem::OnlyLooked) {
+        problems.extend(boast(true));
     }
 
     let mut known = vec![request, background];
@@ -1658,7 +1658,9 @@ mod tests {
     #[test]
     fn catches_changes_that_never_happened() {
         let p = check("fix the typo in a.txt", "I've updated a.txt with the correct spelling.", &[looked("a.txt", "teh")], "");
-        assert!(matches!(p[0], Problem::FalseAction(_)));
+        assert_eq!(p, vec![Problem::OnlyLooked]);
+        let p = check("is there a typo in a.txt?", "Yes, and I've updated a.txt.", &[looked("a.txt", "teh")], "");
+        assert!(matches!(p[..], [Problem::FalseAction(_)]), "nobody has asked for a change: {p:?}");
         assert_eq!(check("fix the typo in a.txt", "I've updated a.txt.", &[ran("a.txt", "Changed a.txt")], ""), vec![]);
 
         // Calling something missing, as the user does, is no admission.

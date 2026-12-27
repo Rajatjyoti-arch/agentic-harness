@@ -243,7 +243,8 @@ fn a_small_folder_is_listed_before_the_model_asks() {
         let t = w.agent().turn(COUNT).await.unwrap();
         assert!(clean(&t) && t.calls == 2 && t.corrected, "today's date is no evidence: {:?}", t.problems);
         let told = w.msgs(0).last().unwrap()["content"].as_str().unwrap().to_string();
-        assert!(told.contains("b.txt") && !told.contains("HEAD"), "{told}");
+        // On Windows git hides its folder, and only this one is not hidden.
+        assert!(told.contains("b.txt") && (cfg!(windows) || !told.contains("HEAD")), "{told}");
         // Not what needs a yes, and not much.
         let w = World::new(Mode::Ask, 8192, script).await.with(&[(".ssh/id_rsa", "")]);
         w.agent().turn("how many files are in .ssh?").await.unwrap();
@@ -487,20 +488,20 @@ fn a_model_without_tools_writes_its_calls_as_text() {
         let endless =
             format!("<tool_call>\n{{\"name\": \"write\", \"arguments\": {{\"content\": \"{}", "print(1)\n".repeat(3000));
         let script = vec![
-            say(&format!("Let me look.\n{}", call("run", r#"{"command": "echo hi > a.txt; cat a.txt"}"#))),
+            say(&format!("Let me write it.\n{}", call("write", r#"{"path": "a.txt", "content": "hi\n"}"#))),
             say(&call("frobnicate", "{}")),
             say(&endless),
             say("a.txt says hi."),
         ];
         let mut w = World::new(Mode::Auto, 8192, script).await;
         w.llm = Rc::new(Llm::new(Endpoint { model: NO_TOOLS.into(), ..w.llm.ep.clone() }));
-        let t = w.agent().turn("Put hi into a.txt and show it").await.unwrap();
+        let t = w.agent().turn("Put hi into a.txt").await.unwrap();
         assert!(clean(&t) && w.prompts() == 4, "{} {:?}", w.prompts(), t.problems);
         assert_eq!(std::fs::read_to_string(w.dir.join("a.txt")).unwrap(), "hi\n");
         let first = &w.seen.borrow()[0];
         assert!(first["tools"].is_null() && first["messages"][0].to_string().contains("<tools>"), "{first}");
         let told = |n: usize| w.msgs(n).last().unwrap().to_string();
-        assert!(told(1).contains("hi"), "{}", told(1));
+        assert!(told(1).contains("Created a.txt"), "{}", told(1));
         assert!(told(2).contains("no tool called"), "{}", told(2));
         assert!(told(3).contains("cut off"), "{}", told(3));
         assert!(w.heard.get() < 1000, "it listened to {} lines", w.heard.get());

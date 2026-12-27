@@ -488,10 +488,8 @@ fn only_looks(name: &str, args: &[String]) -> bool {
         "find" => !starts(&["-delete", "-exec", "-ok", "-fprint", "-fls"]),
         "rg" => !starts(&["--pre", "--hostname-bin"]),
         "sed" => {
-            args.len() >= 2
-                && first == "-n"
-                && args[1].chars().all(|c| c.is_ascii_digit() || ",$p; ".contains(c))
-                && args[2..].iter().all(|a| !a.starts_with('-'))
+            let at = args.iter().take_while(|a| ["-n", "-E", "-r", "-nE", "-nr"].contains(&a.as_str())).count();
+            args.get(at).is_some_and(|s| only_prints(s)) && args[at + 1..].iter().all(|a| !a.starts_with('-'))
         }
         "awk" | "gawk" | "mawk" => {
             !args.iter().any(|a| ["system", "getline", "|", ">", "@"].iter().any(|w| a.contains(w)))
@@ -743,6 +741,25 @@ fn risk_of(words: &[String]) -> Risk {
     Risk::Changes(if p.known { vec![p.name] } else { vec![] })
 }
 
+/// Whether a script for `sed` is one like `2,5p` or `s/a/b/g`. The flags `e` and `w` would run or
+/// write something.
+fn only_prints(script: &str) -> bool {
+    if script.chars().all(|c| c.is_ascii_digit() || ",$pdq; ".contains(c)) {
+        return true;
+    }
+    let mut c = script.trim().chars();
+    let (Some('s'), Some(mark)) = (c.next(), c.next()) else { return false };
+    let mut parts = 0;
+    while parts < 2 {
+        match c.next() {
+            Some('\\') => _ = c.next(),
+            Some(x) => parts += usize::from(x == mark),
+            None => return false,
+        }
+    }
+    c.all(|c| c.is_ascii_digit() || "gIip".contains(c))
+}
+
 /// Commands that never end on their own. Waiting for one would block everything else.
 pub fn endless(cmd: &str) -> Option<&'static str> {
     split(cmd).parts.iter().filter_map(|p| program(p)).find_map(|p| {
@@ -819,34 +836,55 @@ impl Setting<'_> {
     /// shortcut: `grep -r` over a folder with such a file in it isn't noticed; its output is masked, and that
     /// has to do until a key gets through.
     fn touches_private(&self, cmd: &str) -> bool {
-        split(cmd).parts.iter().any(|part| {
+        const NAMES: &[&str] = &["ls", "du", "stat", "wc", "file"];
+        const FILTERS: &[&str] = &["sort", "head", "tail", "uniq", "cut", "tr", "nl", "cd", "grep", "sed"];
+        let line = split(cmd);
+        let is = |part: &[String], names: &[&str]| program(part).is_some_and(|p| names.contains(&p.name.as_str()));
+        // The names of hidden files are no secret, as long as nothing opens what is found, as
+        // `sort --files0-from=-` would.
+        let lists = |p: &Vec<String>| {
+            (is(p, NAMES) || is(p, FILTERS) || is(p, &["find"]))
+                && program(p).is_some_and(|p| only_looks(&p.name, p.args) && !p.args.iter().any(|a| a.starts_with("--fi")))
+        };
+        let listing = line.parts.iter().all(lists);
+        line.parts.iter().any(|part| {
             // These print names and sizes, so a pattern shows nothing private.
-            let is = |names: &[&str]| program(part).is_some_and(|p| names.contains(&p.name.as_str()));
-            let (names_only, find) = (is(&["ls", "du", "stat", "wc", "file"]), is(&["find"]));
-            part.iter().enumerate().any(|(i, w)| {
+            let (names_only, find) = (is(part, NAMES), is(part, &["find"]));
+            let entries = is(part, &["ls"]) && part.iter().any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('d'));
+            // The first thing after `grep -rn` is no file but what to look for. Most other flags change that.
+            let flag = |a: &String| a.len() > 1 && a.starts_with('-');
+            let plain = |a: &String| !flag(a) || a[1..].chars().all(|c| "rRinlLcwxvhHoqsEFPzaI".contains(c));
+            let what = (1..part.len()).find(|i| !flag(&part[*i])).filter(|i| {
+                let searches = is(part, &["grep", "egrep", "fgrep", "rg"]) || is(part, &["sed"]) && only_prints(&part[*i]);
+                searches && part.iter().all(plain)
+            });
+            part.iter().enumerate().filter(|(i, _)| Some(*i) != what).any(|(i, w)| {
                 // `! -path "*/.*"` and `--exclude=.env` leave them out.
                 let before = |n: usize| i.checked_sub(n).map_or("", |j| part[j].as_str());
                 if w.starts_with("--exclude=") || find && before(1).starts_with('-') && matches!(before(2), "!" | "-not") {
                     return false;
                 }
+                // Any other pattern could stand for a folder, and what is in it would be listed too.
+                let hidden_too = listing && (entries || find && matches!(before(1), "-name" | "-iname"));
                 let w = w.trim_start_matches(OPEN);
                 let w = w.split_once('=').map_or(w, |(_, v)| v);
-                files::braces(w).iter().any(|w| self.stands_for_private(w, names_only))
+                files::braces(w).iter().any(|w| self.stands_for_private(w, names_only, hidden_too))
             })
         })
     }
 
-    fn stands_for_private(&self, w: &str, names_only: bool) -> bool {
+    fn stands_for_private(&self, w: &str, names_only: bool, hidden_too: bool) -> bool {
         if !w.contains(['*', '?', '[']) {
             return w.len() > 3 && files::is_private(&files::resolve(self.cwd, w));
         }
         let (folder, name) = w.rsplit_once('/').unwrap_or((".", w));
         // `*` leaves hidden files out, so a pattern with a dot means them.
-        let hidden = w.split('/').any(|part| part.starts_with('.') && !matches!(part, "." | ".."));
+        let all = if hidden_too { folder } else { w };
+        let hidden = all.split('/').any(|part| part.starts_with('.') && !matches!(part, "." | ".."));
         let there = std::fs::read_dir(files::resolve(self.cwd, folder)).into_iter().flatten().flatten();
         let fits = |n: &str| !n.starts_with('.') && crate::text::glob(name, n);
         hidden
-            || files::is_private(Path::new(name))
+            || !hidden_too && files::is_private(Path::new(name))
             || !names_only && there.into_iter().any(|e| fits(&e.file_name().to_string_lossy()) && files::is_private(&e.path()))
     }
 
@@ -1046,6 +1084,9 @@ mod tests {
             "systemctl status sshd --no-pager",
             "bash -c 'ls | wc -l'",
             "sed -n '1,5p' a.txt",
+            "find . | sed 's/.*\\.//' | sort",
+            "sed -E 's|(a+)/|\\1|g' a.txt",
+            "sed '1d' a.txt | sed 5q",
             "ls | xargs wc -l",
             "find . -name '*.c' -exec ls -l {} \\;",
             "find . -type f -exec grep -l x {} + | sort",
@@ -1181,6 +1222,11 @@ mod tests {
             "sed -Ei s/a/b/ f",
             "sed '1e touch x' f",
             "sed -n 'wout' f",
+            "sed 's/a/b/w out' f",
+            "sed 's/a/touch x/e' f",
+            "sed 's/a/b/;w out' f",
+            "sed s/a/b/ -i f",
+            "sed 's/a/b' f",
             "sed --in s/a/b/ f",
             "sed -f script f",
             "awk 'BEGIN{\"touch x\" | getline}'",
@@ -1379,8 +1425,35 @@ mod tests {
         assert!(asks(set(Mode::Auto, false, false).command("make")), "no sandbox, so ask");
         assert!(asks(set(Mode::Full, false, false).command("rm -rf /")), "even full mode asks");
         for c in [
-            "cat .env", "cat ~/.ssh/id_ed25519", "head ~/.s*/id*", "grep x --file=.env", "cat {a,.env}", "cp .env x",
+            "cat .env",
+            "cat ~/.ssh/id_ed25519",
+            "head ~/.s*/id*",
+            "grep x --file=.env",
+            "cat {a,.env}",
+            "cp .env x",
             "find . ! -name a -name .env",
+            "find . -name '.e*' | xargs cat",
+            "cat $(find . -name '.e*')",
+            "ls ~/.ssh/*",
+            "find . -name '.*' -exec cat {} +",
+            "ls .e* | while read f; do cat $f; done",
+            "head .e*",
+            "find ~/.s* -name '*'",
+            "ls .s*",
+            "grep x .env",
+            "grep --regexp=x .env",
+            "grep -nex .env",
+            "grep -f .env a",
+            "sed -ne p .env",
+            "sed s/a/b/ .env",
+            "awk '{print}' .env",
+            "grep .env -e KEY",
+            "grep -r --include .env KEY .",
+            "rg -g .env KEY",
+            "rg --files ~/.ssh",
+            "grep - .env",
+            "find . -name '.e*' | sed 's/^/cat /e'",
+            "find . -name '.e*' -print0 | sort --files0-from=-",
         ] {
             assert!(asks(set(Mode::Auto, true, false).command(c)), "{c}");
             assert!(asks(set(Mode::Full, false, false).command(c)), "{c}");
@@ -1393,8 +1466,20 @@ mod tests {
         let there = Setting { cwd: &work, ..set(Mode::Auto, true, false) };
         assert!(asks(there.command("cat config/*")) && asks(there.command("head */*.key")));
         for c in [
-            "cat config/*.txt", "cat ./*.py", "ls -l config/*", "git checkout main", "git checkout -b config",
-            "find . -name '*.txt' ! -path '*/.*'", "grep -r x --exclude=.env config",
+            "cat config/*.txt",
+            "cat ./*.py",
+            "ls -l config/*",
+            "find . -type f -name '.*' | sort | head",
+            "ls -d .*",
+            "grep '.*error.*' main.py",
+            "sed 's/.*x//' main.py",
+            "ls -a | grep .env",
+            "sed -i 's/.*x/y/' main.py",
+            "find . -name '*.*' | sed 's/.*\\.//' | sort",
+            "git checkout main",
+            "git checkout -b config",
+            "find . -name '*.txt' ! -path '*/.*'",
+            "grep -r x --exclude=.env config",
         ] {
             assert_eq!(there.command(c), Verdict::Allow, "{c}");
         }

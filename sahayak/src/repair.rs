@@ -359,10 +359,10 @@ pub const CHANGING: &[&str] = &[
     "improve", "extend", "add",
 ];
 /// Here a function may become shorter. Everywhere else a new version has as many lines.
-const CODE: &[&str] =
+pub const CODE: &[&str] =
     &["py", "js", "mjs", "ts", "jsx", "tsx", "rs", "go", "c", "h", "cpp", "java", "cs", "rb", "php", "sh", "kt", "swift", "lua"];
 /// What stands after ``` if it isn't the ending of the file.
-const LANGUAGES: &[(&str, &str)] = &[
+pub const LANGUAGES: &[(&str, &str)] = &[
     ("python", "py"),
     ("python3", "py"),
     ("bash", "sh"),
