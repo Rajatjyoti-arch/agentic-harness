@@ -1,0 +1,23 @@
+name: library
+on:
+  push:
+    paths: [src/**, tests/**, Cargo.toml, Cargo.lock, .github/workflows/library.yml]
+  pull_request:
+    paths: [src/**, tests/**, Cargo.toml, Cargo.lock, .github/workflows/library.yml]
+
+jobs:
+  arch:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+      # The tests start their own sandboxes inside this one.
+      options: --privileged
+    steps:
+      - run: pacman -Syu --noconfirm --needed git rust bubblewrap
+      - uses: actions/checkout@v4
+      # The sandbox hides the home folder. So the tests need Rust in /usr and a normal user.
+      - run: |
+          useradd -m builder && chown -R builder .
+          su builder -c "cargo fmt -p agentic-harness -- --check"
+          su builder -c "cargo clippy --locked -p agentic-harness --all-targets -- -D warnings"
+          su builder -c "cargo test --locked -p agentic-harness"
