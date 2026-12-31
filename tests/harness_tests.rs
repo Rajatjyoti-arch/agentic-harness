@@ -4248,6 +4248,44 @@ async fn test_11e_a_command_that_prints_too_much_may_finish() {
 }
 
 #[tokio::test]
+async fn test_11e_a_long_report_leaves_room_for_the_repair() {
+    let (workspace, policy, tools) = broken_crate("11e_long_report");
+    let chatty = "#[test]\nfn adds() {\n    (0..9_999).for_each(|i| println!(\"line {i}\"));\n    assert_eq!(adder::add(2, 3), 5);\n}\n";
+    fs::write(workspace.join("tests/add.rs"), chatty).unwrap();
+    let model = MockModel::with_responses(vec![
+        calls(&[(
+            "run_command",
+            json!({ "cmd": "cargo", "args": ["test", "--offline"] }),
+        )]),
+        Message::assistant_text("Fixed."),
+        write("src/lib.rs", RIGHT_ADD),
+        Message::assistant_text("Fixed."),
+    ]);
+    let output = run_agent_with_verification(
+        &model,
+        &tools,
+        "Fix it",
+        policy.as_ref(),
+        Some(VerificationConfig::default()),
+        9,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(output.stop_reason, StopReason::Stop);
+    // The model has asked for it once, and got it once more when it said that it is done.
+    for message in &output.history[3..=5] {
+        let text = match message {
+            Message::ToolResult { content, .. } | Message::User { content } => content,
+            _ => continue,
+        };
+        assert!(text.contains("Exit Code: 101") && text.contains("bytes left out"));
+        assert!(text.contains("left: ") && text.len() < 6500, "{text}");
+    }
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[tokio::test]
 async fn test_11e_code_broken_after_the_verification_is_noticed() {
     let (workspace, policy, tools) = broken_crate("11e_broken_later");
     let spoil =

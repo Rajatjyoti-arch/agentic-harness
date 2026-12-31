@@ -464,6 +464,7 @@ async fn run_turns(
                             tools,
                             policy,
                             &baseline_test_names,
+                            context_window,
                             &cancel_token,
                         )
                         .await;
@@ -657,6 +658,7 @@ async fn run_turns(
                                                 duration,
                                                 out.len()
                                             );
+                                            let out = shorten(out, context_window);
                                             history.push(Message::tool_result_full(
                                                 &tool_call.id,
                                                 Some(tool_call.name.clone()),
@@ -792,6 +794,7 @@ async fn run_turns(
                                                     tools,
                                                     policy,
                                                     &baseline_test_names,
+                                                    context_window,
                                                     &cancel_token,
                                                 )
                                                 .await;
@@ -974,6 +977,7 @@ async fn verify(
     tools: &[Box<dyn Tool>],
     policy: &dyn Policy,
     baseline: &std::collections::HashSet<String>,
+    context_window: usize,
     cancel_token: &CancellationToken,
 ) -> Verification {
     let Some(run_tool) = tools.iter().find(|t| t.name() == "run_command") else {
@@ -1002,11 +1006,32 @@ async fn verify(
         // The command notices it too, and may have been first.
         _ if cancel_token.is_cancelled() => Verification::Cancelled,
         Ok(out) if verify_libtest_summary(&out, Some(baseline)) => {
-            Verification::Passed(format!("in {:?}]\n{out}", start.elapsed()))
+            let time = start.elapsed();
+            Verification::Passed(format!("in {time:?}]\n{}", shorten(out, context_window)))
         }
-        Ok(out) => Verification::Failed("REPAIR REQUIRED", out),
+        Ok(out) => Verification::Failed("REPAIR REQUIRED", shorten(out, context_window)),
         Err(err) => Verification::Failed("EXECUTION ERROR", err),
     }
+}
+
+/// Leaves out the middle of a long report, or a few of them would fill the context window. Compilers say
+/// the most important thing first, tests say it last.
+// shortcut: one cut for the whole report. If many warnings push out how the tests went, stdout and
+// stderr need a cut each.
+fn shorten(report: String, context_window: usize) -> String {
+    // Up to a quarter of the window. As for the whole conversation, three bytes count as a token.
+    let half = context_window * 3 / 8;
+    if report.len() <= 2 * half {
+        return report;
+    }
+    let first = report.floor_char_boundary(half);
+    let last = report.ceil_char_boundary(report.len() - half);
+    format!(
+        "{}\n[... {} bytes left out ...]\n{}",
+        &report[..first],
+        last - first,
+        &report[last..]
+    )
 }
 
 /// Extracts all test names from test output lines matching `test <name> ... <status>`.
