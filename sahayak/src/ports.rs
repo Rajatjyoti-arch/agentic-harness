@@ -1,6 +1,7 @@
 //! Finds open TCP ports by connecting to them. That needs neither root rights nor nmap.
 
 use futures_util::stream::{self, StreamExt};
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::time::Duration;
@@ -24,11 +25,16 @@ pub async fn scan(target: &str, ports: &str) -> Result<String, String> {
     let found = tokio::net::lookup_host((host.as_str(), 0)).await.ok().filter(|_| !host.is_empty());
     let found = found.and_then(|mut all| all.next());
     let ip = found.ok_or(format!("can't find a computer called \"{target}\". Give one name or address, not a network"))?.ip();
+    let no_way = &Cell::new(false);
     let try_one = |port: u16| async move {
         match tokio::time::timeout(WAIT, TcpStream::connect((ip, port))).await {
             // Without a listener, Linux may connect a port of this computer to itself.
             Ok(Ok(s)) => (port, Some(s.local_addr().ok() != s.peer_addr().ok())),
             Ok(Err(e)) if e.kind() == ErrorKind::ConnectionRefused => (port, Some(false)),
+            Ok(Err(e)) if e.kind() == ErrorKind::NetworkUnreachable => {
+                no_way.set(true);
+                (port, None)
+            }
             _ => (port, None),
         }
     };
@@ -47,6 +53,9 @@ pub async fn scan(target: &str, ports: &str) -> Result<String, String> {
                 None => {}
             }
         }
+    }
+    if open.is_empty() && closed == 0 && no_way.get() {
+        return Err(format!("this computer is not connected to the network of {host}, so its ports are not known"));
     }
     if open.is_empty() && closed == 0 {
         return Err(format!(
