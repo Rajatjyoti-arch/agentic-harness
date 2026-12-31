@@ -128,16 +128,23 @@ impl Agent {
         let here = ["project", "repo", "repository", "codebase"];
         // "docs" may be a word like any other, but "in docs" and "the docs folder" name it.
         let leads = |w: &&str| about.contains(w) || ["in", "into", "from", "of", "under", "inside", "below", "to"].contains(w);
-        let named: Vec<&str> = (0..words.len())
+        let there = |w: &str| !w.is_empty() && files::resolve(&self.cwd, w).exists();
+        let named: Vec<usize> = (0..words.len())
             .filter(|i| {
                 let follows = words.get(i + 1).is_some_and(|w| about.contains(w));
                 words[*i].contains(['/', '.']) || follows || *i > 0 && leads(&words[i - 1])
             })
-            .map(|i| words[i])
-            .filter(|w| !w.is_empty() && files::resolve(&self.cwd, w).exists())
+            .filter(|i| there(words[*i]))
             .collect();
+        // "Copy the photos from a to b" is about a.
+        let goes_to = |i: usize| {
+            let before = words[..i].iter().rev().find(|w| !about.contains(w) && **w != "the");
+            before.is_some_and(|w| ["to", "into"].contains(w))
+        };
         match named[..] {
-            [one] if files::resolve(&self.cwd, one).is_dir() => Some(one),
+            [one] | [one, _] if named.get(1).is_none_or(|to| goes_to(*to)) && files::resolve(&self.cwd, words[one]).is_dir() => {
+                Some(words[one])
+            }
             [] if words.iter().map(|w| w.to_lowercase()).any(|w| about.iter().chain(&here).any(|a| *a == w)) => Some("."),
             _ => None,
         }

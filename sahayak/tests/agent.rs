@@ -248,6 +248,11 @@ fn a_small_folder_is_listed_before_the_model_asks() {
         let told = w.msgs(0).last().unwrap()["content"].as_str().unwrap().to_string();
         // On Windows git hides its folder, and only this one is not hidden.
         assert!(told.contains("b.txt") && (cfg!(windows) || !told.contains("HEAD")), "{told}");
+        // Where the files go is not where they are.
+        let w = World::new(Mode::Ask, 8192, vec![say("?")]).await.with(&[("in/a.jpg", ""), ("out/b.jpg", "")]);
+        w.agent().turn("copy all photos from the folder in to the folder out").await.unwrap();
+        let told = w.msgs(0).last().unwrap()["content"].as_str().unwrap().to_string();
+        assert!(told.contains("in/a.jpg") && !told.contains("b.jpg"), "{told}");
         // Not what needs a yes, and not much.
         let w = World::new(Mode::Ask, 8192, script).await.with(&[(".ssh/id_rsa", "")]);
         w.agent().turn("how many files are in .ssh?").await.unwrap();
