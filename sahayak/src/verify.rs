@@ -1349,10 +1349,11 @@ pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) ->
     let partly = |p: &Proof| p.out.lines().any(|l| ["[removed ", "[new ", "[changed "].iter().any(|s| l.starts_with(s)));
     // After a failure "all files were committed" is wrong, even next to "there is a warning".
     let tried = proofs.iter().any(|p| !p.ok && !p.looks && !partly(p));
+    let only_looks = proofs.iter().all(|p| p.looks);
     let point = to_the_point(request);
     // "What was the last commit?" asks for no change.
     let question = words(&point).first().is_some_and(|w| QUESTION.contains(w));
-    let asked = (!admits || tried) && changing(&asked_for) && !question;
+    let asked = (!admits || tried || only_looks) && changing(&asked_for) && !question;
     let boast = |changes_only: bool| {
         let hit = |s: &&str| claims(s, asked).is_some_and(|change| change || !changes_only);
         sentences(&prose).into_iter().find(hit).map(|s| Problem::FalseAction(one_line(s, 100)))
@@ -2117,6 +2118,11 @@ mod tests {
         let p = check("commit and push my changes", "Your changes were committed and pushed.", &one, "");
         assert!(matches!(p[..], [Problem::FalseAction(_)]), "{p:?}");
 
+        // What doesn't exist is no excuse for what wasn't done.
+        let q = "rename a.txt to b.txt, and make a backup if b.txt exists";
+        let a = "b.txt does not exist, so no backup was needed. a.txt has been renamed to b.txt.";
+        let p = check(q, a, &[looked("ls a.txt b.txt", "a.txt")], "");
+        assert!(matches!(p[..], [Problem::FalseAction(_)]), "{p:?}");
         // Calling something missing, as the user does, is no admission.
         let q = "add the missing semicolon in a.js";
         let p = check(q, "The missing semicolon has been added to a.js.", &[looked("a.js", "let x = 1")], "");
