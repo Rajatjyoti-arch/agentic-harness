@@ -261,8 +261,7 @@ pub fn to_text(html: &str, base: &str) -> (String, usize) {
     links.retain(|(_, u)| !body.contains(u.split_once("://").map_or(u.as_str(), |(_, r)| r).trim_end_matches('/')));
     let mut out = String::new();
     if !title.is_empty() {
-        out.push_str(&title);
-        out.push('\n');
+        out.push_str(&format!("Title: {title}\n"));
     }
     out.push_str(&body);
     if !links.is_empty() {
@@ -452,7 +451,7 @@ mod tests {
         <ul><li>One</li><li>Two</li></ul><table><tr><td>A</td><td>1</td></tr></table>
         <a href="/buy?x=1#top">Buy now</a> <a href="javascript:void(0)">x</a><!-- hidden --></body></html>"#;
         let (t, _) = to_text(html, "https://shop.in/home");
-        assert!(t.starts_with("Shop & Co\nPrices\nTea is ₹40.\n- One\n- Two\nA | 1\n"), "{t}");
+        assert!(t.starts_with("Title: Shop & Co\nPrices\nTea is ₹40.\n- One\n- Two\nA | 1\n"), "{t}");
         assert!(t.contains("- Buy now: https://shop.in/buy?x=1"), "{t}");
         assert!(!t.contains("no") || !t.contains("var a"), "{t}");
         assert!(!t.contains("hidden"));
@@ -513,7 +512,7 @@ mod tests {
             "<title>A</title><pre>def f():\n    return 1\n</pre><p>and   so</p><svg><title>B</title></svg>",
             "https://x.y/",
         );
-        assert_eq!(t, "A\ndef f():\n    return 1\nand so");
+        assert_eq!(t, "Title: A\ndef f():\n    return 1\nand so");
     }
 
     #[test]
