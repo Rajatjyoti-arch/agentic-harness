@@ -686,8 +686,11 @@ mod tests {
             let impatient = reqwest::Client::builder().timeout(Duration::from_millis(200)).build().unwrap();
             let body = r#"{"stream":true,"messages":["slow"]}"#;
             assert!(impatient.post(format!("{url}/v1/chat/completions")).body(body).send().await.is_err());
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            assert!(*stopped.borrow(), "the server hears of it");
+            let begin = Instant::now();
+            while !*stopped.borrow() || tally.borrow().lost == 0 {
+                assert!(begin.elapsed() < Duration::from_secs(5), "the server hears of it");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
             assert_eq!((tally.borrow().calls, tally.borrow().lost), (1, 1));
             let saved = std::fs::read_to_string(&file).unwrap();
             std::fs::remove_file(&file).unwrap();

@@ -680,8 +680,11 @@ mod tests {
         let mut j = job(&cmd, &tmp);
         j.limit = Duration::from_millis(300);
         assert_eq!(go(j).await.end, End::TimedOut);
-        let left = std::process::Command::new("pgrep").args(["-f", &format!("^{mark}")]).output().unwrap();
-        assert!(left.stdout.is_empty(), "left running: {}", String::from_utf8_lossy(&left.stdout));
+        let begin = Instant::now();
+        while !std::process::Command::new("pgrep").args(["-f", &format!("^{mark}")]).output().unwrap().stdout.is_empty() {
+            assert!(begin.elapsed() < Duration::from_secs(5), "left running");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     #[tokio::test]

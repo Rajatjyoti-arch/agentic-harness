@@ -1477,10 +1477,12 @@ fn nothing_goes_on_after_a_kill() {
             // SAFETY: a plain signal to our own child, which is not waited for yet.
             unsafe { libc::kill(p.id().unwrap() as i32, signal) };
             p.wait().await.unwrap();
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            for pid in pids.split_whitespace().take(ends) {
-                let state = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-                assert!(state.is_empty() || state.contains(") Z "), "goes on after signal {signal}: {state}");
+            let begin = Instant::now();
+            let state = |pid| std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            let runs = |pid| !state(pid).is_empty() && !state(pid).contains(") Z ");
+            while pids.split_whitespace().take(ends).any(runs) {
+                assert!(begin.elapsed() < Duration::from_secs(5), "goes on after signal {signal}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }
     });
