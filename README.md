@@ -1,6 +1,6 @@
 # Lightweight Agentic Harness
 
-**[Sahayak](sahayak/README.md)** is the complete agent for your own computer: one 4 MB program with
+**[Sahayak](sahayak/README.md)** is the complete agent for your own computer: one 5 MB program with
 its own browser, agent swarm, MCP support and learning, made for small local models on ordinary
 laptops. The library described below is the first version of the idea.
 

@@ -181,7 +181,7 @@ sahayak bench --model qwen3:4b-instruct --with opencode="$PWD/compare/run.sh ope
 
 The script starts the other harness. It gets `$PROMPT`, `$MODEL`, `$URL` (the address to use as the
 model server) and `$CTX` (the window), and prints the answer. [compare/](compare/README.md) has it for
-Claude Code, Codex, OpenCode, DeepSeek Harness, Google Harness², Antigravity, Gemini CLI and Hermes.
+Claude Code, Codex, OpenCode, DeepSeek Harness, Google Harness², Antigravity, Gemini CLI, Hermes and OpenClaw.
 
 For jobs of your own, add `--jobs FILE`:
 

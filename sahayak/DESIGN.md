@@ -124,6 +124,10 @@ Each of these answers a failure that was seen with a 4B model:
 - `grep` finds nothing, but would if it ignored case: one line that it missed. Not if the user has put the text in
   quotes, since then it is meant exactly like that.
 - `find ... | xargs ls` with nothing found lists the folder instead. The result says so.
+- `uniq -d` shows only what is there more than once, and a 4B model reads the single name it shows as "no
+  duplicates". The result says what it means.
+- "Scan all open ports" with nmap: it looks at the 1,000 most common ones unless it is told otherwise, and a 4B
+  model asks for `1-1000`. The result says that these were not all, and "no open ports" is sent back.
 - `ps aux | grep x` finds itself. Those lines are left out.
 - `echo "a\nb" > file` writes these four characters in some shells and a new line in others. It is told which.
   It is also told when it retypes a result this way to pass it on through a pipe.
@@ -168,6 +172,9 @@ Each of these answers a failure that was seen with a 4B model:
 - A reply that goes round in circles is stopped, and so is a call that hits the output limit. Half a
   file is never written.
 
+**A question is no order.** "Is the port in config.yaml right?" made a 4B model change the file. `write` and `edit`
+leave files alone that were there before if the request only asks something, and the user is told so.
+
 **Exceptions (`spare.rs`).** "All but the .txt files", "don't touch a.ini", "not in subfolders" are read by
 plain code. It only understands what is plain: overlooking an exception costs less than inventing one.
 
@@ -189,6 +196,9 @@ error, and for 30 seconds at most, because a server that works never ends. Neith
 question or if the user doesn't want it, and no more after a run of over 20 seconds. A command that is only
 spoken of ("I run `python3 report.py` every night, fix the typo in it") stays alone, and so does one that sounds
 as if it could do harm, such as `make clean` or anything with "deploy" in it.
+
+A small model also writes tests of its own that print "test failed" and still end with exit code 0. That counts as
+failed.
 
 **Starting over.** After three failed runs of the tests, the changes are undone and the conversation goes back to
 where nothing was changed yet, together with what went wrong: the last failure that shows what the tests expect,
