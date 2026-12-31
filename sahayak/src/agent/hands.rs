@@ -118,15 +118,6 @@ impl Agent {
         (None, files::deeper(&folder).map_or(String::new(), |more| format!("{place} has {more}.\n")))
     }
 
-    /// The first command of the cheat sheet, if it only looks and is quick.
-    pub(super) fn sheet_first(&self, sheet: &str, name: &str) -> Option<Call> {
-        let command = sheet.lines().nth(1)?.split("   (").next()?.to_string();
-        let looks = ["find ", "grep ", "diff ", "du "].iter().any(|p| command.starts_with(p));
-        files::walk(&files::resolve(&self.cwd, name), 20_000, Duration::from_millis(300))?;
-        let id = String::new();
-        (looks && self.may_run_alone(&command)).then(|| Call { id, name: "run".into(), args: json!({"command": command}) })
-    }
-
     /// The folder that a request is about, as it is named there. With tests it is about those.
     pub(super) fn about<'a>(&self, request: &'a str) -> Option<&'a str> {
         if verify::wants_tests(request) {
@@ -202,7 +193,6 @@ impl Agent {
         });
         self.push(Msg::Assistant { text, calls: calls.clone() });
         let budget = if calls.len() > 1 { self.budget() * 2 / calls.len() } else { self.budget() };
-        let budget = if run.first { budget.min(1500) } else { budget };
         let mut all_ok = true;
         let last = calls.len() - 1;
         for (i, (c, m)) in calls.into_iter().zip(meant).enumerate() {

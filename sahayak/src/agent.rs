@@ -219,7 +219,6 @@ struct Run {
     slow: bool,
     /// Files that were written, and whether they were broken before.
     wrote: BTreeMap<PathBuf, bool>,
-    first: bool,
     /// What failed when tests last ran.
     failures: Option<String>,
     /// The last of these that shows what the tests expect.
@@ -411,20 +410,7 @@ impl Agent {
         let about = self.about(request);
         let git = about.is_some_and(|f| crate::files::has_repo(&crate::files::resolve(&self.cwd, f)));
         let sheet = crate::cheatsheet::fit(request, about, git);
-        let fails = broken.is_some();
-        let (mut first, hint) = self.begin(request, broken);
-        // Two things to measure.
-        let trying = std::env::var("SAHAYAK_TRY").unwrap_or_default();
-        let mut from_sheet = false;
-        if !fails && trying == "nolist" && !sheet.is_empty() {
-            first = None;
-        }
-        if !fails
-            && trying == "first"
-            && let Some(step) = self.sheet_first(&sheet, about.unwrap_or("."))
-        {
-            (first, from_sheet) = (Some(step), true);
-        }
+        let (first, hint) = self.begin(request, broken);
         // What the model itself said proves nothing. Neither do corrections and summaries of
         // earlier exchanges, which quote it.
         let opening = self.opening();
@@ -466,11 +452,9 @@ impl Agent {
         }
         if let Some(step) = first.filter(|_| !t.replayed) {
             let begin = Instant::now();
-            run.first = from_sheet;
             self.calls(String::new(), vec![step], &mut run).await;
-            run.first = false;
             run.slow = begin.elapsed() > hands::SLOW;
-            run.proofs.iter_mut().for_each(|p| p.given = p.looks && !from_sheet);
+            run.proofs.iter_mut().for_each(|p| p.given = p.looks);
         }
         let result = self.work(&mut run, &mut t).await;
         self.keep_best(&mut run, &mut t).await;
