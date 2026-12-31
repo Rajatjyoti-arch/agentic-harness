@@ -579,7 +579,7 @@ impl Agent {
                 problems.retain(|p| !matches!(p, Problem::Overlooked(_)));
             }
             let undone = |p: &Problem| {
-                matches!(p, Problem::OnlyLooked(_) | Problem::NotTested | Problem::TestsFail(_) | Problem::Broken(_))
+                matches!(p, Problem::Unchanged(_) | Problem::NotTested | Problem::TestsFail(_) | Problem::Broken(_))
             };
             let unfinished = problems.iter().any(undone);
             // Code seldom works at once, and many steps can be announced one by one. As long as
