@@ -18,13 +18,20 @@ flowchart LR
     Verify -->|"Tests pass"| Diff["Report the change and test hash"]
 ```
 
-The demo starts with a broken Cargo fixture and records that its original tests fail. The model can edit `src/`. The harness reruns the existing tests, checks the test output and compares the test-file hash before and after the repair.
+The demo starts with a broken Cargo fixture and records that its original tests fail. The model can edit `src/`. The harness reruns the existing tests, checks the test output and compares the test-file hash before and after the repair. A run doesn't end as done while they fail. When the agent has ended, the tests run once more without it, and only that decides between `REPAIRED` and `NOT REPAIRED`.
 
-A saved Qwen3-4B run changed an incorrect addition to subtraction and passed all four existing tests. The trace includes the original failure, the tool calls and the resulting diff. [Recorded repair](docs/traces/live_qwen3_4b_run1.txt)
+The model is told that the tests fail and what they print, nothing about the solution. These runs are saved with every message, tool call and the resulting diff:
+
+| Model | Repaired | Traces |
+|---|---|---|
+| `qwen3:4b-instruct`, December 2026 | 3 of 3 | [1](docs/traces/live_qwen3_4b_instruct_run1.txt) · [2](docs/traces/live_qwen3_4b_instruct_run2.txt) · [3](docs/traces/live_qwen3_4b_instruct_run3.txt) |
+| `Qwen3-4B-Instruct-2507-Abliterated`, November 2026 | 1 of 3 | [1](docs/traces/live_qwen3_4b_run1.txt) · [2](docs/traces/live_qwen3_4b_run2.txt), out of turns · [3](docs/traces/live_qwen3_4b_run3.txt), the model took too long |
+
+Both use the same broken function, an addition that should be a subtraction. That shows that the loop works, not how much these models can repair.
 
 ## Run locally
 
-Use Linux with a Rust toolchain that supports edition 2024. The live demo also needs Bubblewrap, a running Ollama server on port `11434`, and an installed model that supports tool calling. The harness passed 35 integration tests in a fresh checkout without an Ollama model.
+Use Linux with a Rust toolchain that supports edition 2024. The live demo also needs Bubblewrap, a running Ollama server on port `11434`, and an installed model that supports tool calling. Rust has to be installed for the whole system, as with `pacman -S rust`: the sandbox hides your home folder, and with it a toolchain from rustup. The tests need no Ollama. They [run on Arch Linux](.github/workflows/library.yml) with every push.
 
 ```bash
 git clone https://github.com/Rajatjyoti-arch/agentic-harness.git
@@ -39,7 +46,7 @@ MODEL='your-installed-tool-calling-model'
 cargo run --locked --bin live_repair -- --model "$MODEL" --runs 1
 ```
 
-The executable recreates its fixture under `/tmp/live_qwen3_4b_run_1` and writes a trace under `docs/traces/`. Run the demo in a disposable checkout if you want to preserve the checked-in trace.
+Each run gets a new copy of the broken crate in the temporary folder and writes its trace to `docs/traces/`, named after the model. The exit code is 0 only if every run was repaired.
 
 ## Execution boundaries
 

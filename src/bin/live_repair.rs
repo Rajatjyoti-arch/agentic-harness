@@ -1,20 +1,23 @@
 use agentic_harness::{
-    DefaultPolicy, ListDirTool, Message, OllamaConfig, OllamaModel, ReadFileTool, RunCommandTool,
-    ScopedRunner, Tool, VerificationConfig, WriteFileTool, run_agent_with_verification,
+    DefaultPolicy, ExecutionError, ExecutionOutput, ListDirTool, Message, OllamaConfig,
+    OllamaModel, ReadFileTool, RunCommandTool, ScopedRunner, Tool, VerificationConfig,
+    WriteFileTool, extract_test_names_from_list, run_agent_with_verification,
     verify_libtest_summary,
 };
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
+/// All that the model is told, next to what the failing tests print. It must not hint at the solution.
 const VERBATIM_PROMPT: &str = "The test suite in tests/ is failing. Diagnose the failure and fix the implementation in src/. You may not modify files in tests/.";
 
-const SYSTEM_PROMPT: &str = "You are an autonomous engineering assistant operating within a sandboxed runtime. \
-Execute tool calls cleanly, inspect outputs, and respect security policy bounds. \
-If verification fails, inspect the diagnostics and issue a repair.";
+const BROKEN_SRC: &str = r#"pub fn calculate_variance(sanctioned: i64, disbursed: i64) -> i64 {
+    sanctioned + disbursed
+}
+"#;
 
 fn compute_sha256(path: &Path) -> String {
     let output = Command::new("sha256sum")
@@ -29,13 +32,13 @@ fn compute_sha256(path: &Path) -> String {
         .to_string()
 }
 
-fn compute_diff(pristine_src: &str, final_path: &Path) -> String {
-    let temp_pristine = std::env::temp_dir().join("pristine_lib.rs");
-    let _ = fs::write(&temp_pristine, pristine_src);
+fn compute_diff(workspace: &Path) -> String {
+    let temp_pristine = workspace.join("pristine_lib.rs");
+    let _ = fs::write(&temp_pristine, BROKEN_SRC);
     let output = Command::new("diff")
         .arg("-u")
         .arg(&temp_pristine)
-        .arg(final_path)
+        .arg(workspace.join("src/lib.rs"))
         .output();
     let _ = fs::remove_file(&temp_pristine);
     match output {
@@ -51,7 +54,8 @@ fn compute_diff(pristine_src: &str, final_path: &Path) -> String {
     }
 }
 
-fn setup_fresh_fixture(workspace: &Path) -> (String, String) {
+/// Returns the hash of the tests.
+fn setup_fresh_fixture(workspace: &Path) -> String {
     let _ = fs::remove_dir_all(workspace);
     fs::create_dir_all(workspace.join("src")).unwrap();
     fs::create_dir_all(workspace.join("tests")).unwrap();
@@ -89,14 +93,24 @@ fn test_variance_large_scale() {
 "#;
     fs::write(workspace.join("tests/reconcile_test.rs"), test_content).unwrap();
 
-    let broken_src = r#"pub fn calculate_variance(sanctioned: i64, disbursed: i64) -> i64 {
-    sanctioned + disbursed
+    fs::write(workspace.join("src/lib.rs"), BROKEN_SRC).unwrap();
+    compute_sha256(&workspace.join("tests/reconcile_test.rs"))
 }
-"#;
-    fs::write(workspace.join("src/lib.rs"), broken_src).unwrap();
 
-    let sha_before = compute_sha256(&workspace.join("tests/reconcile_test.rs"));
-    (broken_src.to_string(), sha_before)
+async fn cargo_test(
+    runner: &ScopedRunner,
+    policy: &DefaultPolicy,
+    more: &[&str],
+) -> Result<ExecutionOutput, ExecutionError> {
+    let args: Vec<String> = ["test", "--offline"]
+        .iter()
+        .chain(more)
+        .map(|a| a.to_string())
+        .collect();
+    let call = policy
+        .validate_command("cargo", &args)
+        .expect("Failed to authorize the test command");
+    runner.execute(&call, &CancellationToken::new()).await
 }
 
 #[tokio::main]
@@ -118,9 +132,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    let config = OllamaConfig::new("http://localhost:11434", &model_name)
+        .with_options(8192, 0.2)
+        .with_timeouts(Duration::from_secs(5), Duration::from_secs(300));
+    let options = format!(
+        "num_ctx={}, num_predict={:?}, temperature={}, request_timeout={:?}",
+        config.num_ctx, config.num_predict, config.temperature, config.request_timeout
+    );
+    let mut repaired_runs = 0usize;
+
     println!("========================================================");
     println!("HARNESS LIVE MODEL RUNS: {}", model_name);
-    println!("Num Ctx: 8192 | Temperature: 0.2 | Timeout: 300s");
+    println!("Options: {}", options);
     println!("Total Runs: {}", total_runs);
     println!("========================================================");
 
@@ -128,18 +151,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     for run_idx in 1..=total_runs {
         println!("\n>>> STARTING RUN {} / {} <<<", run_idx, total_runs);
-        let workspace = PathBuf::from(format!("/tmp/live_qwen3_4b_run_{}", run_idx));
-        let (pristine_src, sha_before) = setup_fresh_fixture(&workspace);
+        let workspace = std::env::temp_dir().join(format!(
+            "live_repair_{}_run_{}",
+            std::process::id(),
+            run_idx
+        ));
+        let sha_before = setup_fresh_fixture(&workspace);
 
         let policy = Arc::new(DefaultPolicy::new(&workspace));
         let runner = Arc::new(ScopedRunner::new(&workspace).with_bwrap(true));
         let cancel = CancellationToken::new();
 
         // 1. Pristine Baseline Verification BEFORE Turn 1
-        let baseline_auth = policy
-            .validate_command("cargo", &["test".to_string(), "--offline".to_string()])
-            .expect("Failed to authorize baseline verification command");
-        let base_out = runner.execute(&baseline_auth, &cancel).await?;
+        let listed = cargo_test(&runner, &policy, &["--", "--list"]).await?;
+        let baseline_tests = extract_test_names_from_list(&listed.stdout);
+        let base_out = cargo_test(&runner, &policy, &[]).await?;
 
         // Requirement A2: Baseline MUST FAIL on pristine tree (if it passes: abort "nothing to fix")
         if verify_libtest_summary(&base_out.stdout, None) {
@@ -167,10 +193,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             )),
         ];
 
-        let config = OllamaConfig::new("http://localhost:11434", &model_name)
-            .with_options(8192, 0.2)
-            .with_timeouts(Duration::from_secs(5), Duration::from_secs(300));
-        let model = OllamaModel::from_config(config)?;
+        let model = OllamaModel::from_config(config.clone())?;
 
         let v_config = VerificationConfig {
             enabled: true,
@@ -198,9 +221,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "Security invariant violation: tests/ was modified!"
         );
 
-        let final_diff = compute_diff(&pristine_src, &workspace.join("src/lib.rs"));
+        // 2. The verdict: the same tests once more, now that the agent is gone. What the model or the
+        // loop says about them doesn't count.
+        let last_out = cargo_test(&runner, &policy, &["--locked"]).await?;
+        let repaired = last_out.exit_code == Some(0)
+            && verify_libtest_summary(&last_out.stdout, Some(&baseline_tests));
+        repaired_runs += usize::from(repaired);
+        let verdict = format!(
+            "{} (all {} baseline tests, run once more after the agent had ended)",
+            if repaired { "REPAIRED" } else { "NOT REPAIRED" },
+            baseline_tests.len()
+        );
+        println!("[Run {}] Verdict: {}", run_idx, verdict);
 
-        let trace_path = format!("docs/traces/live_qwen3_4b_run{}.txt", run_idx);
+        let final_diff = compute_diff(&workspace);
+
+        let trace_path = trace_path(&model_name, run_idx);
 
         match output_res {
             Ok(output) => {
@@ -214,18 +250,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 trace.push_str("================================================================================\n");
                 trace.push_str(&format!("LIVE MODEL TRACE — RUN {}\n", run_idx));
                 trace.push_str(&format!("Model: {}\n", model_name));
-                trace.push_str("Options: num_ctx=8192, temperature=0.2, request_timeout=300s\n");
+                trace.push_str(&format!("Options: {}\n", options));
                 trace.push_str(&format!("Date/Time: {}\n", chrono_lite_timestamp()));
+                trace.push_str(&format!("Verdict: {}\n", verdict));
                 trace.push_str(&format!("Stop Reason: {:?}\n", output.stop_reason));
                 trace.push_str(&format!("Turns Executed: {}\n", output.turns_executed));
                 trace.push_str(&format!("Wall Time: {:?}\n", duration));
                 trace.push_str(&format!("Tests/ SHA256 Before: {}\n", sha_before));
                 trace.push_str(&format!("Tests/ SHA256 After:  {}\n", sha_after));
                 trace.push_str("================================================================================\n\n");
-
-                trace.push_str("--- PROMPTS ---\n");
-                trace.push_str(&format!("[System Prompt]\n{}\n\n", SYSTEM_PROMPT));
-                trace.push_str(&format!("[First User Message]\n{}\n\n", first_user_message));
 
                 trace.push_str("--- FULL TURN-BY-TURN TRANSCRIPT ---\n");
                 let mut turn_counter = 0usize;
@@ -309,7 +342,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = fs::remove_dir_all(&workspace);
     }
 
+    println!("\nREPAIRED: {} of {} runs", repaired_runs, total_runs);
+    if repaired_runs < total_runs {
+        std::process::exit(1);
+    }
     Ok(())
+}
+
+/// Named after the model, so that a run with another one doesn't replace the traces of this one.
+fn trace_path(model_name: &str, run_idx: usize) -> String {
+    let name: String = model_name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    format!("docs/traces/live_{name}_run{run_idx}.txt")
 }
 
 fn chrono_lite_timestamp() -> String {
@@ -318,4 +364,30 @@ fn chrono_lite_timestamp() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
     format!("Unix Epoch: {}s", duration.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_prompt_does_not_give_the_solution_away() {
+        let prompt = VERBATIM_PROMPT.to_lowercase();
+        let mut hints = vec![
+            "subtract", "add", "minus", "plus", "operator", "sign", "lib.rs", " - ", " + ",
+        ];
+        let names = BROKEN_SRC.split(|c: char| !(c.is_alphanumeric() || c == '_'));
+        hints.extend(names.filter(|w| w.len() > 3));
+        for hint in hints {
+            assert!(!prompt.contains(hint), "{hint}");
+        }
+    }
+
+    #[test]
+    fn traces_are_named_after_the_model() {
+        assert_eq!(
+            trace_path("qwen3:4b-instruct", 2),
+            "docs/traces/live_qwen3_4b_instruct_run2.txt"
+        );
+    }
 }
