@@ -998,6 +998,29 @@ fn each_kind_of_problem_gets_its_chance() {
 }
 
 #[test]
+#[cfg(unix)] // Windows takes minutes for all of them.
+fn all_ports_are_more_than_the_first_thousand() {
+    on(async {
+        let door = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = door.local_addr().unwrap().port();
+        let scan = |ports: &str| call("use_tool", json!({"name": "scan_ports", "args": {"target": "127.0.0.1", "ports": ports}}));
+        let script = vec![
+            scan("1-9"),
+            say("There are no open ports on 127.0.0.1."),
+            scan("1-65535"),
+            say(&format!("Port {port} is open.")),
+        ];
+        let w = World::new(Mode::Ask, 8192, script).await;
+        let t = w.agent().turn("scan all open ports on 127.0.0.1").await.unwrap();
+        assert!(clean(&t) && t.calls == 4 && t.corrected, "{} {:?}", t.calls, t.problems);
+        // Who asks for these gets these.
+        let w = World::new(Mode::Ask, 8192, vec![scan("1-9"), say("There are no open ports.")]).await;
+        let t = w.agent().turn("which of the ports 1 to 9 are open on 127.0.0.1?").await.unwrap();
+        assert!(clean(&t) && t.calls == 2, "{} {:?}", t.calls, t.problems);
+    });
+}
+
+#[test]
 fn only_does_what_the_user_wants() {
     on(async {
         // It's an offer.

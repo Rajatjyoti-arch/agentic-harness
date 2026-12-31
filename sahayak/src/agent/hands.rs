@@ -8,7 +8,7 @@ use crate::receipts::hide_secrets;
 use crate::spare::covers;
 use crate::text::{bare, one_line, page, shell_word};
 use crate::ui::Answer;
-use crate::verify::{CALCULATE, DOUBLES, NO_CHANGE, ONLY_ASKED, SAID_NO};
+use crate::verify::{CALCULATE, DOUBLES, NO_CHANGE, ONLY_ASKED, SAID_NO, SOME_PORTS};
 use crate::{cheatsheet, files, repair, scan, web};
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -339,7 +339,10 @@ impl Agent {
             run.wrote.entry(files::resolve(&self.cwd, path)).or_insert_with_key(|p| files::broken(p).is_some());
         }
         let (begin, tainted) = (Instant::now(), self.tainted);
-        let did = self.perform(name, &args, &detail).await;
+        let mut did = self.perform(name, &args, &detail).await;
+        if misses_ports(&self.last_request, name, &args, &did.out) {
+            did.out.push_str(&format!("\n[{SOME_PORTS}. Scan again with ports 1-65535]"));
+        }
         let ms = if did.ms > 0 { did.ms } else { begin.elapsed().as_millis() as u64 };
         let out = hide_secrets(&did.out);
         let n = self.ledger.record(name, &args, did.ok, ms, &out).n;
@@ -1345,6 +1348,16 @@ pub(super) fn flat(v: &Value) -> String {
         Value::Object(m) => m.values().map(flat).collect::<Vec<_>>().join("\n"),
         other => other.to_string(),
     }
+}
+
+/// Whether this looked at some ports although the user wants all of them. Nmap takes the 1000 most common
+/// ones unless it is told otherwise, and small models write "1-1000".
+fn misses_ports(request: &str, name: &str, args: &Value, out: &str) -> bool {
+    let low = request.to_lowercase();
+    let all = ["all ports", "all open ports", "all the ports", "all the open ports", "every port", "every open port"];
+    let some = name == "scan_ports" && args["ports"].as_str().is_some_and(|p| !p.is_empty()) || out.contains("Nmap scan report");
+    let whole = args["ports"] == "all" || ["65535", "-p-"].iter().any(|w| flat(args).contains(w));
+    all.iter().any(|w| low.contains(w)) && some && !whole
 }
 
 /// What a call does, in full. Shown before it runs, and before the user is asked.

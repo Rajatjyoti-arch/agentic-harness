@@ -741,10 +741,13 @@ pub fn warning(out: &str) -> Option<String> {
 }
 
 /// How the hints begin that a result may show less than there is.
-const HINTS: &[&str] =
-    &[" let nothing through. It got ", " leaves out ", "grep minds capital letters.", "` found nothing. Then xargs ", DOUBLES];
+const HINTS: &[&str] = &[
+    " let nothing through. It got ", " leaves out ", "grep minds capital letters.", "` found nothing. Then xargs ", DOUBLES,
+    SOME_PORTS,
+];
 
 pub const DOUBLES: &str = "uniq -d shows only what is there more than once";
+pub const SOME_PORTS: &str = "these were not all ports, and the user wants all of them";
 
 fn hint(p: &Proof) -> Option<&str> {
     p.out.lines().rev().find(|l| l.starts_with('[') && HINTS.iter().any(|h| l.contains(h)))
@@ -776,7 +779,8 @@ fn shows_less<'a>(request: &str, proofs: &'a [Proof]) -> Option<&'a str> {
     let deep = ["find ", "**", " -r", " -R", "du ", "tree ", "--recursive"];
     let went_deeper = proofs.iter().any(|p| deep.iter().any(|d| p.args.contains(d)));
     let less = hint.contains(" leaves out ") && whole_tree(request) && !went_deeper
-        || hint.contains("grep minds capital letters.") && any_case(request);
+        || hint.contains("grep minds capital letters.") && any_case(request)
+        || hint.contains(SOME_PORTS);
     less.then_some(hint)
 }
 
