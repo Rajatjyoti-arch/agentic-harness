@@ -63,6 +63,13 @@ fn limited(command: String) -> String {
     if cfg!(target_os = "linux") && !verify::is_test(&command, None) { LIMIT.to_string() + &command } else { command }
 }
 
+/// What makes two calls the same. Small models repeat one with its arguments in another order.
+fn key(name: &str, args: &Value) -> String {
+    let mut parts: Vec<String> = args.as_object().into_iter().flatten().map(|(k, v)| format!("{k}: {v}")).collect();
+    parts.sort();
+    format!("{name} {}", parts.join(", "))
+}
+
 /// A command that shows all there is in a folder, unless that is much. A slow computer reads a line
 /// of it in half a second, and needs ten to ask for it.
 fn list_all(name: &str, folder: &Path) -> Option<String> {
@@ -158,7 +165,7 @@ impl Agent {
             if name == "edit" && args["old"] == args["new"] {
                 return true;
             }
-            run.again(&format!("{name} {args}")).is_some_and(|s| !s.quick)
+            run.again(&key(&name, &args)).is_some_and(|s| !s.quick)
         })
     }
 
@@ -306,7 +313,7 @@ impl Agent {
 
     /// Runs one call and records it. Returns what the model is told, and the receipt.
     async fn act(&mut self, name: &str, args: Value, budget: usize, run: &mut Run) -> (String, u32) {
-        let key = format!("{name} {args}");
+        let key = key(name, &args);
         let again = run.again(&key);
         if let Some(Seen { receipt, .. }) = again.filter(|s| !s.quick) {
             run.repeats += 1;

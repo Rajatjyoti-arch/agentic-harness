@@ -540,6 +540,20 @@ fn looking_again_shows_what_changed_by_itself() {
 }
 
 #[test]
+fn arguments_in_another_order_make_no_other_call() {
+    on(async {
+        let one = call("edit", json!({"path": "a.txt", "old": "cat", "new": "cow"}));
+        let two = call("edit", json!({"new": "cow", "path": "a.txt", "old": "cat"}));
+        let mut script: Vec<_> = (0..5).flat_map(|_| [one.clone(), two.clone()]).collect();
+        script.insert(6, say("There is no cat in a.txt."));
+        let w = World::new(Mode::Auto, 8192, script).await.with(&[("a.txt", "dog\n")]);
+        let t = w.agent().turn("Change cat to cow in a.txt").await.unwrap();
+        // What failed gets a second chance.
+        assert_eq!(t.receipts.len(), 2);
+    });
+}
+
+#[test]
 fn a_search_that_finds_the_same_pages_shows_only_what_is_new() {
     on(async {
         let search = |words: &str| call("web", json!({"target": words}));
