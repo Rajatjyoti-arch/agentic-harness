@@ -8,7 +8,7 @@ use crate::receipts::hide_secrets;
 use crate::spare::covers;
 use crate::text::{bare, one_line, page, shell_word};
 use crate::ui::Answer;
-use crate::verify::{CALCULATE, NO_CHANGE, SAID_NO};
+use crate::verify::{CALCULATE, DOUBLES, NO_CHANGE, SAID_NO};
 use crate::{cheatsheet, files, repair, scan, web};
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -1059,6 +1059,11 @@ impl Agent {
             }
         }
         let mut hints: Vec<String> = filter.flatten().into_iter().chain(once).collect();
+        // Small models read a single name there as "no duplicates".
+        let doubles = |p: &Vec<String>| p[0] == "uniq" && p.iter().any(|w| w.starts_with('-') && w.contains(['d', 'D']));
+        if !shown.nothing && policy::parts(command).last().is_some_and(doubles) {
+            hints.push(format!("[{DOUBLES}: {}]", one_line(&shown.text, 100)));
+        }
         // Who puts a text in quotes means it exactly like that.
         let quoted = |t: String| ['"', '\'', '`'].iter().any(|q| self.last_request.contains(&format!("{q}{t}{q}")));
         if (shown.nothing && !policy::searched(command).is_some_and(quoted) || verify::any_case(&self.last_request))
@@ -1304,10 +1309,14 @@ fn let_nothing_through(before: &str, pipeline: &str, got: &str) -> Option<String
         format!(", such as: {}", some.join(" | "))
     };
     let long = |w: &Vec<String>| w.iter().any(|w| w == "ls") && w.iter().any(|w| w.starts_with('-') && w.contains('l'));
-    let why = if filter.contains("grep") && filter.contains('^') && policy::parts(before).last().is_some_and(long) {
-        ". Lines of ls -l begin with the rights, not with the size or the name"
-    } else {
-        ""
+    let why = match filter.contains("grep") && filter.contains('^') {
+        true if policy::parts(before).last().is_some_and(long) => {
+            ". Lines of ls -l begin with the rights, not with the size or the name"
+        }
+        true if lines.iter().all(|l| l.starts_with(['/', '.'])) => {
+            &format!(". These lines begin with a folder. This looks at the names: {}", filter.replacen('^', "/", 1))
+        }
+        _ => "",
     };
     Some(format!("[`{filter}` let nothing through. It got {} line(s){such}{why}]", lines.len()))
 }

@@ -710,7 +710,9 @@ pub fn warning(out: &str) -> Option<String> {
 
 /// How the hints begin that a result may show less than there is.
 const HINTS: &[&str] =
-    &[" let nothing through. It got ", " leaves out ", "grep minds capital letters.", "` found nothing. Then xargs "];
+    &[" let nothing through. It got ", " leaves out ", "grep minds capital letters.", "` found nothing. Then xargs ", DOUBLES];
+
+pub const DOUBLES: &str = "uniq -d shows only what is there more than once";
 
 fn hint(p: &Proof) -> Option<&str> {
     p.out.lines().rev().find(|l| l.starts_with('[') && HINTS.iter().any(|h| l.contains(h)))
@@ -1410,6 +1412,9 @@ pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) ->
     }
 
     let mut problems: Vec<Problem> = tests(request, proofs).into_iter().collect();
+    // "There is no other one besides a.txt" has seen it.
+    let named = |all: &str| all.trim_matches([':', ' ', ']']).split(' ').any(|w| low_prose.contains(&w.to_lowercase()));
+    let hint = last_hint(proofs).filter(|h| !h.split_once(DOUBLES).is_some_and(|(_, all)| named(all)));
     if !admits {
         let used: Vec<String> = proofs.iter().map(|p| format!("{}\n{}", p.args, p.out)).collect();
         let touched = Evidence::new(&used.iter().map(String::as_str).collect::<Vec<_>>(), &[], "", &no_number);
@@ -1447,14 +1452,14 @@ pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) ->
                 problems.push(Problem::HidFailure(w));
             } else if let Some(name) = p.cut.as_ref().filter(|_| p.looks) {
                 problems.push(Problem::SawPart(name.clone()));
-            } else if let Some(h) = last_hint(proofs) {
+            } else if let Some(h) = hint {
                 problems.push(Problem::Overlooked(h.to_string()));
             }
         } else if let Some(h) = shows_less(request, proofs) {
             problems.push(Problem::Overlooked(h.to_string()));
         }
     } else if says_nothing_found(&prose)
-        && let Some(h) = last_hint(proofs)
+        && let Some(h) = hint
     {
         problems.push(Problem::Overlooked(h.to_string()));
     }
@@ -1969,6 +1974,11 @@ mod tests {
         let p = check("find Hello in a.txt, in any case", "Line 1 has it: Hello!", &run, "");
         assert_eq!(p, vec![Problem::Overlooked(hint.into())]);
         assert_eq!(check("find Hello in a.txt", "Line 1 has it: Hello!", &run, ""), vec![]);
+        let hint = format!("[{DOUBLES}: a.txt]");
+        let run = [looked("find . -printf '%f\\n' | sort | uniq -d", &format!("a.txt\n{hint}"))];
+        let q = "which file names are there twice?";
+        assert_eq!(check(q, "Only a.txt. There are no others.", &run, ""), vec![]);
+        assert_eq!(check(q, "There are no duplicate names.", &run, ""), vec![Problem::Overlooked(hint)]);
     }
 
     #[test]

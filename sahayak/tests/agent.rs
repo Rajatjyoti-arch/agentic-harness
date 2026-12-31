@@ -933,6 +933,8 @@ fn explains_what_a_result_does_not_show() {
             ("find . -name 'foo??' | xargs ls | wc -l", "found nothing. Then xargs runs its command once without a name"),
             ("grep error a.log", "[grep minds capital letters. With -i it also finds: Error: disk]"),
             ("ls -a | grep log", "a.log\n[*log* leaves out 1 more with such a name: sub/b.log]"),
+            ("find . | grep '^b'", "begin with a folder. This looks at the names: grep '/b']"),
+            ("printf '1\\n1\\n2\\n' | uniq -d", "1\n[uniq -d shows only what is there more than once: 1]"),
         ] {
             let w = World::new(Mode::Auto, 8192, vec![run(command), say("Done.")]).await.with(&files);
             w.agent().turn("look at the logs").await.unwrap();
