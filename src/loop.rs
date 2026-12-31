@@ -37,9 +37,9 @@ impl Default for VerificationConfig {
         Self {
             enabled: true,
             command: "cargo".to_string(),
+            // Not `--quiet`: the verifier wants to see the name of every test.
             args: vec![
                 "test".to_string(),
-                "--quiet".to_string(),
                 "--offline".to_string(),
                 "--locked".to_string(),
             ],

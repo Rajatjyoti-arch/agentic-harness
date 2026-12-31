@@ -3688,3 +3688,79 @@ fn main() {{
 
     let _ = fs::remove_dir_all(&workspace);
 }
+
+// ============================================================================
+// TASK 11E: Honest endings, provider errors, limits
+// ============================================================================
+
+const RIGHT_ADD: &str = "pub fn add(a: i64, b: i64) -> i64 {\n    a + b\n}\n";
+const WRONG_ADD: &str = "pub fn add(a: i64, b: i64) -> i64 {\n    a - b\n}\n";
+
+/// A crate with one test that fails, and the four tools for it.
+fn broken_crate(name: &str) -> (PathBuf, Arc<DefaultPolicy>, Vec<Box<dyn Tool>>) {
+    let workspace = setup_test_workspace(name);
+    fs::create_dir_all(workspace.join("src/bin")).unwrap();
+    fs::create_dir_all(workspace.join("tests")).unwrap();
+    for (path, text) in [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"adder\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        ("src/lib.rs", WRONG_ADD),
+        (
+            "tests/add.rs",
+            "#[test]\nfn adds() {\n    assert_eq!(adder::add(2, 3), 5);\n}\n",
+        ),
+    ] {
+        fs::write(workspace.join(path), text).unwrap();
+    }
+    let policy = Arc::new(DefaultPolicy::new(&workspace));
+    let runner = Arc::new(ScopedRunner::new(&workspace));
+    let run = RunCommandTool::new(runner, policy.clone(), CancellationToken::new());
+    let tools: Vec<Box<dyn Tool>> = vec![
+        Box::new(ReadFileTool::new(&workspace)),
+        Box::new(WriteFileTool::new(&workspace)),
+        Box::new(ListDirTool::new(&workspace)),
+        Box::new(run),
+    ];
+    (workspace, policy, tools)
+}
+
+fn calls(calls: &[(&str, serde_json::Value)]) -> Message {
+    let call = |(name, arguments): &(&str, serde_json::Value)| ToolCall {
+        id: "from_the_model".to_string(),
+        name: name.to_string(),
+        arguments: arguments.clone(),
+    };
+    Message::assistant(None, calls.iter().map(call).collect())
+}
+
+fn write(path: &str, content: &str) -> Message {
+    calls(&[("write_file", json!({ "path": path, "content": content }))])
+}
+
+#[tokio::test]
+async fn test_11e_default_verification_can_pass() {
+    let (workspace, policy, tools) = broken_crate("11e_default");
+    let model = MockModel::with_responses(vec![
+        write("src/lib.rs", RIGHT_ADD),
+        Message::assistant_text("Fixed."),
+    ]);
+    let output = run_agent_with_verification(
+        &model,
+        &tools,
+        "Fix it",
+        policy.as_ref(),
+        Some(VerificationConfig::default()),
+        4,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let history = format!("{:?}", output.history);
+    assert!(
+        history.contains("AUTOMATED VERIFICATION PASSED"),
+        "{history}"
+    );
+    let _ = fs::remove_dir_all(&workspace);
+}
