@@ -972,6 +972,24 @@ fn steps_that_were_only_announced_get_done() {
 }
 
 #[test]
+#[cfg(unix)] // for its commands
+fn each_kind_of_problem_gets_its_chance() {
+    on(async {
+        let script = vec![
+            run("ls *.sh | grep '^ new'"),
+            say("There are no such files, so none had to be removed."),
+            run("ls *.sh"),
+            say("Only new.sh begins with it. Therefore, I will remove new.sh."),
+            run("rm new.sh"),
+            say("I removed new.sh."),
+        ];
+        let w = World::new(Mode::Auto, 8192, script).await.with(&[("new.sh", ""), ("old.sh", "")]);
+        let t = w.agent().turn("remove all .sh files here whose names begin with \"new\"").await.unwrap();
+        assert!(clean(&t) && t.calls == 6 && !w.dir.join("new.sh").exists(), "{} {:?}", t.calls, t.problems);
+    });
+}
+
+#[test]
 fn only_does_what_the_user_wants() {
     on(async {
         // It's an offer.

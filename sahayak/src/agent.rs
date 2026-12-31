@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write as _;
+use std::mem::discriminant;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Instant;
@@ -583,14 +584,16 @@ impl Agent {
             };
             let unfinished = problems.iter().any(undone);
             // Code seldom works at once, and many steps can be announced one by one. As long as
-            // something is done about it, there are more chances.
+            // something is done about it, there are more chances, and one for each new kind of problem.
             let plan = matches!(problems[..], [Problem::OnlyAnnounced(_)]);
             if (unfinished || plan) && again < 2 && sent.last().is_some_and(|(text, ..)| *text == r.text) {
                 again += 1;
                 continue;
             }
+            let told = |p: &Problem| sent.iter().flat_map(|s| &s.1).any(|o| discriminant(o) == discriminant(p));
             let more = sent.last().is_none_or(|(.., changes, steps)| {
-                sent.len() < 5 && (unfinished && run.changes > *changes || plan && run.proofs.len() > *steps)
+                let done = unfinished && run.changes > *changes || plan && run.proofs.len() > *steps;
+                sent.len() < 5 && (done || !problems.iter().all(told))
             });
             if problems.is_empty() || closing || !more {
                 // The next try can be worse than the one before.
