@@ -112,7 +112,11 @@ const ALL: &[Line] = &[
     (&["most space"], "du -ah FOLDER | sort -rh | head", "size of each folder and file, the biggest first"),
     (&["space", "disk"], "du -sh FOLDER; df -h FOLDER", "how much space it takes, and how full its disk is"),
     (&["average", "mean", "percent", "percentage", "divided", "ratio"], verify::CALCULATE, "calculates"),
+    (SUBFOLDERS, "find FOLDERGIT -type fNAMEFLAT", "only the files right in it, and none from its subfolders"),
 ];
+
+const SUBFOLDERS: &[&str] =
+    &["subfolders", "subdirectories", "subfolder", "subdirectory", "sub-folders", "sub-directories", "subdirs"];
 
 /// Kinds of files that are called by their endings, besides those with code.
 const KINDS: &[&str] = &["html", "css", "json", "csv", "log", "txt", "xml", "md", "pdf", "sql", "png", "zip"];
@@ -269,6 +273,11 @@ pub fn fit(request: &str, folder: Option<&str>, git: bool) -> String {
 
     let before = endings.iter().position(|e| wanted.contains(&format!("*.{e}"))).unwrap_or(0);
 
+    // "All files in x, but not in its subfolders"
+    let but = ["not", "don't", "no", "without", "except", "excluding", "ignore", "ignoring", "skip"];
+    let without = |i: usize| low[..i].iter().rev().take(4).any(|w| but.contains(w));
+    let flat = low.iter().enumerate().any(|(i, w)| SUBFOLDERS.contains(w) && without(i));
+
     // Puts in what the request says. A line that needs something else is left out.
     let fill = |line: &str, phrase: &str| {
         let at = request.to_ascii_lowercase().find(phrase).unwrap_or(0);
@@ -293,6 +302,10 @@ pub fn fit(request: &str, folder: Option<&str>, git: bool) -> String {
             (true, true) => " ! -path '*/.git/*' ! -name .git",
         };
         let yes = |b: bool| b.then(String::new);
+        if flat && line.starts_with("grep -r") {
+            return None;
+        }
+        let depth = if flat && line.starts_with("find") { " -maxdepth 1" } else { "" };
         let gaps = [
             ("MATCHES", Some(matches.to_string())),
             ("OPTIONS", Some(options.concat() + if exact { "F" } else { "" })),
@@ -307,7 +320,8 @@ pub fn fit(request: &str, folder: Option<&str>, git: bool) -> String {
             ("BEFORE", endings.get(before).filter(|_| endings.len() == 2).map(|e| e.to_string())),
             ("AFTER", endings.get(1 - before.min(1)).map(|e| e.to_string())),
             ("FILE", files.first().map(|f| shell_word(f))),
-            ("FOLDER", folder.or(only_file.filter(|_| line.starts_with("grep"))).map(shell_word)),
+            ("FOLDER", folder.or(only_file.filter(|_| line.starts_with("grep"))).map(|f| shell_word(f) + depth)),
+            ("FLAT", yes(flat)),
             ("GIT", Some(git.to_string())),
             ("CALLED", name.or(yes(line.contains("-type d")))),
             ("TEXT", text.map(|t| format!("{dash}'{t}'"))),
@@ -370,6 +384,8 @@ mod tests {
         for (request, nth, result) in [
             ("list the zero-length files", 1, "sub/a.txt"),
             ("which files are hidden?", 1, "sub/.c.txt"),
+            ("Remove all *.txt files here but not in it's subdirectories", 1, "a.txt"),
+            ("the largest .txt file here, not counting subfolders", 1, "8 a.txt"),
             ("files larger than 1 KB", 1, "sub/d.log"),
             ("files smaller than 5kb that are named", 1, "a.txt | sub/.c.txt | sub/a.txt | sub/b.txt | sub/d.log"),
             ("list the smallest *.txt files", 1, "0 sub/a.txt | 4 sub/.c.txt | 4 sub/b.txt | 8 a.txt"),
@@ -415,9 +431,12 @@ mod tests {
         for other in [
             "how big is this folder?", "create an empty file here", "search for files with .php",
             "it doesn't contain Bob's text", "make a file a.txt containing 'hello'", "which file has 2 MB?", "what day is it?",
+            "all files here and in its subfolders",
         ] {
             assert_eq!(fit(other, Some("."), false), "", "{other}");
         }
+        let flat = fit("which *.md files contain 'foo'? Don't look into subfolders", Some("."), false);
+        assert!(flat.contains(":\nfind . -maxdepth 1 -type f -name '*.md'   (only "), "{flat}");
         let sums = |request: &str| fit(request, Some("."), false).lines().nth(1).unwrap_or("").to_string();
         let names = sums("the md5 sum of the md5 sum of all the sorted files");
         assert!(names.starts_with("find . -type f -print0 | sort -z | xargs -r0 md5sum | md5sum   ("), "{names}");
