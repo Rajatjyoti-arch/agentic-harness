@@ -259,7 +259,7 @@ async fn run_turns(
                         turns_executed: 0,
                     });
                 }
-                res = run_tool.run_with_cancel(baseline_list_call.arguments, &cancel_token) => res,
+                res = run_tool.run_call(&baseline_list_call, &cancel_token) => res,
             };
             match base_list_res {
                 Ok(base_list_out) => {
@@ -627,7 +627,7 @@ async fn run_turns(
                                     );
                                     let start = Instant::now();
                                     let tool_res = tokio::select! {
-                                        res = tool.run_with_cancel(tool_call.arguments.clone(), &cancel_token) => Some(res),
+                                        res = tool.run_call(tool_call, &cancel_token) => Some(res),
                                         _ = cancel_token.cancelled() => None,
                                     };
 
@@ -745,7 +745,7 @@ async fn run_turns(
                                     println!("[Agent Trace] Turn {}: POLICY DECISION: ALLOW", turn);
                                     let start = Instant::now();
                                     let tool_res = tokio::select! {
-                                        res = tool.run_with_cancel(tool_call.arguments.clone(), &cancel_token) => Some(res),
+                                        res = tool.run_call(tool_call, &cancel_token) => Some(res),
                                         _ = cancel_token.cancelled() => None,
                                     };
 
@@ -788,7 +788,7 @@ async fn run_turns(
                                                 );
                                                 let result = verify(
                                                     v_config,
-                                                    format!("verify_call_{turn}"),
+                                                    format!("verify_{}", tool_call.id),
                                                     tools,
                                                     policy,
                                                     &baseline_test_names,
@@ -995,7 +995,7 @@ async fn verify(
     }
     let start = Instant::now();
     let result = tokio::select! {
-        res = run_tool.run_with_cancel(call.arguments, cancel_token) => res,
+        res = run_tool.run_call(&call, cancel_token) => res,
         _ = cancel_token.cancelled() => return Verification::Cancelled,
     };
     match result {

@@ -4014,6 +4014,71 @@ async fn test_11e_a_cancel_hangs_up_on_the_model_server() {
 }
 
 #[tokio::test]
+async fn test_11e_the_policy_can_tell_all_calls_apart() {
+    /// Writes down the ids of the calls that it is asked about.
+    struct Recording(DefaultPolicy, std::sync::Mutex<Vec<String>>);
+    impl Policy for Recording {
+        fn evaluate(&self, call: &ToolCall, tool: &dyn Tool) -> PolicyDecision {
+            self.1.lock().unwrap().push(call.id.clone());
+            self.0.evaluate(call, tool)
+        }
+    }
+    let (workspace, policy, mut tools) = broken_crate("11e_ids");
+    let policy = Arc::new(Recording((*policy).clone(), Default::default()));
+    let runner = Arc::new(ScopedRunner::new(&workspace));
+    let run = RunCommandTool::new(runner, policy.clone(), CancellationToken::new());
+    tools.pop();
+    tools.push(Box::new(run));
+
+    let new = |text: &str| {
+        (
+            "write_file",
+            json!({ "path": "src/lib.rs", "content": text }),
+        )
+    };
+    let version = json!({ "cmd": "cargo", "args": ["--version"] });
+    let both = [
+        new(WRONG_ADD),
+        new(RIGHT_ADD),
+        ("run_command", version.clone()),
+    ];
+    let model = MockModel::with_responses(vec![calls(&both), Message::assistant_text("Done.")]);
+    let output = run_agent_with_verification(
+        &model,
+        &tools,
+        "Fix it",
+        policy.as_ref(),
+        Some(VerificationConfig::default()),
+        4,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(output.stop_reason, StopReason::Stop);
+    for _ in 0..2 {
+        tools[3].run(version.clone()).await.unwrap();
+    }
+    let mut ids = policy.1.lock().unwrap().clone();
+    // The loop and the tool ask one after the other.
+    ids.dedup();
+    let direct = ids.split_off(7);
+    assert_eq!(
+        ids,
+        [
+            "baseline_list",
+            "call_1_0",
+            "verify_call_1_0",
+            "call_1_1",
+            "verify_call_1_1",
+            "call_1_2",
+            "verify_end_2",
+        ]
+    );
+    assert_eq!(direct.len(), 2, "{direct:?}");
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[tokio::test]
 async fn test_11e_code_broken_after_the_verification_is_noticed() {
     let (workspace, policy, tools) = broken_crate("11e_broken_later");
     let spoil =

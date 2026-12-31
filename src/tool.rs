@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio_util::sync::CancellationToken;
 
 /// Trait defining an executable agent tool.
@@ -39,6 +40,17 @@ pub trait Tool: Send + Sync {
         _cancel_token: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<String, String>> {
         self.run(args)
+    }
+
+    /// Executes a call that the policy has allowed. A tool that asks the policy itself does so with
+    /// this call, so that both questions have the same id.
+    /// Default implementation delegates to `run_with_cancel`.
+    fn run_call<'a>(
+        &'a self,
+        call: &'a ToolCall,
+        cancel_token: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<String, String>> {
+        self.run_with_cancel(call.arguments.clone(), cancel_token)
     }
 }
 
@@ -336,17 +348,27 @@ impl Tool for RunCommandTool {
         args: Value,
         cancel_token: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<String, String>> {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
         Box::pin(async move {
-            let _parsed: RunCommandArgs = serde_json::from_value(args.clone())
-                .map_err(|e| format!("Invalid arguments for run_command: {}", e))?;
-
             let call = ToolCall {
-                id: "run_command_call".to_string(),
+                id: format!("direct_call_{}", CALLS.fetch_add(1, Ordering::Relaxed)),
                 name: "run_command".to_string(),
                 arguments: args,
             };
+            self.run_call(&call, cancel_token).await
+        })
+    }
 
-            let decision = self.policy.evaluate(&call, self);
+    fn run_call<'a>(
+        &'a self,
+        call: &'a ToolCall,
+        cancel_token: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<String, String>> {
+        Box::pin(async move {
+            let _parsed: RunCommandArgs = serde_json::from_value(call.arguments.clone())
+                .map_err(|e| format!("Invalid arguments for run_command: {}", e))?;
+
+            let decision = self.policy.evaluate(call, self);
             let auth_call = match decision {
                 PolicyDecision::AllowCommand(auth) => auth,
                 PolicyDecision::Deny(reason) => {

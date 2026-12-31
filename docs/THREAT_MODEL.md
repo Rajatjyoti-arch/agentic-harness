@@ -14,6 +14,7 @@ The goal of this security architecture is to provide **fail-closed, type-enforce
   - The only mechanism to construct an `AuthorizedCall` is via successful evaluation by a `Policy` (`evaluate`).
   - `ScopedRunner::execute` accepts ONLY `&AuthorizedCall`. All raw, untrusted execution entry points have been eliminated.
   - Automated verification commands traverse the identical policy gate.
+  - Every call has an id of its own, commands of the harness included. For a command the policy is asked twice, by the loop and by the tool, with the same id (tested by `test_11e_the_policy_can_tell_all_calls_apart`).
 
 - **Fail-Closed Policy Allowlist:**
   - Allowed binaries are strictly limited to `["cargo", "rustc"]`.
