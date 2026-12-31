@@ -770,120 +770,57 @@ pub async fn run_with_verification_and_events(
                                                     "[Agent Trace] Turn {}: Mutating action detected. Triggering automated verification: '{} {:?}'",
                                                     turn, v_config.command, v_config.args
                                                 );
-
-                                                let verify_call = ToolCall {
-                                                    id: format!("verify_call_{turn}"),
-                                                    name: "run_command".to_string(),
-                                                    arguments: json!({
-                                                        "cmd": v_config.command,
-                                                        "args": v_config.args
-                                                    }),
-                                                };
-
-                                                if let Some(run_tool) =
-                                                    tools.iter().find(|t| t.name() == "run_command")
-                                                {
-                                                    let v_decision = policy
-                                                        .evaluate(&verify_call, run_tool.as_ref());
-                                                    println!(
-                                                        "[Agent Trace] Turn {}: Verification command POLICY DECISION: {:?}",
-                                                        turn, v_decision
-                                                    );
-
-                                                    match v_decision {
-                                                        PolicyDecision::AllowCommand(_) => {
-                                                            let v_start = Instant::now();
-                                                            let v_tool_res = tokio::select! {
-                                                                res = run_tool.run_with_cancel(verify_call.arguments, &cancel_token) => Some(res),
-                                                                _ = cancel_token.cancelled() => None,
-                                                            };
-
-                                                            let v_res = match v_tool_res {
-                                                                Some(r) => r,
-                                                                None => {
-                                                                    println!(
-                                                                        "[Agent Trace] Turn {}: Verification command cancelled mid-execution.",
-                                                                        turn
-                                                                    );
-                                                                    emit_event(
-                                                                        &event_tx,
-                                                                        AgentEvent::AgentCancelled {
-                                                                            turns_executed: turn,
-                                                                        },
-                                                                    )
-                                                                    .await;
-                                                                    return Ok(AgentOutput {
-                                                                        history,
-                                                                        stop_reason:
-                                                                            StopReason::Cancelled,
-                                                                        turns_executed: turn,
-                                                                    });
-                                                                }
-                                                            };
-
-                                                            match v_res {
-                                                                Ok(v_out) => {
-                                                                    let v_dur = v_start.elapsed();
-                                                                    if verify_libtest_summary(
-                                                                        &v_out,
-                                                                        Some(&baseline_test_names),
-                                                                    ) {
-                                                                        println!(
-                                                                            "[Agent Trace] Turn {}: Automated verification PASSED in {:?}",
-                                                                            turn, v_dur
-                                                                        );
-                                                                        out.push_str(&format!("\n\n[AUTOMATED VERIFICATION PASSED in {:?}]\n{}", v_dur, v_out));
-                                                                    } else {
-                                                                        repair_attempts += 1;
-                                                                        println!(
-                                                                            "[Agent Trace] Turn {}: Automated verification FAILED (Attempt {}/{}) in {:?}: libtest summary mismatch or test failure",
-                                                                            turn,
-                                                                            repair_attempts,
-                                                                            v_config.max_repairs,
-                                                                            v_dur
-                                                                        );
-                                                                        out.push_str(&format!(
-                                                                            "\n\n[AUTOMATED VERIFICATION FAILED - REPAIR REQUIRED (Attempt {}/{})]\n{}",
-                                                                            repair_attempts, v_config.max_repairs, v_out
-                                                                        ));
-                                                                        verification_failed = true;
-                                                                    }
-                                                                }
-                                                                Err(v_err) => {
-                                                                    repair_attempts += 1;
-                                                                    println!(
-                                                                        "[Agent Trace] Turn {}: Verification execution error (Attempt {}/{}): {}",
-                                                                        turn,
-                                                                        repair_attempts,
-                                                                        v_config.max_repairs,
-                                                                        v_err
-                                                                    );
-                                                                    out.push_str(&format!(
-                                                                        "\n\n[AUTOMATED VERIFICATION FAILED - EXECUTION ERROR (Attempt {}/{})]\n{}",
-                                                                        repair_attempts, v_config.max_repairs, v_err
-                                                                    ));
-                                                                    verification_failed = true;
-                                                                }
-                                                            }
-                                                        }
-                                                        PolicyDecision::Deny(reason) => {
-                                                            println!(
-                                                                "[Agent Trace] Turn {}: Verification command blocked by policy: {}",
-                                                                turn, reason
-                                                            );
-                                                            out.push_str(&format!(
-                                                                "\n\n[AUTOMATED VERIFICATION BLOCKED BY POLICY: {}]",
-                                                                reason
-                                                            ));
-                                                        }
-                                                        _ => {
-                                                            println!(
-                                                                "[Agent Trace] Turn {}: Verification command disallowed by policy",
-                                                                turn
-                                                            );
-                                                        }
+                                                let result = verify(
+                                                    v_config,
+                                                    format!("verify_call_{turn}"),
+                                                    tools,
+                                                    policy,
+                                                    &baseline_test_names,
+                                                    &cancel_token,
+                                                )
+                                                .await;
+                                                let report = match result {
+                                                    Verification::Passed(report) => {
+                                                        format!(
+                                                            "[AUTOMATED VERIFICATION PASSED {report}"
+                                                        )
                                                     }
-                                                }
+                                                    Verification::Failed(why, report) => {
+                                                        repair_attempts += 1;
+                                                        verification_failed = true;
+                                                        format!(
+                                                            "[AUTOMATED VERIFICATION FAILED - {why} (Attempt {repair_attempts}/{})]\n{report}",
+                                                            v_config.max_repairs
+                                                        )
+                                                    }
+                                                    Verification::Blocked(reason) => format!(
+                                                        "[AUTOMATED VERIFICATION BLOCKED BY POLICY: {reason}]"
+                                                    ),
+                                                    Verification::Cancelled => {
+                                                        println!(
+                                                            "[Agent Trace] Turn {}: Verification command cancelled mid-execution.",
+                                                            turn
+                                                        );
+                                                        emit_event(
+                                                            &event_tx,
+                                                            AgentEvent::AgentCancelled {
+                                                                turns_executed: turn,
+                                                            },
+                                                        )
+                                                        .await;
+                                                        return Ok(AgentOutput {
+                                                            history,
+                                                            stop_reason: StopReason::Cancelled,
+                                                            turns_executed: turn,
+                                                        });
+                                                    }
+                                                };
+                                                println!(
+                                                    "[Agent Trace] Turn {}: {}",
+                                                    turn,
+                                                    report.lines().next().unwrap_or_default()
+                                                );
+                                                out.push_str(&format!("\n\n{report}"));
                                             }
 
                                             history.push(Message::tool_result_full(
@@ -1031,6 +968,59 @@ pub async fn run_with_verification_and_events(
         stop_reason: StopReason::MaxTurns,
         turns_executed: max_turns,
     })
+}
+
+/// What the automated verification has shown.
+enum Verification {
+    /// How long it took, and the output.
+    Passed(String),
+    /// What kind of failure, and the output.
+    Failed(&'static str, String),
+    /// It could not run, so nothing is known.
+    Blocked(String),
+    Cancelled,
+}
+
+/// Runs the verification command through the same policy gate as any other command.
+async fn verify(
+    config: &VerificationConfig,
+    id: String,
+    tools: &[Box<dyn Tool>],
+    policy: &dyn Policy,
+    baseline: &std::collections::HashSet<String>,
+    cancel_token: &CancellationToken,
+) -> Verification {
+    let Some(run_tool) = tools.iter().find(|t| t.name() == "run_command") else {
+        return Verification::Blocked("there is no run_command tool".to_string());
+    };
+    let call = ToolCall {
+        id,
+        name: "run_command".to_string(),
+        arguments: json!({ "cmd": config.command, "args": config.args }),
+    };
+    match policy.evaluate(&call, run_tool.as_ref()) {
+        PolicyDecision::AllowCommand(_) => {}
+        PolicyDecision::Deny(reason) | PolicyDecision::RequireApproval(reason) => {
+            return Verification::Blocked(reason);
+        }
+        PolicyDecision::Allow => {
+            return Verification::Blocked("a command needs AllowCommand".to_string());
+        }
+    }
+    let start = Instant::now();
+    let result = tokio::select! {
+        res = run_tool.run_with_cancel(call.arguments, cancel_token) => res,
+        _ = cancel_token.cancelled() => return Verification::Cancelled,
+    };
+    match result {
+        // The command notices it too, and may have been first.
+        _ if cancel_token.is_cancelled() => Verification::Cancelled,
+        Ok(out) if verify_libtest_summary(&out, Some(baseline)) => {
+            Verification::Passed(format!("in {:?}]\n{out}", start.elapsed()))
+        }
+        Ok(out) => Verification::Failed("REPAIR REQUIRED", out),
+        Err(err) => Verification::Failed("EXECUTION ERROR", err),
+    }
 }
 
 /// Extracts all test names from test output lines matching `test <name> ... <status>`.
