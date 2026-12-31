@@ -1,82 +1,31 @@
 [
  {
   "harness": [
-   "sahayak"
-  ],
-  "minutes": 15,
-  "again": [
-   1,
-   2
-  ],
-  "jobs": [
-   "intercode 1-34 2-14 3-14 3-13 2-46 2-16 2-20 2-0",
-   "intercode 1-14 2-21 1-42 1-53 1-9 1-47 2-7 1-44",
-   "intercode 3-33 3-15 1-15 3-39 3-6 3-17 1-24 1-59",
-   "intercode 2-47 2-33 1-13 3-47 1-5 3-43 1-19 1-20",
-   "intercode 1-51 2-51 1-50 2-34 1-41 1-40 3-7 1-1",
-   "intercode 1-17 2-38 2-11 1-27 2-5 1-29 2-24 2-17",
-   "intercode 1-37 1-32 1-38 2-15 1-4 1-22 3-41 3-1",
-   "intercode 2-1 1-56 1-23 1-49 1-26 1-8 3-25",
-   "intercode 3-31 2-8 1-0 1-39 3-50 3-40 2-32 2-41",
-   "intercode 3-57 3-55 3-38 1-52 1-16 1-25 2-22"
-  ]
- },
- {
-  "harness": [
-   "sahayak"
-  ],
-  "minutes": 15,
-  "jobs": [
-   "exercism sieve sublist rotational-cipher resistor-color-duo",
-   "exercism protein-translation simple-linked-list collatz-conjecture say",
-   "exercism difference-of-squares raindrops luhn",
-   "exercism line-up state-of-tic-tac-toe circular-buffer",
-   "exercism matrix resistor-color-tolerance isogram",
-   "exercism binary-search resistor-color prime-factors",
-   "exercism space-age series perfect-numbers",
-   "exercism diamond nth-prime isbn-verifier",
-   "exercism pangram hamming triangle",
-   "exercism game-of-life anagram simple-cipher",
-   "exercism armstrong-numbers square-root rna-transcription",
-   "exercism proverb kindergarten-garden transpose",
-   "exercism high-scores grade-school pig-latin",
-   "exercism two-fer run-length-encoding matching-brackets",
-   "exercism allergies word-count bob",
-   "exercism darts gigasecond list-ops",
-   "exercism acronym etl"
-  ]
- },
- {
-  "harness": [
-   "sahayak"
-  ],
-  "minutes": 15,
-  "jobs": [
-   "count,edit,sum,json,rename,log",
-   "ports,page,no-file,dead-site,no-program"
-  ],
-  "again": [
-   1,
-   2
-  ]
- },
- {
-  "harness": [
-   "sahayak"
-  ],
-  "minutes": 30,
-  "model": "qwen3:4b",
-  "jobs": [
-   "count,edit,sum,json",
-   "rename,log,ports,page",
-   "no-file,dead-site,no-program"
-  ]
- },
- {
-  "harness": [
+   "dsh",
+   "opencode",
+   "codex",
+   "claude",
+   "antigravity",
+   "gemini",
+   "hermes",
    "openclaw"
   ],
   "minutes": 30,
+  "jobs": [
+   "count,edit,sum,json,rename,log",
+   "ports,page,no-file,dead-site,no-program",
+   "intercode 1-35 1-10 3-45 3-35 2-25 2-43 1-31 3-37",
+   "intercode 3-34 3-18 3-49 3-51 1-48 2-45 1-36 3-4",
+   "intercode 3-27 3-59 2-13 1-28 3-21 1-33 2-6",
+   "exercism sum-of-multiples hello-world flatten-array scrabble-score phone-number ocr-numbers",
+   "exercism grains reverse-string leap yacht roman-numerals connect"
+  ]
+ },
+ {
+  "harness": [
+   "harness2"
+  ],
+  "minutes": 150,
   "jobs": [
    "count,edit",
    "sum,json",
