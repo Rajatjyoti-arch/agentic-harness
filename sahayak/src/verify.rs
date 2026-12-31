@@ -767,10 +767,13 @@ const HEDGES: &[&str] = &[
 pub fn sentences(text: &str) -> Vec<&str> {
     let mut out = Vec::new();
     for line in text.lines() {
-        let mut start = 0;
+        // A command like `find . -exec rm {} \;` stays in one piece.
+        let paired = line.matches('`').count() % 2 == 0;
+        let (mut start, mut quoted) = (0, false);
         for (i, c) in line.char_indices() {
+            quoted ^= paired && c == '`';
             let ends = matches!(c, '.' | '!' | '?') && line[i + c.len_utf8()..].starts_with([' ', '*', '"']);
-            if ends || c == ';' {
+            if (ends || c == ';') && !quoted {
                 out.push(&line[start..i + c.len_utf8()]);
                 start = i + c.len_utf8();
             }
@@ -844,8 +847,10 @@ fn claims(sentence: &str, asked: bool) -> Option<bool> {
 /// The last thing said is a plan instead of a result.
 fn announces(prose: &str) -> Option<String> {
     let mut last = *sentences(prose).last()?;
-    // "I will now remove them. Proceeding with deletion."
-    if words(last).len() < 6 && scan::facts(last).is_empty() {
+    // "I will now remove them. Proceeding with deletion." Or "I will now look. Executing: `ls`"
+    let command = last.split_once('`').filter(|(_, command)| command.trim_end().ends_with('`'));
+    let label = command.map_or(last, |(label, _)| label);
+    if words(label).len() < 6 && scan::facts(label).is_empty() {
         last = sentences(prose).into_iter().rev().nth(1).unwrap_or(last);
     }
     let low = last.trim().to_lowercase().replace('’', "'");
@@ -862,7 +867,7 @@ fn announces(prose: &str) -> Option<String> {
         .split_once(" will ")
         .or(low.split_once("'ll "))
         .is_some_and(|(_, rest)| rest.split(' ').find(|w| *w != "now").is_some_and(|w| talk.contains(&w)));
-    let begins = ["i'll ", "i will "].iter().any(|p| low.starts_with(p)) && !promise;
+    let begins = ["i'll ", "i will ", "proceeding "].iter().any(|p| low.starts_with(p)) && !promise;
     let plans = !talks && (begins || plan.iter().any(|p| low.contains(p)));
     (plans && !offers && !low.contains("let me know") && !low.ends_with('?')).then(|| one_line(last, 120))
 }
@@ -1662,8 +1667,17 @@ mod tests {
         assert!(matches!(&check(SCAN, a, &[ran("nmap 192.168.1.20", "x")], "")[0], Problem::OnlyAnnounced(_)));
         let a = "There are 11 files.\n\nI'll use a shell command to process them.";
         assert!(matches!(&check(SCAN, a, &[ran("nmap 192.168.1.20", "x")], "")[0], Problem::OnlyAnnounced(_)));
+        // The command is written down, but nobody runs it.
+        for a in [
+            "I'll look at each port.\n\nNew command: `find a -exec nc -z 192.168.1.20 {} \\; | wc -l`",
+            "I will now check if it is there.\n\nExecuting: `ping -c 1 192.168.1.20`",
+            "The first scan failed.\n\nProceeding to scan 192.168.1.20 with the right options.",
+        ] {
+            assert!(matches!(check(SCAN, a, &[ran("nmap 192.168.1.20", "x")], "")[..], [Problem::OnlyAnnounced(_)]), "{a}");
+        }
         for fine in [
             "Done. Let me know if you need more.",
+            "Port 22 is open. Look again with: `nmap -p 22 192.168.1.20`",
             "Port 22 is open. I will now provide a brief summary of the outcome.",
             "Port 22 is open.",
             "Should I scan all ports? I will try -p- then?",
