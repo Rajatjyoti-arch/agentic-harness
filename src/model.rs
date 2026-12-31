@@ -32,6 +32,11 @@ pub trait Model: Send + Sync {
         history: &'a [Message],
         tools: &'a [ToolDefinition],
     ) -> BoxFuture<'a, Result<Message, ModelError>>;
+
+    /// How many tokens a conversation may have, the next answer included.
+    fn context_window(&self) -> usize {
+        8192
+    }
 }
 
 /// Scripted mock model for offline execution, unit tests, and deterministic demo runs.
@@ -353,6 +358,10 @@ impl Model for OllamaModel {
                 eval_count: chat_res.eval_count,
             })
         })
+    }
+
+    fn context_window(&self) -> usize {
+        self.config.num_ctx
     }
 }
 

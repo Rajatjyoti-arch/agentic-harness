@@ -221,7 +221,8 @@ async fn run_turns(
         "[Agent Trace] Initializing agent loop for task: \"{}\"",
         task
     );
-    println!("[Agent Trace] Model request options: num_ctx=8192, temperature=0.2");
+    let context_window = model.context_window();
+    println!("[Agent Trace] Context window: {context_window} tokens");
     println!(
         "[Agent Trace] Registered tools: {:?}",
         tool_definitions.iter().map(|t| &t.name).collect::<Vec<_>>()
@@ -399,11 +400,9 @@ async fn run_turns(
                     turn, p_str, e_str, local_estimate, effective_tokens
                 );
 
-                // Abort with distinct StopReason::ContextNearLimit above 90% of num_ctx (8192 * 0.9 = 7372)
-                if effective_tokens > (8192 * 9 / 10) {
+                if effective_tokens > context_window * 9 / 10 {
                     println!(
-                        "[Agent Trace] Turn {}: ABORT: effective_tokens ({}) exceeded 90% of num_ctx (7372). Stopping with ContextNearLimit.",
-                        turn, effective_tokens
+                        "[Agent Trace] Turn {turn}: ABORT: effective_tokens ({effective_tokens}) exceeded 90% of the context window ({context_window}). Stopping with ContextNearLimit."
                     );
                     history.push(assistant_msg.clone());
                     return Ok(AgentOutput {

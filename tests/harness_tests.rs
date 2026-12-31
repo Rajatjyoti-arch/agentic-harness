@@ -3957,6 +3957,39 @@ async fn test_11e_failures_of_the_model_server_are_told_apart() {
 }
 
 #[tokio::test]
+async fn test_11e_the_context_limit_is_that_of_the_model() {
+    struct Sized(MockModel, usize);
+    impl Model for Sized {
+        fn respond<'a>(
+            &'a self,
+            history: &'a [Message],
+            tools: &'a [ToolDefinition],
+        ) -> BoxFuture<'a, Result<Message, ModelError>> {
+            self.0.respond(history, tools)
+        }
+        fn context_window(&self) -> usize {
+            self.1
+        }
+    }
+    let policy = DefaultPolicy::new(".");
+    for (window, ending) in [
+        (4096, StopReason::ContextNearLimit),
+        (8192, StopReason::Stop),
+    ] {
+        let said = Message::assistant_with_eval_count(Some("Hello".into()), vec![], Some(5000));
+        let model = Sized(MockModel::with_responses(vec![said]), window);
+        let cancel = CancellationToken::new();
+        let output = run_agent(&model, &[], "Say hello", &policy, 4, cancel)
+            .await
+            .unwrap();
+        assert_eq!(output.stop_reason, ending, "{window}");
+    }
+    let config = OllamaConfig::new("http://localhost:11434", "test-model").with_options(4096, 0.2);
+    let model = OllamaModel::from_config(config).unwrap();
+    assert_eq!(model.context_window(), 4096);
+}
+
+#[tokio::test]
 async fn test_11e_code_broken_after_the_verification_is_noticed() {
     let (workspace, policy, tools) = broken_crate("11e_broken_later");
     let spoil =
