@@ -3899,6 +3899,64 @@ async fn test_11e_a_reader_that_stands_still_does_not_hold_up_a_cancel() {
 }
 
 #[tokio::test]
+async fn test_11e_failures_of_the_model_server_are_told_apart() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (connect, request) = (Duration::from_millis(200), Duration::from_millis(400));
+    let ask = async |address: std::net::SocketAddr| {
+        let config = OllamaConfig::new(format!("http://{address}"), "test-model")
+            .with_timeouts(connect, request);
+        let model = OllamaModel::from_config(config).unwrap();
+        let history = [Message::user("Hello")];
+        model.respond(&history, &[]).await.unwrap_err()
+    };
+    let answer = async |text: &'static str| {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut [0; 4096]).await;
+            let _ = socket.write_all(text.as_bytes()).await;
+            tokio::time::sleep(Duration::from_secs(9)).await;
+        });
+        let error = ask(address).await;
+        server.abort();
+        error
+    };
+
+    // It begins to answer, and gets stuck.
+    let error = answer("HTTP/1.1 200 OK\r\ncontent-length: 99\r\n\r\n{").await;
+    assert!(
+        matches!(error, ModelError::Timeout(t) if t == request),
+        "{error:?}"
+    );
+    let error = answer(
+        "HTTP/1.1 404 Not Found\r\ncontent-length: 40\r\n\r\n{\"error\":\"model 'test-model' not found\"}",
+    )
+    .await;
+    assert!(
+        matches!(&error, ModelError::Protocol(e) if e.contains("404") && e.contains("not found")),
+        "{error:?}"
+    );
+    let error = answer("HTTP/1.1 200 OK\r\ncontent-length: 15\r\n\r\n<html>Hi</html>").await;
+    assert!(
+        matches!(&error, ModelError::Protocol(e) if e.contains("<html>")),
+        "{error:?}"
+    );
+
+    // Nobody accepts the connections, and there is room for only one that waits.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let listener = socket.listen(0).unwrap();
+    let address = listener.local_addr().unwrap();
+    let _waits = tokio::net::TcpStream::connect(address).await.unwrap();
+    let error = ask(address).await;
+    assert!(
+        matches!(error, ModelError::Timeout(t) if t == connect),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
 async fn test_11e_code_broken_after_the_verification_is_noticed() {
     let (workspace, policy, tools) = broken_crate("11e_broken_later");
     let spoil =

@@ -140,6 +140,17 @@ impl OllamaModel {
     pub fn config(&self) -> &OllamaConfig {
         &self.config
     }
+
+    /// A timeout can come up while connecting, while waiting, and while the answer is being read.
+    fn failure(&self, error: reqwest::Error) -> ModelError {
+        if !error.is_timeout() {
+            ModelError::Transport(error)
+        } else if error.is_connect() {
+            ModelError::Timeout(self.config.connect_timeout)
+        } else {
+            ModelError::Timeout(self.config.request_timeout)
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -281,25 +292,17 @@ impl Model for OllamaModel {
                 options: Value::Object(options_map),
             };
 
-            let res = match self.client.post(&endpoint).json(&req).send().await {
-                Ok(r) => match r.error_for_status() {
-                    Ok(r2) => r2,
-                    Err(e) => {
-                        if e.is_timeout() {
-                            return Err(ModelError::Timeout(self.config.request_timeout));
-                        }
-                        return Err(ModelError::Transport(e));
-                    }
-                },
-                Err(e) => {
-                    if e.is_timeout() {
-                        return Err(ModelError::Timeout(self.config.request_timeout));
-                    }
-                    return Err(ModelError::Transport(e));
-                }
-            };
-
-            let chat_res: OllamaChatResponse = res.json().await?;
+            let request = self.client.post(&endpoint).json(&req);
+            let res = request.send().await.map_err(|e| self.failure(e))?;
+            let status = res.status();
+            let body = res.text().await.map_err(|e| self.failure(e))?;
+            let start: String = body.chars().take(500).collect();
+            if !status.is_success() {
+                // Ollama says there what is wrong, such as a model that isn't installed.
+                return Err(ModelError::Protocol(format!("HTTP {status}: {start}")));
+            }
+            let chat_res: OllamaChatResponse = serde_json::from_str(&body)
+                .map_err(|e| ModelError::Protocol(format!("{e} in the answer: {start}")))?;
 
             let turn = history
                 .iter()
