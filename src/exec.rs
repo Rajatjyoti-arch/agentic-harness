@@ -1,7 +1,7 @@
 use crate::policy::{AuthorizedCall, is_bwrap_available};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
@@ -316,108 +316,69 @@ impl ScopedRunner {
         let start_time = Instant::now();
         let mut child = cmd.spawn()?;
 
-        let stdout_pipe = child.stdout.take();
-        let stderr_pipe = child.stderr.take();
-
+        let group = ProcessGroup(child.id());
+        let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
         let max_bytes = self.max_output_bytes;
 
-        // Async task to drain stdout up to max_output_bytes + 1 to detect truncation
-        let stdout_task = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            if let Some(mut stream) = stdout_pipe {
-                let mut take = (&mut stream).take((max_bytes + 1) as u64);
-                let _ = take.read_to_end(&mut buf).await;
-            }
-            buf
-        });
-
-        // Async task to drain stderr up to max_output_bytes + 1 to detect truncation
-        let stderr_task = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            if let Some(mut stream) = stderr_pipe {
-                let mut take = (&mut stream).take((max_bytes + 1) as u64);
-                let _ = take.read_to_end(&mut buf).await;
-            }
-            buf
-        });
-
-        // Get process ID for pgid targeting
-        let child_pid = child.id().map(|id| id as i32);
-
-        // Guard that ensures the process group is killed even if the async future is dropped mid-execution
-        struct ProcessGroupGuard {
-            pid: Option<i32>,
-            active: bool,
-        }
-
-        impl Drop for ProcessGroupGuard {
-            fn drop(&mut self) {
-                if self.active
-                    && let Some(pid) = self.pid
-                {
-                    #[cfg(unix)]
-                    unsafe {
-                        libc::kill(-pid, libc::SIGKILL);
-                        libc::kill(pid, libc::SIGKILL);
-                    }
-                }
-            }
-        }
-
-        let mut pg_guard = ProcessGroupGuard {
-            pid: child_pid,
-            active: true,
+        // The pipes only end when every process that holds them has ended.
+        let finish = async {
+            let wait = async {
+                let status = child.wait().await;
+                drop(group);
+                status
+            };
+            tokio::join!(
+                wait,
+                read_capped(stdout, max_bytes),
+                read_capped(stderr, max_bytes)
+            )
         };
 
         // Wait with wall-clock timeout and cooperative cancellation token
         let timeout_duration = self.default_timeout;
-        let wait_result = tokio::select! {
-            res = child.wait() => Ok(res?),
+        let finished = tokio::select! {
+            res = finish => Ok(res),
             _ = tokio::time::sleep(timeout_duration) => Err(ExecutionError::Timeout(timeout_duration)),
             _ = cancel_token.cancelled() => Err(ExecutionError::Cancelled),
         };
 
-        match wait_result {
-            Ok(status) => {
-                pg_guard.active = false;
-                let duration = start_time.elapsed();
-                let mut stdout_raw = stdout_task.await.unwrap_or_default();
-                let mut stderr_raw = stderr_task.await.unwrap_or_default();
-
-                let mut truncated = false;
-                if stdout_raw.len() > max_bytes {
-                    stdout_raw.truncate(max_bytes);
-                    truncated = true;
-                }
-                if stderr_raw.len() > max_bytes {
-                    stderr_raw.truncate(max_bytes);
-                    truncated = true;
-                }
-
-                Ok(ExecutionOutput {
-                    stdout: String::from_utf8_lossy(&stdout_raw).into_owned(),
-                    stderr: String::from_utf8_lossy(&stderr_raw).into_owned(),
-                    exit_code: status.code(),
-                    truncated,
-                    duration,
-                })
-            }
+        match finished {
+            Ok((status, (stdout, stdout_cut), (stderr, stderr_cut))) => Ok(ExecutionOutput {
+                stdout,
+                stderr,
+                exit_code: status?.code(),
+                truncated: stdout_cut || stderr_cut,
+                duration: start_time.elapsed(),
+            }),
             Err(err) => {
-                // If timed out or cancelled, aggressively kill entire process group
-                if let Some(pid) = child_pid {
-                    #[cfg(unix)]
-                    unsafe {
-                        libc::kill(-pid, libc::SIGKILL);
-                        libc::kill(pid, libc::SIGKILL);
-                    }
-                }
-                // Reap the child to prevent zombies
+                // It has been killed. Reap the child to prevent zombies
                 let _ = child.wait().await;
-                let _ = stdout_task.await;
-                let _ = stderr_task.await;
-
                 Err(err)
             }
+        }
+    }
+}
+
+/// Reads up to `max_bytes`, and tells whether there was more.
+async fn read_capped(pipe: Option<impl AsyncRead + Unpin>, max_bytes: usize) -> (String, bool) {
+    let mut buf = Vec::new();
+    if let Some(pipe) = pipe {
+        let _ = pipe.take(max_bytes as u64 + 1).read_to_end(&mut buf).await;
+    }
+    let truncated = buf.len() > max_bytes;
+    buf.truncate(max_bytes);
+    (String::from_utf8_lossy(&buf).into_owned(), truncated)
+}
+
+/// The command and all that it has started. Dropping this kills what is left of it: after a timeout or
+/// a cancel, when nobody waits for the result any more, and also when the command has ended by itself.
+struct ProcessGroup(Option<u32>);
+
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(id) = self.0 {
+            unsafe { libc::kill(-(id as i32), libc::SIGKILL) };
         }
     }
 }

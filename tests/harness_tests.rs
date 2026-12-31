@@ -4191,6 +4191,32 @@ async fn test_11e_endless_computing_is_ended() {
 }
 
 #[tokio::test]
+async fn test_11e_what_a_command_leaves_behind_does_not_hold_it_up() {
+    let (workspace, policy, _) = broken_crate("11e_left_behind");
+    let program = r#"fn main() {
+    let child = std::process::Command::new("sleep").arg("300").spawn().unwrap();
+    println!("{}", child.id());
+}
+"#;
+    fs::write(workspace.join("src/bin/leaves.rs"), program).unwrap();
+    let args = ["run", "--offline", "--bin", "leaves"].map(String::from);
+    let call = policy.validate_command("cargo", &args).unwrap();
+    // The sandbox would end it anyway.
+    let runner = ScopedRunner::new(&workspace).with_bwrap(false);
+    let cancel = CancellationToken::new();
+    let run = tokio::time::timeout(Duration::from_secs(20), runner.execute(&call, &cancel));
+    let out = run.await.expect("it still waits").unwrap();
+    assert_eq!(out.exit_code, Some(0), "{out:?}");
+    // Killed, it stays in the list until somebody asks for its exit code.
+    let state = fs::read_to_string(format!("/proc/{}/stat", out.stdout.trim()));
+    assert!(
+        state.as_ref().map_or(true, |s| s.contains(") Z ")),
+        "{state:?}"
+    );
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[tokio::test]
 async fn test_11e_code_broken_after_the_verification_is_noticed() {
     let (workspace, policy, tools) = broken_crate("11e_broken_later");
     let spoil =

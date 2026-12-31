@@ -51,7 +51,8 @@ The goal of this security architecture is to provide **fail-closed, type-enforce
 
 - **Process Tree Management & Cancellation:**
   - `setpgid(0, 0)` isolates child into its own process group.
-  - Timeouts and cancellations terminate the entire process group via `SIGTERM` followed by `SIGKILL` (tested by `test_t3_rewritten_timeout_kills_grandchild_process_group` and `test_11d_explicit_cancellation_aborts_loop_promptly`).
+  - Timeouts and cancellations kill the entire process group with `SIGKILL` (tested by `test_t3_rewritten_timeout_kills_grandchild_process_group` and `test_stage_5_4_1_subprocess_tool_cancellation_kills_and_reaps`).
+  - What a command leaves running in the background is killed when the command ends, and can't hold up the result (tested by `test_11e_what_a_command_leaves_behind_does_not_hold_it_up`).
 
 - **Native Ollama Tool-Calling Protocol:**
   - Serializes `role: "tool"`, `tool_name: "<name>"`, and stringified `content`.
