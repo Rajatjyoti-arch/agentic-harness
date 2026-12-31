@@ -554,10 +554,20 @@ pub fn tests(request: &str, proofs: &[Proof]) -> Option<Problem> {
     if untested(proofs, !strict) || last.is_none() {
         return Some(Problem::NotTested);
     }
-    let out = &last.filter(|p| !p.ok)?.out;
+    let last = last?;
+    let mut lines = last.out.lines().rev();
+    // Small models forget the exit code when they write a test.
+    let says_so = |l: &&str| {
+        let low = l.to_lowercase();
+        let has = |these: &[&str]| words(&low).iter().any(|w| these.contains(w));
+        has(&["test", "tests"]) && has(&["fail", "fails", "failed"]) && !has(&["0", "no", "none", "not", "passed"])
+    };
     let telling = |l: &&str| !l.trim().is_empty() && !l.starts_with('[');
-    let error = out.lines().rev().find(|l| l.contains("Error")).or(out.lines().rev().find(telling));
-    Some(Problem::TestsFail(one_line(error.unwrap_or("no output"), 160)))
+    let error = match last.ok {
+        true => lines.find(says_so).filter(|_| !strict)?,
+        false => lines.clone().find(|l| l.contains("Error")).or(lines.find(telling)).unwrap_or("no output"),
+    };
+    Some(Problem::TestsFail(one_line(error, 160)))
 }
 
 /// Whether something was changed after the tests last ran, or any command if that will do.
@@ -1886,6 +1896,9 @@ mod tests {
         assert_eq!(check(q, said, &[run(true, "1"), write()], ""), vec![Problem::NotTested]);
         assert_eq!(check(q, said, &[write(), run(true, "1")], ""), vec![]);
         assert_eq!(check(q, said, &[write(), run(false, "NameError: x")], ""), vec![Problem::TestsFail("NameError: x".into())]);
+        let own = |out: &str| check(q, said, &[write(), run(true, out)], "");
+        assert_eq!(own("1\nTest failed: 2 is missing\nbye"), vec![Problem::TestsFail("Test failed: 2 is missing".into())]);
+        assert_eq!(own("Tests passed: 3, failed: 0\nfailed logins: 2"), vec![]);
         for q in ["Write a.py", "Write a.py, but don't run it", "Write a.py and tell me how to run it"] {
             assert_eq!(check(q, said, &[write()], ""), vec![], "{q}");
         }
