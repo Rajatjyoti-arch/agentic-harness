@@ -464,6 +464,11 @@ fn all_tools_share_one_tmp() {
         assert_eq!(std::fs::read_to_string(w.dir.join("both.txt")).unwrap(), "two\nthree");
         let all = Value::from(w.msgs(6)).to_string();
         assert_eq!((all.matches("only you can see this /tmp").count(), std::path::Path::new(&a).exists()), (1, false), "{all}");
+        // Another folder of that name has nothing to do with it.
+        let w = World::new(Mode::Auto, 8192, vec![run("mkdir -p sub/tmp && echo one > ./sub/tmp/a.txt"), say("Done.")]).await;
+        w.agent().turn(&format!("write one into sub/tmp/a.txt, and not into {a}")).await.unwrap();
+        let result = w.msgs(1).last().unwrap()["content"].as_str().unwrap().to_string();
+        assert!(w.dir.join("sub/tmp/a.txt").exists() && !result.contains("/tmp."), "{result}");
         // What the user calls /tmp is the real one, and outside of the folder.
         for step in [run(&format!("echo one > {a}")), call("write", json!({"path": a, "content": "one"}))] {
             let w = World::new(Mode::Auto, 8192, vec![step, say("It needs a yes.")]).await;

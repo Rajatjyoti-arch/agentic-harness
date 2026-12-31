@@ -838,6 +838,15 @@ pub fn works_in(cwd: &Path, cmd: &str) -> PathBuf {
     changes.fold(cwd.to_path_buf(), |at, p| files::resolve(&at, p.get(1).map_or("~", String::as_str)))
 }
 
+/// Whether a command names /tmp, and not just some folder called tmp. The project itself may lie in there.
+pub fn names_tmp(cmd: &str, cwd: &Path) -> bool {
+    let cmd = cmd.replace(&*cwd.to_string_lossy(), ".");
+    cmd.match_indices("/tmp").any(|(at, _)| {
+        let before = cmd[..at].rsplit(|c: char| c.is_whitespace() || "'\"`;|&<>()=:,".contains(c)).next().unwrap_or("");
+        before != "." && before.trim_matches(['.', '/']).is_empty() || before.starts_with('-')
+    })
+}
+
 /// The risk of one program with its arguments, already taken apart.
 fn risk_of(words: &[String]) -> Risk {
     let Some(p) = program(words) else { return Risk::Reads };
@@ -1623,6 +1632,19 @@ mod tests {
         assert!(matches!(set(Mode::Auto).command("mkdir a"), Verdict::Ask { .. }), "there is no sandbox");
         assert!(matches!(set(Mode::Full).command("rd /s a"), Verdict::Ask { .. }));
         assert!(matches!(set(Mode::Full).command("Get-Content .env"), Verdict::Ask { .. }));
+    }
+
+    #[test]
+    fn knows_tmp_from_folders_of_that_name() {
+        let cwd = Path::new("/work/shop");
+        for cmd in ["ls /tmp", "cat </tmp/a", "tar -C/tmp -xf a.tar", "cp a ../../tmp/", "x --out=/tmp/a", "cat '//tmp/a'"] {
+            assert!(names_tmp(cmd, cwd), "{cmd}");
+        }
+        for cmd in ["ls tmp", "cp a sub/tmp/", "cp a ./tmp/", "ls /var/tmp", "rm /work/shop/tmp/a", "ls ~/tmp", "ls $D/tmp"] {
+            assert!(!names_tmp(cmd, cwd), "{cmd}");
+        }
+        assert!(!names_tmp("cat /tmp/shop/a", Path::new("/tmp/shop")));
+        assert!(names_tmp("cp a /tmp", Path::new("/tmp/shop")));
     }
 
     #[cfg(unix)]

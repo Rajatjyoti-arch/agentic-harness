@@ -794,8 +794,7 @@ impl Agent {
             let fenced = c.sandbox && (c.mode != Mode::Full || c.offline || matches!(risk, Risk::Deletes(_)));
             (c.command_minutes, c.offline, fenced, trusted && !c.offline)
         };
-        // The project itself may lie in there.
-        let names_tmp = command.replace(&*self.cwd.to_string_lossy(), "").contains("/tmp");
+        let names_tmp = policy::names_tmp(command, &self.cwd);
         let boxed = fenced && exec::sandbox_available() && !(names_tmp && risk != Risk::Reads && self.real_tmp);
         let background = policy::in_background(command);
         // Another agent may be at work in the same folder, and a program in the background goes on.
