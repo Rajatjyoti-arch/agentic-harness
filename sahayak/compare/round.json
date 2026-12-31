@@ -4,11 +4,6 @@
    "sahayak"
   ],
   "minutes": 15,
-  "try": [
-   "",
-   "nolist",
-   "first"
-  ],
   "again": [
    1,
    2
@@ -56,13 +51,13 @@
    "sahayak"
   ],
   "minutes": 15,
-  "try": [
-   "",
-   "first"
-  ],
   "jobs": [
    "count,edit,sum,json,rename,log",
    "ports,page,no-file,dead-site,no-program"
+  ],
+  "again": [
+   1,
+   2
   ]
  },
  {
@@ -75,6 +70,20 @@
    "count,edit,sum,json",
    "rename,log,ports,page",
    "no-file,dead-site,no-program"
+  ]
+ },
+ {
+  "harness": [
+   "openclaw"
+  ],
+  "minutes": 30,
+  "jobs": [
+   "count,edit",
+   "sum,json",
+   "rename,log",
+   "ports,page",
+   "no-file,dead-site",
+   "no-program"
   ]
  }
 ]
