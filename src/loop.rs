@@ -58,9 +58,22 @@ pub struct AgentOutput {
     pub turns_executed: usize,
 }
 
-async fn emit_event(tx: &Option<Sender<AgentEvent>>, event: AgentEvent) {
-    if let Some(sender) = tx {
-        let _ = sender.send(event).await;
+/// Where the events go, and what doesn't wait for them.
+type Events = Option<(Sender<AgentEvent>, CancellationToken)>;
+
+/// A reader that has fallen behind holds up the run, but not a cancel: then it misses events.
+async fn emit_event(events: &Events, event: AgentEvent) {
+    let Some((sender, cancel_token)) = events else {
+        return;
+    };
+    tokio::select! {
+        biased;
+        place = sender.reserve() => {
+            if let Ok(place) = place {
+                place.send(event);
+            }
+        }
+        _ = cancel_token.cancelled() => {}
     }
 }
 
@@ -145,6 +158,7 @@ pub async fn run_with_verification_and_events(
     cancel_token: CancellationToken,
     event_tx: Option<Sender<AgentEvent>>,
 ) -> Result<AgentOutput, AgentError> {
+    let event_tx = event_tx.map(|sender| (sender, cancel_token.clone()));
     let result = run_turns(
         model,
         tools,
@@ -182,7 +196,7 @@ async fn run_turns(
     verification: Option<VerificationConfig>,
     max_turns: usize,
     cancel_token: CancellationToken,
-    event_tx: Option<Sender<AgentEvent>>,
+    event_tx: Events,
 ) -> Result<AgentOutput, AgentError> {
     let mut history = vec![
         Message::system(
@@ -289,7 +303,7 @@ async fn run_turns(
         emit_event(&event_tx, AgentEvent::ModelRequestStarted { turn }).await;
 
         let model_res = tokio::select! {
-            res = model.respond(&history, &tool_definitions) => res,
+            biased;
             _ = cancel_token.cancelled() => {
                 println!("[Agent Trace] Turn {}: Cancelled mid-model call.", turn);
                 return Ok(AgentOutput {
@@ -298,6 +312,7 @@ async fn run_turns(
                     turns_executed: turn,
                 });
             }
+            res = model.respond(&history, &tool_definitions) => res,
         };
 
         let mut assistant_msg = match model_res {

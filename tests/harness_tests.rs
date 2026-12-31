@@ -3874,6 +3874,31 @@ async fn test_11e_every_run_says_how_it_ended() {
 }
 
 #[tokio::test]
+async fn test_11e_a_reader_that_stands_still_does_not_hold_up_a_cancel() {
+    let cancel = CancellationToken::new();
+    let later = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        later.cancel();
+    });
+    // There is room for one event, and nobody takes it out.
+    let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    let (model, policy) = (MockModel::new(), DefaultPolicy::new("."));
+    let run = agentic_harness::run_agent_with_events(
+        &model,
+        &[],
+        "Say hello",
+        &policy,
+        4,
+        cancel,
+        Some(tx),
+    );
+    let output = tokio::time::timeout(Duration::from_secs(5), run).await;
+    let output = output.expect("the cancel had no effect").unwrap();
+    assert_eq!(output.stop_reason, StopReason::Cancelled);
+}
+
+#[tokio::test]
 async fn test_11e_code_broken_after_the_verification_is_noticed() {
     let (workspace, policy, tools) = broken_crate("11e_broken_later");
     let spoil =
