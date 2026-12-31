@@ -41,6 +41,7 @@ The goal of this security architecture is to provide **fail-closed, type-enforce
   - Parses and aggregates across ALL libtest `test result:` summary lines.
   - Requires 0 failed, 0 ignored, 0 filtered out, and every baseline test name present exactly once.
   - Rejects deleted tests, ignored tests, and early exits like `std::process::exit(0)` (tested by `test_11d_adversarial_exit_zero_before_reporting_fails_verification`).
+  - A run with verification only ends as `Stop` if the tests pass. If the model says that it is done, they run again unless they have passed since the last tool call that could change a file. A failure counts as a repair attempt and goes back to the model (tested by `test_11e_done_while_tests_fail_is_sent_back` and `test_11e_code_broken_after_the_verification_is_noticed`).
 
 - **Process Tree Management & Cancellation:**
   - `setpgid(0, 0)` isolates child into its own process group.

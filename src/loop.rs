@@ -23,7 +23,9 @@ pub enum AgentError {
     Cancelled,
 }
 
-/// Configuration for automated verification checks executed after mutating tool actions.
+/// Configuration for the automated verification. It runs after each `write_file`, and again when the
+/// model says that it is done and something may have changed since. So a run with verification only ends
+/// as `StopReason::Stop` if the tests pass.
 #[derive(Debug, Clone)]
 pub struct VerificationConfig {
     pub enabled: bool,
@@ -176,6 +178,8 @@ pub async fn run_with_verification_and_events(
     );
 
     let mut repair_attempts = 0usize;
+    // Whether the tests have passed, and nothing has run since that could have changed a file.
+    let mut verified = false;
     let mut format_retry_count = 0usize;
 
     // Baseline Test Suite Collection (captured from pristine workspace before any model edits)
@@ -451,21 +455,71 @@ pub async fn run_with_verification_and_events(
                         continue;
                     }
 
+                    let mut stop_reason = StopReason::Stop;
+                    if let Some(v_config) = verification.as_ref().filter(|v| v.enabled && !verified)
+                    {
+                        println!(
+                            "[Agent Trace] Turn {turn}: The model is done, but the tests have not passed since the last change. Verifying."
+                        );
+                        let result = verify(
+                            v_config,
+                            format!("verify_end_{turn}"),
+                            tools,
+                            policy,
+                            &baseline_test_names,
+                            &cancel_token,
+                        )
+                        .await;
+                        match result {
+                            Verification::Passed(_) => {}
+                            Verification::Failed(why, report) => {
+                                repair_attempts += 1;
+                                history.push(Message::user(format!(
+                                    "[AUTOMATED VERIFICATION FAILED - {why} (Attempt {repair_attempts}/{})]\n{report}",
+                                    v_config.max_repairs
+                                )));
+                                if repair_attempts < v_config.max_repairs {
+                                    continue;
+                                }
+                                stop_reason = StopReason::RepairExhausted;
+                            }
+                            Verification::Blocked(reason) => {
+                                history.push(Message::user(format!(
+                                    "[AUTOMATED VERIFICATION BLOCKED BY POLICY: {reason}]"
+                                )));
+                                stop_reason = StopReason::Error;
+                            }
+                            Verification::Cancelled => {
+                                emit_event(
+                                    &event_tx,
+                                    AgentEvent::AgentCancelled {
+                                        turns_executed: turn,
+                                    },
+                                )
+                                .await;
+                                return Ok(AgentOutput {
+                                    history,
+                                    stop_reason: StopReason::Cancelled,
+                                    turns_executed: turn,
+                                });
+                            }
+                        }
+                    }
+
                     println!(
-                        "[Agent Trace] Turn {}: No tools requested. Task complete.",
-                        turn
+                        "[Agent Trace] Turn {turn}: No tools requested. Run ends with {stop_reason:?}."
                     );
                     emit_event(
                         &event_tx,
                         AgentEvent::AgentCompleted {
                             turns_executed: turn,
-                            stop_reason: StopReason::Stop,
+                            stop_reason,
                         },
                     )
                     .await;
                     return Ok(AgentOutput {
                         history,
-                        stop_reason: StopReason::Stop,
+                        stop_reason,
                         turns_executed: turn,
                     });
                 }
@@ -505,6 +559,7 @@ pub async fn run_with_verification_and_events(
                     )
                     .await;
 
+                    verified &= matches!(tool_call.name.as_str(), "read_file" | "list_dir");
                     let matching_tool = tools.iter().find(|t| t.name() == tool_call.name);
 
                     match matching_tool {
@@ -781,6 +836,7 @@ pub async fn run_with_verification_and_events(
                                                 .await;
                                                 let report = match result {
                                                     Verification::Passed(report) => {
+                                                        verified = true;
                                                         format!(
                                                             "[AUTOMATED VERIFICATION PASSED {report}"
                                                         )

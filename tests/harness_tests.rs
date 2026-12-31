@@ -3764,3 +3764,109 @@ async fn test_11e_default_verification_can_pass() {
     );
     let _ = fs::remove_dir_all(&workspace);
 }
+
+/// How often the user's side of the conversation says that the tests fail.
+fn sent_back(history: &[Message]) -> usize {
+    let told = |m: &&Message| matches!(m, Message::User { content } if content.contains("VERIFICATION FAILED"));
+    history.iter().filter(told).count()
+}
+
+#[tokio::test]
+async fn test_11e_done_while_tests_fail_is_sent_back() {
+    let (workspace, policy, tools) = broken_crate("11e_done");
+    let run = async |responses: Vec<Message>, max_repairs| {
+        let model = MockModel::with_responses(responses);
+        let config = VerificationConfig {
+            max_repairs,
+            ..VerificationConfig::default()
+        };
+        let cancel = CancellationToken::new();
+        run_agent_with_verification(
+            &model,
+            &tools,
+            "Fix it",
+            policy.as_ref(),
+            Some(config),
+            9,
+            cancel,
+        )
+        .await
+        .unwrap()
+    };
+    let done = || Message::assistant_text("I have fixed it, all tests pass.");
+
+    // It has changed nothing, and later the wrong thing. Both times it says that it is done.
+    let wrong = write(
+        "src/lib.rs",
+        "pub fn add(a: i64, b: i64) -> i64 {\n    a * b\n}\n",
+    );
+    let output = run(
+        vec![
+            done(),
+            wrong,
+            done(),
+            write("src/lib.rs", RIGHT_ADD),
+            done(),
+        ],
+        9,
+    )
+    .await;
+    assert_eq!(
+        (output.stop_reason, output.turns_executed),
+        (StopReason::Stop, 5)
+    );
+    assert_eq!(sent_back(&output.history), 2, "{:?}", output.history);
+
+    // Saying so again and again is no way out.
+    fs::write(workspace.join("src/lib.rs"), WRONG_ADD).unwrap();
+    let output = run(vec![done(), done(), done(), done()], 3).await;
+    assert_eq!(
+        (output.stop_reason, output.turns_executed),
+        (StopReason::RepairExhausted, 3)
+    );
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[tokio::test]
+async fn test_11e_code_broken_after_the_verification_is_noticed() {
+    let (workspace, policy, tools) = broken_crate("11e_broken_later");
+    let spoil =
+        format!("fn main() {{\n    std::fs::write(\"src/lib.rs\", {WRONG_ADD:?}).unwrap();\n}}\n");
+    let model = MockModel::with_responses(vec![
+        write("src/bin/spoil.rs", &spoil),
+        write("src/lib.rs", RIGHT_ADD),
+        calls(&[(
+            "run_command",
+            json!({ "cmd": "cargo", "args": ["run", "--offline", "--bin", "spoil"] }),
+        )]),
+        Message::assistant_text("All tests pass."),
+        write("src/lib.rs", RIGHT_ADD),
+        Message::assistant_text("Now they do."),
+    ]);
+    let config = VerificationConfig {
+        max_repairs: 9,
+        ..VerificationConfig::default()
+    };
+    let cancel = CancellationToken::new();
+    let output = run_agent_with_verification(
+        &model,
+        &tools,
+        "Fix it",
+        policy.as_ref(),
+        Some(config),
+        9,
+        cancel,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (output.stop_reason, output.turns_executed),
+        (StopReason::Stop, 6)
+    );
+    assert_eq!(sent_back(&output.history), 1, "{:?}", output.history);
+    assert_eq!(
+        fs::read_to_string(workspace.join("src/lib.rs")).unwrap(),
+        RIGHT_ADD
+    );
+    let _ = fs::remove_dir_all(&workspace);
+}

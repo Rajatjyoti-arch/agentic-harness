@@ -138,7 +138,8 @@ impl Message {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StopReason {
-    /// Assistant completed response without requesting further tools.
+    /// Assistant completed response without requesting further tools, and the verification has passed
+    /// if there is one.
     Stop,
     /// Model requested tool executions.
     ToolUse,
@@ -148,7 +149,7 @@ pub enum StopReason {
     RepairExhausted,
     /// Loop reached configured maximum turn budget.
     MaxTurns,
-    /// Loop stopped due to an unrecoverable model or execution error.
+    /// Loop stopped due to an unrecoverable model or execution error, or the verification could not run.
     Error,
     /// Model provider request timed out.
     ProviderTimeout,
