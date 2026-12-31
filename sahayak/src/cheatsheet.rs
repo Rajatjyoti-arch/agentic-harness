@@ -349,6 +349,10 @@ pub fn fit(request: &str, folder: Option<&str>, git: bool) -> String {
         // "Whose names contain" says nothing about what the files contain.
         said = said.replace(&format!(" {phrase} "), " , ");
         lines.push(format!("{command}   ({gives})\n"));
+        // One checksum of all of them is an answer. The next line would only give a part of it.
+        if command.ends_with("| md5sum") {
+            break;
+        }
     }
     lines.truncate(2);
     if lines.is_empty() { String::new() } else { format!("Commands that work here, if they fit:\n{}", lines.concat()) }
@@ -440,6 +444,7 @@ mod tests {
         let sums = |request: &str| fit(request, Some("."), false).lines().nth(1).unwrap_or("").to_string();
         let names = sums("the md5 sum of the md5 sum of all the sorted files");
         assert!(names.starts_with("find . -type f -print0 | sort -z | xargs -r0 md5sum | md5sum   ("), "{names}");
+        assert_eq!(fit("the md5 sum of the md5 sum of all the sorted files", Some("."), false).lines().count(), 2);
         assert!(sums("the md5sum of the sorted list of md5 sums").contains("| cut -d' ' -f1 | sort | md5sum   ("));
         // What a small model sees, it runs: a count would be no answer to "what is different?".
         let diff = |request: &str| fit(request, Some("."), false).lines().nth(1).unwrap_or("").to_string();
