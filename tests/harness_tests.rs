@@ -4079,6 +4079,50 @@ async fn test_11e_the_policy_can_tell_all_calls_apart() {
 }
 
 #[tokio::test]
+async fn test_11e_the_lock_file_is_made_under_the_same_rules() {
+    let (workspace, policy, _) = broken_crate("11e_lock");
+    let lock = workspace.join("Cargo.lock");
+    let cargo = |args: &[&str]| {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        policy.validate_command("cargo", &args).unwrap()
+    };
+    let runner = || ScopedRunner::new(&workspace);
+    let (go, stop) = (CancellationToken::new(), CancellationToken::new());
+    stop.cancel();
+    for (runner, cancel) in [
+        (runner().with_timeout(Duration::ZERO), &go),
+        (runner().with_rlimit_as(1 << 20), &go),
+        (runner(), &stop),
+    ] {
+        let result = runner.execute(&cargo(&["--version"]), cancel).await;
+        let ran = matches!(&result, Ok(out) if out.exit_code == Some(0));
+        assert!(!ran && !lock.exists(), "{result:?}");
+    }
+
+    // An empty one was left behind by a run that was cut off.
+    fs::write(&lock, "").unwrap();
+    let result = runner().execute(&cargo(&["--version"]), &go).await;
+    assert!(
+        fs::read_to_string(&lock).unwrap().contains("adder"),
+        "{result:?}"
+    );
+
+    // The reason is the crate that can't be had, and not that there is no lock file.
+    fs::remove_file(&lock).unwrap();
+    let manifest = workspace.join("Cargo.toml");
+    let text = fs::read_to_string(&manifest).unwrap() + "\n[dependencies]\nserde = \"1\"\n";
+    fs::write(&manifest, text).unwrap();
+    let test = cargo(&["test", "--offline", "--locked"]);
+    let out = runner().execute(&test, &go).await.unwrap();
+    assert!(
+        out.exit_code == Some(101) && out.stderr.contains("`serde`"),
+        "{out:?}"
+    );
+    assert!(!lock.exists());
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[tokio::test]
 async fn test_11e_code_broken_after_the_verification_is_noticed() {
     let (workspace, policy, tools) = broken_crate("11e_broken_later");
     let spoil =

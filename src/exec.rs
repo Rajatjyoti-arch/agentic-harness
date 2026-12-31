@@ -83,135 +83,34 @@ impl ScopedRunner {
         call: &AuthorizedCall,
         cancel_token: &CancellationToken,
     ) -> Result<ExecutionOutput, ExecutionError> {
-        self.execute_internal(call.exe(), call.args(), cancel_token)
+        // Cargo can't write its lock file into a read-only workspace. So that is done before, and nothing
+        // else is writable then.
+        let cargo_lock = self.workspace_root.join("Cargo.lock");
+        let missing = std::fs::metadata(&cargo_lock).map_or(true, |m| m.len() == 0);
+        if missing && self.workspace_root.join("Cargo.toml").exists() {
+            // Bubblewrap can only mount what is there.
+            std::fs::File::create(&cargo_lock)?;
+            let args = ["generate-lockfile", "--offline"].map(String::from);
+            let made = self.run("cargo", &args, &cargo_lock, cancel_token).await;
+            if !matches!(&made, Ok(out) if out.exit_code == Some(0)) {
+                let _ = std::fs::remove_file(&cargo_lock);
+                return made;
+            }
+        }
+        let src_dir = self.workspace_root.join("src");
+        self.run(call.exe(), call.args(), &src_dir, cancel_token)
             .await
     }
 
-    /// Internal execution engine. Never exposed outside this module.
-    async fn execute_internal(
+    /// Internal execution engine. Never exposed outside this module. In the sandbox, `writable` is the
+    /// only place of the workspace that can be written to.
+    async fn run(
         &self,
         program: &str,
         args: &[String],
+        writable: &Path,
         cancel_token: &CancellationToken,
     ) -> Result<ExecutionOutput, ExecutionError> {
-        // If workspace contains Cargo.toml but no Cargo.lock, pre-generate Cargo.lock
-        // under sandboxed confinement so read-only workspace_root doesn't block cargo
-        // from reading dependencies or creating lockfile.
-        let cargo_toml = self.workspace_root.join("Cargo.toml");
-        let cargo_lock = self.workspace_root.join("Cargo.lock");
-        if cargo_toml.exists() && !cargo_lock.exists() {
-            // Pre-create empty lockfile on host so bubblewrap can mount it read-write
-            let _ = std::fs::File::create(&cargo_lock);
-
-            if self.use_bwrap && is_bwrap_available() {
-                let mut bwrap_lock_args = Vec::new();
-                bwrap_lock_args.push("--new-session".to_string());
-                bwrap_lock_args.extend([
-                    "--ro-bind".to_string(),
-                    "/usr".to_string(),
-                    "/usr".to_string(),
-                ]);
-                for path_str in &["/bin", "/lib", "/lib64"] {
-                    let p = Path::new(path_str);
-                    if let Ok(meta) = std::fs::symlink_metadata(p) {
-                        if meta.file_type().is_symlink() {
-                            if let Ok(target) = std::fs::read_link(p) {
-                                bwrap_lock_args.extend([
-                                    "--symlink".to_string(),
-                                    target.to_string_lossy().to_string(),
-                                    path_str.to_string(),
-                                ]);
-                            }
-                        } else if meta.is_dir() {
-                            bwrap_lock_args.extend([
-                                "--ro-bind".to_string(),
-                                path_str.to_string(),
-                                path_str.to_string(),
-                            ]);
-                        }
-                    }
-                }
-                bwrap_lock_args.extend(["--dir".to_string(), "/etc".to_string()]);
-                for etc_file in &[
-                    "/etc/ld.so.cache",
-                    "/etc/ld.so.conf",
-                    "/etc/ld.so.conf.d",
-                    "/etc/localtime",
-                ] {
-                    if Path::new(etc_file).exists() {
-                        bwrap_lock_args.extend([
-                            "--ro-bind".to_string(),
-                            etc_file.to_string(),
-                            etc_file.to_string(),
-                        ]);
-                    }
-                }
-                bwrap_lock_args.extend([
-                    "--proc".to_string(),
-                    "/proc".to_string(),
-                    "--dev".to_string(),
-                    "/dev".to_string(),
-                    "--remount-ro".to_string(),
-                    "/dev".to_string(),
-                    "--dir".to_string(),
-                    "/dev/shm".to_string(),
-                    "--size".to_string(),
-                    "67108864".to_string(),
-                    "--tmpfs".to_string(),
-                    "/dev/shm".to_string(),
-                    "--size".to_string(),
-                    "1073741824".to_string(),
-                    "--tmpfs".to_string(),
-                    "/tmp".to_string(),
-                ]);
-
-                if let Ok(home) = std::env::var("HOME") {
-                    let home_path = PathBuf::from(&home);
-                    if let Some(parent) = home_path.parent() {
-                        bwrap_lock_args
-                            .extend(["--dir".to_string(), parent.to_string_lossy().into_owned()]);
-                    }
-                    bwrap_lock_args.extend([
-                        "--dir".to_string(),
-                        home_path.to_string_lossy().into_owned(),
-                        "--size".to_string(),
-                        "67108864".to_string(),
-                        "--tmpfs".to_string(),
-                        home_path.to_string_lossy().into_owned(),
-                    ]);
-                }
-
-                // Enforce read-only container root tmpfs before workspace bindings
-                bwrap_lock_args.extend([
-                    "--remount-ro".to_string(),
-                    "/".to_string(),
-                    "--ro-bind".to_string(),
-                    self.workspace_root.to_string_lossy().into_owned(),
-                    self.workspace_root.to_string_lossy().into_owned(),
-                    "--bind".to_string(),
-                    cargo_lock.to_string_lossy().into_owned(),
-                    cargo_lock.to_string_lossy().into_owned(),
-                    "--chdir".to_string(),
-                    self.workspace_root.to_string_lossy().into_owned(),
-                    "--unshare-all".to_string(),
-                    "--die-with-parent".to_string(),
-                    "--".to_string(),
-                    "cargo".to_string(),
-                    "generate-lockfile".to_string(),
-                    "--offline".to_string(),
-                ]);
-                let _ = std::process::Command::new("bwrap")
-                    .args(&bwrap_lock_args)
-                    .output();
-            } else {
-                let _ = std::process::Command::new("cargo")
-                    .arg("generate-lockfile")
-                    .arg("--offline")
-                    .current_dir(&self.workspace_root)
-                    .output();
-            }
-        }
-
         // If bubblewrap is available and enabled, construct the sandboxed container command
         let (exec_program, exec_args) = if self.use_bwrap && is_bwrap_available() {
             let mut bwrap_args = Vec::new();
@@ -318,13 +217,12 @@ impl ScopedRunner {
                 self.workspace_root.to_string_lossy().into_owned(),
             ]);
 
-            // Overlay src/ as read-write (model mutation zone)
-            let src_dir = self.workspace_root.join("src");
-            if src_dir.is_dir() {
+            // Overlay src/ (model mutation zone) or the new lock file as read-write
+            if writable.exists() {
                 bwrap_args.extend([
                     "--bind".to_string(),
-                    src_dir.to_string_lossy().into_owned(),
-                    src_dir.to_string_lossy().into_owned(),
+                    writable.to_string_lossy().into_owned(),
+                    writable.to_string_lossy().into_owned(),
                 ]);
             }
 

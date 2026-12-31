@@ -63,8 +63,8 @@ The goal of this security architecture is to provide **fail-closed, type-enforce
   Configured in `pre_exec` (soft 60s, hard 61s). While unit tests verify the `setrlimit` call succeeds, independent verification with an infinite CPU busy-loop workload under sandbox execution has not been conducted.
 - **`RLIMIT_FSIZE` Enforcement:**
   Configured in `pre_exec` (64 MiB). Independent verification of a process attempting unbuffered write syscalls exceeding 64 MiB without hitting the tmpfs bound has not been isolated into a standalone test.
-- **Offline Lockfile Generation Exception:**
-  `ScopedRunner::execute_internal` runs `cargo generate-lockfile --offline` in a dedicated sandbox when `Cargo.lock` is absent. Tested on zero-dependency fixtures, but complex workspace inheritance or multi-member crates have not been exhaustively exercised.
+- **Offline Lockfile Generation:**
+  When `Cargo.lock` is absent or empty, `ScopedRunner::execute` first runs `cargo generate-lockfile --offline`. It goes through the same sandbox, limits, timeout and cancellation as every command, with `Cargo.lock` as the only writable file instead of `src/` (tested by `test_11e_the_lock_file_is_made_under_the_same_rules`). If that fails, its error is the result, and the command doesn't run. Tested on zero-dependency fixtures, but complex workspace inheritance or multi-member crates have not been exhaustively exercised.
 
 ---
 
