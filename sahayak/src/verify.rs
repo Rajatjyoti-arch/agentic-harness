@@ -1453,6 +1453,10 @@ pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) ->
         } else if let Some(h) = shows_less(request, proofs) {
             problems.push(Problem::Overlooked(h.to_string()));
         }
+    } else if says_nothing_found(&prose)
+        && let Some(h) = last_hint(proofs)
+    {
+        problems.push(Problem::Overlooked(h.to_string()));
     }
 
     let has_reason = answer.trim_end().ends_with('?')
@@ -1929,6 +1933,8 @@ mod tests {
         let q = "count the lines in all php files";
         assert_eq!(check(q, "There are 0 lines in all PHP files.", &run, ""), vec![Problem::Overlooked(hint.into())]);
         assert_eq!(check(q, "I could not count them.", &run, ""), vec![]);
+        let p = check(q, "The first command failed. There are no lines in the PHP files.", &run, "");
+        assert_eq!(p, vec![Problem::Overlooked(hint.into())]);
         // This is no "permission denied".
         let p = check(q, "The first part is a permission string, not a number. The count is 0.", &run, "");
         assert_eq!(p, vec![Problem::Overlooked(hint.into())]);
