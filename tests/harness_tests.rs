@@ -4207,12 +4207,17 @@ async fn test_11e_what_a_command_leaves_behind_does_not_hold_it_up() {
     let run = tokio::time::timeout(Duration::from_secs(20), runner.execute(&call, &cancel));
     let out = run.await.expect("it still waits").unwrap();
     assert_eq!(out.exit_code, Some(0), "{out:?}");
-    // Killed, it stays in the list until somebody asks for its exit code.
-    let state = fs::read_to_string(format!("/proc/{}/stat", out.stdout.trim()));
-    assert!(
-        state.as_ref().map_or(true, |s| s.contains(") Z ")),
-        "{state:?}"
-    );
+    // It has let go of the pipes, but may take a moment more to end. Then it stays in the list until
+    // somebody asks for its exit code.
+    let stat = format!("/proc/{}/stat", out.stdout.trim());
+    let alive = || fs::read_to_string(&stat).is_ok_and(|s| !s.contains(") Z "));
+    for _ in 0..50 {
+        if !alive() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!alive(), "it is still running");
     let _ = fs::remove_dir_all(&workspace);
 }
 
