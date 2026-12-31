@@ -3828,6 +3828,52 @@ async fn test_11e_done_while_tests_fail_is_sent_back() {
 }
 
 #[tokio::test]
+async fn test_11e_every_run_says_how_it_ended() {
+    let (workspace, policy, tools) = broken_crate("11e_ending");
+    let run = async |cancel_after| {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(99);
+        let cancel = CancellationToken::new();
+        let later = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(cancel_after).await;
+            later.cancel();
+        });
+        let result = agentic_harness::run_agent_with_verification_and_events(
+            &MockModel::new(),
+            &tools,
+            "Fix it",
+            policy.as_ref(),
+            Some(VerificationConfig::default()),
+            4,
+            cancel,
+            Some(tx),
+        )
+        .await;
+        let mut last = None;
+        while let Some(event) = rx.recv().await {
+            last = Some(event);
+        }
+        (result, last)
+    };
+
+    // Compiling the tests for the baseline takes longer than this.
+    let (result, last) = run(Duration::from_millis(50)).await;
+    let output = result.unwrap();
+    assert_eq!(
+        (output.stop_reason, output.turns_executed),
+        (StopReason::Cancelled, 0)
+    );
+    assert_eq!(last, Some(AgentEvent::AgentCancelled { turns_executed: 0 }));
+
+    fs::write(workspace.join("src/lib.rs"), "This is not Rust.").unwrap();
+    let (result, last) = run(Duration::from_secs(99)).await;
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("Baseline"), "{error}");
+    assert_eq!(last, Some(AgentEvent::AgentFailed { error }));
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[tokio::test]
 async fn test_11e_code_broken_after_the_verification_is_noticed() {
     let (workspace, policy, tools) = broken_crate("11e_broken_later");
     let spoil =

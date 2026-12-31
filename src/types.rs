@@ -167,7 +167,8 @@ pub struct ToolDefinition {
     pub parameters: Value,
 }
 
-/// Strongly typed lifecycle events emitted by the generic agent loop.
+/// Strongly typed lifecycle events emitted by the generic agent loop. The last one of every run is
+/// `AgentCompleted`, `AgentCancelled` or `AgentFailed`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentEvent {
@@ -198,7 +199,7 @@ pub enum AgentEvent {
         is_error: bool,
         output: String,
     },
-    /// Agent execution completed successfully.
+    /// Agent execution ended by itself. Only `StopReason::Stop` means that the task is done.
     AgentCompleted {
         turns_executed: usize,
         stop_reason: StopReason,

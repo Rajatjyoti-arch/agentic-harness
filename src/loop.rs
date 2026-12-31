@@ -18,9 +18,6 @@ pub enum AgentError {
 
     #[error("Baseline test suite is empty")]
     BaselineEmpty,
-
-    #[error("Agent loop cancelled by token")]
-    Cancelled,
 }
 
 /// Configuration for the automated verification. It runs after each `write_file`, and again when the
@@ -148,6 +145,45 @@ pub async fn run_with_verification_and_events(
     cancel_token: CancellationToken,
     event_tx: Option<Sender<AgentEvent>>,
 ) -> Result<AgentOutput, AgentError> {
+    let result = run_turns(
+        model,
+        tools,
+        task,
+        policy,
+        verification,
+        max_turns,
+        cancel_token,
+        event_tx.clone(),
+    )
+    .await;
+    // However a run ends, this is where a reader of the events learns about it.
+    let last = match &result {
+        Ok(out) if out.stop_reason == StopReason::Cancelled => AgentEvent::AgentCancelled {
+            turns_executed: out.turns_executed,
+        },
+        Ok(out) => AgentEvent::AgentCompleted {
+            turns_executed: out.turns_executed,
+            stop_reason: out.stop_reason,
+        },
+        Err(err) => AgentEvent::AgentFailed {
+            error: err.to_string(),
+        },
+    };
+    emit_event(&event_tx, last).await;
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_turns(
+    model: &dyn Model,
+    tools: &[Box<dyn Tool>],
+    task: &str,
+    policy: &dyn Policy,
+    verification: Option<VerificationConfig>,
+    max_turns: usize,
+    cancel_token: CancellationToken,
+    event_tx: Option<Sender<AgentEvent>>,
+) -> Result<AgentOutput, AgentError> {
     let mut history = vec![
         Message::system(
             "You are an autonomous engineering assistant operating within a sandboxed runtime. \
@@ -199,16 +235,16 @@ pub async fn run_with_verification_and_events(
         if let PolicyDecision::AllowCommand(_) =
             policy.evaluate(&baseline_list_call, run_tool.as_ref())
         {
-            if cancel_token.is_cancelled() {
-                return Err(AgentError::Cancelled);
-            }
             let base_list_res = tokio::select! {
-                res = run_tool.run_with_cancel(baseline_list_call.arguments, &cancel_token) => Some(res),
-                _ = cancel_token.cancelled() => None,
-            };
-            let base_list_res = match base_list_res {
-                Some(r) => r,
-                None => return Err(AgentError::Cancelled),
+                biased;
+                _ = cancel_token.cancelled() => {
+                    return Ok(AgentOutput {
+                        history,
+                        stop_reason: StopReason::Cancelled,
+                        turns_executed: 0,
+                    });
+                }
+                res = run_tool.run_with_cancel(baseline_list_call.arguments, &cancel_token) => res,
             };
             match base_list_res {
                 Ok(base_list_out) => {
@@ -241,17 +277,10 @@ pub async fn run_with_verification_and_events(
     for turn in 1..=max_turns {
         if cancel_token.is_cancelled() {
             println!("[Agent Trace] Run cancelled by token.");
-            emit_event(
-                &event_tx,
-                AgentEvent::AgentCancelled {
-                    turns_executed: turn.saturating_sub(1),
-                },
-            )
-            .await;
             return Ok(AgentOutput {
                 history,
                 stop_reason: StopReason::Cancelled,
-                turns_executed: turn,
+                turns_executed: turn - 1,
             });
         }
 
@@ -263,13 +292,6 @@ pub async fn run_with_verification_and_events(
             res = model.respond(&history, &tool_definitions) => res,
             _ = cancel_token.cancelled() => {
                 println!("[Agent Trace] Turn {}: Cancelled mid-model call.", turn);
-                emit_event(
-                    &event_tx,
-                    AgentEvent::AgentCancelled {
-                        turns_executed: turn,
-                    },
-                )
-                .await;
                 return Ok(AgentOutput {
                     history,
                     stop_reason: StopReason::Cancelled,
@@ -282,14 +304,6 @@ pub async fn run_with_verification_and_events(
             Ok(msg) => msg,
             Err(ModelError::Transport(ref e)) if e.is_timeout() => {
                 println!("[Agent Trace] Turn {}: Model provider timed out.", turn);
-                emit_event(
-                    &event_tx,
-                    AgentEvent::AgentCompleted {
-                        turns_executed: turn,
-                        stop_reason: StopReason::ProviderTimeout,
-                    },
-                )
-                .await;
                 return Ok(AgentOutput {
                     history,
                     stop_reason: StopReason::ProviderTimeout,
@@ -298,14 +312,6 @@ pub async fn run_with_verification_and_events(
             }
             Err(ModelError::Timeout(_)) => {
                 println!("[Agent Trace] Turn {}: Model provider timed out.", turn);
-                emit_event(
-                    &event_tx,
-                    AgentEvent::AgentCompleted {
-                        turns_executed: turn,
-                        stop_reason: StopReason::ProviderTimeout,
-                    },
-                )
-                .await;
                 return Ok(AgentOutput {
                     history,
                     stop_reason: StopReason::ProviderTimeout,
@@ -313,13 +319,6 @@ pub async fn run_with_verification_and_events(
                 });
             }
             Err(err) => {
-                emit_event(
-                    &event_tx,
-                    AgentEvent::AgentFailed {
-                        error: err.to_string(),
-                    },
-                )
-                .await;
                 return Err(AgentError::Model(err));
             }
         };
@@ -392,14 +391,6 @@ pub async fn run_with_verification_and_events(
                         turn, effective_tokens
                     );
                     history.push(assistant_msg.clone());
-                    emit_event(
-                        &event_tx,
-                        AgentEvent::AgentCompleted {
-                            turns_executed: turn,
-                            stop_reason: StopReason::ContextNearLimit,
-                        },
-                    )
-                    .await;
                     return Ok(AgentOutput {
                         history,
                         stop_reason: StopReason::ContextNearLimit,
@@ -422,14 +413,6 @@ pub async fn run_with_verification_and_events(
                         turn
                     );
                     history.push(assistant_msg.clone());
-                    emit_event(
-                        &event_tx,
-                        AgentEvent::AgentCompleted {
-                            turns_executed: turn,
-                            stop_reason: StopReason::Length,
-                        },
-                    )
-                    .await;
                     return Ok(AgentOutput {
                         history,
                         stop_reason: StopReason::Length,
@@ -490,13 +473,6 @@ pub async fn run_with_verification_and_events(
                                 stop_reason = StopReason::Error;
                             }
                             Verification::Cancelled => {
-                                emit_event(
-                                    &event_tx,
-                                    AgentEvent::AgentCancelled {
-                                        turns_executed: turn,
-                                    },
-                                )
-                                .await;
                                 return Ok(AgentOutput {
                                     history,
                                     stop_reason: StopReason::Cancelled,
@@ -509,14 +485,6 @@ pub async fn run_with_verification_and_events(
                     println!(
                         "[Agent Trace] Turn {turn}: No tools requested. Run ends with {stop_reason:?}."
                     );
-                    emit_event(
-                        &event_tx,
-                        AgentEvent::AgentCompleted {
-                            turns_executed: turn,
-                            stop_reason,
-                        },
-                    )
-                    .await;
                     return Ok(AgentOutput {
                         history,
                         stop_reason,
@@ -530,13 +498,6 @@ pub async fn run_with_verification_and_events(
                             "[Agent Trace] Turn {}: Run cancelled before tool '{}' execution.",
                             turn, tool_call.name
                         );
-                        emit_event(
-                            &event_tx,
-                            AgentEvent::AgentCancelled {
-                                turns_executed: turn,
-                            },
-                        )
-                        .await;
                         return Ok(AgentOutput {
                             history,
                             stop_reason: StopReason::Cancelled,
@@ -663,13 +624,6 @@ pub async fn run_with_verification_and_events(
                                                 "[Agent Trace] Turn {}: Tool '{}' cancelled mid-execution.",
                                                 turn, tool_call.name
                                             );
-                                            emit_event(
-                                                &event_tx,
-                                                AgentEvent::AgentCancelled {
-                                                    turns_executed: turn,
-                                                },
-                                            )
-                                            .await;
                                             return Ok(AgentOutput {
                                                 history,
                                                 stop_reason: StopReason::Cancelled,
@@ -788,13 +742,6 @@ pub async fn run_with_verification_and_events(
                                                 "[Agent Trace] Turn {}: Tool '{}' cancelled mid-execution.",
                                                 turn, tool_call.name
                                             );
-                                            emit_event(
-                                                &event_tx,
-                                                AgentEvent::AgentCancelled {
-                                                    turns_executed: turn,
-                                                },
-                                            )
-                                            .await;
                                             return Ok(AgentOutput {
                                                 history,
                                                 stop_reason: StopReason::Cancelled,
@@ -857,13 +804,6 @@ pub async fn run_with_verification_and_events(
                                                             "[Agent Trace] Turn {}: Verification command cancelled mid-execution.",
                                                             turn
                                                         );
-                                                        emit_event(
-                                                            &event_tx,
-                                                            AgentEvent::AgentCancelled {
-                                                                turns_executed: turn,
-                                                            },
-                                                        )
-                                                        .await;
                                                         return Ok(AgentOutput {
                                                             history,
                                                             stop_reason: StopReason::Cancelled,
@@ -907,14 +847,6 @@ pub async fn run_with_verification_and_events(
                                                     "[Agent Trace] Turn {}: Maximum verification repair attempts ({}) exhausted. Terminating.",
                                                     turn, v_config.max_repairs
                                                 );
-                                                emit_event(
-                                                    &event_tx,
-                                                    AgentEvent::AgentCompleted {
-                                                        turns_executed: turn,
-                                                        stop_reason: StopReason::RepairExhausted,
-                                                    },
-                                                )
-                                                .await;
                                                 return Ok(AgentOutput {
                                                     history,
                                                     stop_reason: StopReason::RepairExhausted,
@@ -990,14 +922,6 @@ pub async fn run_with_verification_and_events(
                 }
             }
             _ => {
-                emit_event(
-                    &event_tx,
-                    AgentEvent::AgentCompleted {
-                        turns_executed: turn,
-                        stop_reason: StopReason::Error,
-                    },
-                )
-                .await;
                 return Ok(AgentOutput {
                     history,
                     stop_reason: StopReason::Error,
@@ -1011,14 +935,6 @@ pub async fn run_with_verification_and_events(
         "[Agent Trace] Reached maximum allowed turns ({}) without final completion.",
         max_turns
     );
-    emit_event(
-        &event_tx,
-        AgentEvent::AgentCompleted {
-            turns_executed: max_turns,
-            stop_reason: StopReason::MaxTurns,
-        },
-    )
-    .await;
     Ok(AgentOutput {
         history,
         stop_reason: StopReason::MaxTurns,
