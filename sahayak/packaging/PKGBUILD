@@ -7,7 +7,7 @@ pkgdesc='Light agent harness for small local models that shows proof of what it 
 arch=(x86_64 aarch64)
 url='https://github.com/Rajatjyoti-arch/agentic-harness'
 license=('MIT OR Apache-2.0')
-depends=(gcc-libs glibc)
+depends=(glibc libgcc)
 makedepends=(cargo git)
 optdepends=('ollama: run models on this computer'
             'bubblewrap: run commands that change files in a sandbox'
