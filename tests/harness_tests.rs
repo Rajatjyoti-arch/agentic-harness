@@ -4222,6 +4222,30 @@ async fn test_11e_what_a_command_leaves_behind_does_not_hold_it_up() {
 }
 
 #[tokio::test]
+async fn test_11e_a_command_that_prints_too_much_may_finish() {
+    let (workspace, policy, _) = broken_crate("11e_much_output");
+    let program = r#"fn main() {
+    (0..100_000).for_each(|i| println!("line {i}"));
+    std::fs::write("src/finished", "").unwrap();
+}
+"#;
+    fs::write(workspace.join("src/bin/talks.rs"), program).unwrap();
+    let args = ["run", "--offline", "--bin", "talks"].map(String::from);
+    let call = policy.validate_command("cargo", &args).unwrap();
+    let runner = ScopedRunner::new(&workspace).with_max_output_bytes(1024);
+    let out = runner
+        .execute(&call, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        (out.exit_code, out.stdout.len(), out.truncated),
+        (Some(0), 1024, true)
+    );
+    assert!(workspace.join("src/finished").exists());
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[tokio::test]
 async fn test_11e_code_broken_after_the_verification_is_noticed() {
     let (workspace, policy, tools) = broken_crate("11e_broken_later");
     let spoil =

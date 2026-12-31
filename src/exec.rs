@@ -359,11 +359,14 @@ impl ScopedRunner {
     }
 }
 
-/// Reads up to `max_bytes`, and tells whether there was more.
+/// Keeps up to `max_bytes`, and tells whether there was more.
 async fn read_capped(pipe: Option<impl AsyncRead + Unpin>, max_bytes: usize) -> (String, bool) {
     let mut buf = Vec::new();
-    if let Some(pipe) = pipe {
-        let _ = pipe.take(max_bytes as u64 + 1).read_to_end(&mut buf).await;
+    if let Some(mut pipe) = pipe {
+        let mut first = (&mut pipe).take(max_bytes as u64 + 1);
+        let _ = first.read_to_end(&mut buf).await;
+        // Closed too early, the pipe would end the program in the middle of its work.
+        let _ = tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await;
     }
     let truncated = buf.len() > max_bytes;
     buf.truncate(max_bytes);
