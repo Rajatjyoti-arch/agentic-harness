@@ -62,6 +62,20 @@ pub fn digest(out: &str, cwd: &Path) -> Option<String> {
     Some(format!("{same}{} of {ran} failed.", all.len()))
 }
 
+/// How many of a thousand tests passed: "2 of 29 failed", "1 failed, 3 passed", "3 passed; 1 failed".
+pub fn passing(out: &str) -> usize {
+    let count = |line: &str| {
+        let words: Vec<&str> = line.split([' ', ',', ';', '.']).filter(|w| !w.is_empty()).collect();
+        let before = |what: &str| words.windows(2).find(|w| w[1] == what).and_then(|w| w[0].parse::<usize>().ok());
+        let (failed, all) = match words[..] {
+            [failed, "of", all, "failed"] => (failed.parse().ok()?, all.parse().ok()?),
+            _ => before("failed").zip(before("passed")).map(|(f, p)| (f, f + p))?,
+        };
+        (failed <= all && all > 0).then(|| (all - failed) * 1000 / all)
+    };
+    out.lines().rev().find_map(count).unwrap_or(0)
+}
+
 /// What a person sees at once and a small model doesn't: that 'A' and ['A'] are not the same kind of
 /// thing, that only blanks differ, that the test calls it in another way.
 fn remark(error: &str, test: &str) -> Option<String> {
@@ -220,6 +234,15 @@ mod tests {
         assert_eq!(difference(&notes).as_deref(), Some(" (the first difference is at index 1: 'B' and 'B B')"));
         assert_eq!(difference(&["", "- abc", "+ abd"]), None);
         says("AssertionError: 9.79 != 9.78", "", "(nearly right");
+        for (out, share) in [
+            ("x fails:\n    f()\n\n2 of 4 failed.", 500),
+            ("FAILED a.py::b - assert 1\n========= 1 failed, 3 passed in 0.02s =========", 750),
+            ("test result: FAILED. 9 passed; 1 failed; 0 ignored; finished in 0.1s\n\nerror: test failed", 900),
+            ("1 of 1 failed.", 0),
+            ("FAIL  example.com/a  0.003s", 0),
+        ] {
+            assert_eq!(passing(out), share, "{out}");
+        }
         for plain in ["1.5 != 9.78", "1000 != 1001", "1 != 2", "ValueError not raised"] {
             says(&format!("AssertionError: {plain}"), "", "");
         }

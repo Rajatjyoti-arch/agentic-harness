@@ -224,13 +224,21 @@ struct Run {
     failures: Option<String>,
     /// The last of these that shows what the tests expect.
     telling: Option<String>,
+    /// What was tested last, and what did best so far.
+    last: Tried,
+    best: Tried,
     /// How it was before the first change.
     start: Option<Start>,
-    /// How often the tests have failed since then. A change without effect counts twice.
+    /// How often the tests have failed since then without more of them passing than ever before, which
+    /// is how many. A change without effect counts twice.
     failed: usize,
+    passing: usize,
     /// How often it went back there.
     fresh: usize,
 }
+
+/// How many of a thousand tests passed, and the files that had been written by then.
+type Tried = (usize, BTreeMap<PathBuf, String>);
 
 /// Where a new try begins.
 struct Start {
@@ -465,6 +473,7 @@ impl Agent {
             run.proofs.iter_mut().for_each(|p| p.given = p.looks && !from_sheet);
         }
         let result = self.work(&mut run, &mut t).await;
+        self.keep_best(&mut run, &mut t).await;
         // A browser takes hundreds of megabytes that the model may need more.
         if crate::sys::ram().1 < 1_500_000_000 {
             self.close().await;

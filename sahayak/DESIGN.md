@@ -192,11 +192,17 @@ as if it could do harm, such as `make clean` or anything with "deploy" in it.
 
 **Starting over.** After three failed runs of the tests, the changes are undone and the conversation goes back to
 where nothing was changed yet, together with what went wrong: the last failure that shows what the tests expect,
-because a syntax error says nothing about that. A run before the first change doesn't count, and a change after which the same tests fail in the same way counts twice. This happens three times at most, with a
-higher temperature. A small model seldom finds a mistake that it has missed twice, but often gets it right on a
+because a syntax error says nothing about that. A run before the first change doesn't count, and neither does one in
+which more tests pass than ever before in this try. Of 14 runs that got better each time, about as many were solved
+either way (4 of 8 that started over, 3 of 6 that went on), but starting over threw away work that was nearly done:
+12, 10, then 3 failing tests. A change after which the same tests fail in the same way
+counts twice. This happens three times at most, with a higher temperature. A small model seldom finds a mistake that it has missed twice, but often gets it right on a
 new try. The model server still knows the conversation up to there, so it costs no time: 3 more of 52 exercises
 were solved, and each took 17 seconds less. Steps that were undone prove nothing any more. If the user has worked
 on the same file in the meantime, their version is kept, and they are told where.
+
+If no try passes all of the tests, the files go back to the best one, and the tests run once more to prove it. The
+user is told how many fail, and so is the model. Not if somebody has changed the files since the tests last ran.
 
 ### The loop (`agent.rs`, `agent/hands.rs`)
 

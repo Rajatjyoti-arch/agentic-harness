@@ -185,7 +185,7 @@ impl Agent {
                 Err(_) => {}
             }
         }
-        let (done, failed) = (run.proofs.len(), run.failed);
+        let done = run.proofs.len();
         let start = run.start.is_none().then(|| Start {
             msgs: self.msgs.clone(),
             earlier: self.earlier.clone(),
@@ -218,9 +218,10 @@ impl Agent {
             self.push(Msg::Tool { id: c.id, name: c.name, text, receipt });
         }
         // Running them for the first time changes nothing.
-        let changed = run.proofs[done..].iter().any(|p| p.ok && !p.looks && !p.test);
-        if start.is_some() && changed && run.failed > failed {
-            (run.start, run.failed) = (start, 1);
+        let new = &run.proofs[done..];
+        let changed = new.iter().any(|p| p.ok && !p.looks && !p.test) && new.iter().any(|p| p.test && !p.ok);
+        if start.is_some() && changed {
+            (run.start, run.failed, run.passing) = (start, 1, run.last.0);
         }
         if run.failed > 2 && run.fresh < 3 {
             self.start_over(run);
@@ -252,7 +253,35 @@ impl Agent {
             run.done.push(call);
             run.proofs.push(proof);
         }
-        (run.failed, run.fresh, run.changes) = (0, run.fresh + 1, run.changes + 1);
+        (run.failed, run.passing, run.fresh, run.changes) = (0, 0, run.fresh + 1, run.changes + 1);
+    }
+
+    /// If no try passes all of the tests, the best one stays and not the last.
+    pub(super) async fn keep_best(&mut self, run: &mut Run, t: &mut Turn) {
+        let fails = t.problems.iter_mut().find(|p| matches!(p, Problem::TestsFail(_)));
+        let (Some(problem), Some(command)) = (fails, run.tests.clone().map(limited)) else { return };
+        // The user may have worked on them since. And without the tests, nobody knows that it is the best.
+        let same = |(path, text): (&PathBuf, &String)| std::fs::read_to_string(path).is_ok_and(|t| t == *text);
+        let able = !run.slow && !self.shared.cancel.is_set() && self.may_run_alone(&command);
+        if run.best.0 <= run.last.0 || !able || !run.last.1.iter().all(same) {
+            return;
+        }
+        self.ui.quiet("no try passed all tests, so going back to the best one");
+        let (steps, (best, files)) = (self.undo.steps(), run.best.clone());
+        for (path, text) in &files {
+            let _ = files::write(path, text, &mut self.undo);
+        }
+        run.changes += 1;
+        self.act("run", json!({"command": command}), self.budget(), run).await;
+        if run.last.0 < best {
+            // A command had a part in it.
+            while self.undo.steps() > steps && self.undo.pop().is_some() {}
+            return;
+        }
+        let failed = run.failures.as_ref().and_then(|f| f.lines().last()).unwrap_or("Some tests fail.");
+        let why = format!("{failed} No try passed all tests, so the files are as in the best one.");
+        self.push(Msg::automatic(format!("[automatic] {why}")));
+        *problem = Problem::TestsFail(why);
     }
 
     /// Runs the tests that the request names if something has changed since. Small models forget
@@ -391,7 +420,17 @@ impl Agent {
             text = "(done, no output)".into();
         }
         if test {
-            run.failed += 1 + usize::from(failures.is_some() && failures == run.failures);
+            let passing = if did.ok { 1000 } else { crate::failures::passing(failures.as_ref().unwrap_or(&proof.out)) };
+            // What gets better is on the right way.
+            if run.failed == 0 || passing <= run.passing {
+                run.failed += 1 + usize::from(failures.is_some() && failures == run.failures);
+            }
+            run.passing = run.passing.max(passing);
+            let text = |p: &PathBuf| std::fs::read_to_string(p).ok().map(|t| (p.clone(), t));
+            run.last = (passing, run.wrote.keys().filter_map(text).collect());
+            if passing > run.best.0 && !run.wrote.is_empty() {
+                run.best = run.last.clone();
+            }
             if did.ok {
                 (run.start, run.failed) = (None, 0);
             }

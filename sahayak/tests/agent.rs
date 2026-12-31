@@ -1196,6 +1196,33 @@ fn starts_over_when_the_tests_keep_failing() {
         let t = w.agent().turn(ask).await.unwrap();
         let told = w.msgs(3).last().unwrap().to_string();
         assert!(clean(&t) && told.contains("4 != 1") && !told.contains("SyntaxError"), "{told}");
+        // As long as more tests pass than ever before, it goes on.
+        let test = "import unittest\nfrom three import a, b, c\nclass T(unittest.TestCase):\n    def test_a(self):\n        self.assertEqual(a(), 1)\n    def test_b(self):\n        self.assertEqual(b(), 2)\n    def test_c(self):\n        self.assertEqual(c(), 3)\n";
+        let three = |a: u32, b: u32, c: u32| {
+            format!("def a():\n    return {a}\n\n\ndef b():\n    return {b}\n\n\ndef c():\n    return {c}\n")
+        };
+        let files = [("three.py", three(0, 0, 0)), ("three_test.py", test.to_string())];
+        let files = files.each_ref().map(|(name, text)| (*name, text.as_str()));
+        let ask = "Make the tests pass. They run with: python3 -m unittest three_test";
+        let write = |a, b, c| call("write", json!({"path": "three.py", "content": three(a, b, c)}));
+        let script = vec![write(9, 9, 9), write(1, 9, 9), write(1, 2, 9), write(1, 2, 8), write(1, 2, 3), say("Done.")];
+        let w = World::new(Mode::Auto, 8192, script).await.with(&files);
+        let t = w.agent().turn(ask).await.unwrap();
+        assert!(clean(&t) && t.calls == 6 && w.msgs(5).len() == 12, "{} {:?} {:?}", t.calls, t.problems, w.msgs(5).last());
+        // If none passes them all, the best one stays, whatever came after it.
+        let script = vec![write(9, 9, 9), write(1, 2, 9), write(1, 9, 9), write(9, 9, 8), write(1, 8, 8), say("Done.")];
+        let w = World::new(Mode::Auto, 8192, script).await.with(&files);
+        let mut a = w.agent();
+        let t = a.turn(ask).await.unwrap();
+        assert!(
+            matches!(&t.problems[..], [Problem::TestsFail(why)] if why.starts_with("1 of 3 failed. No try")),
+            "{:?}",
+            t.problems
+        );
+        assert_eq!(std::fs::read_to_string(w.dir.join("three.py")).unwrap(), three(1, 2, 9));
+        a.turn("Thanks!").await.unwrap();
+        let heard = json!(w.msgs(w.prompts() - 1)).to_string();
+        assert!(heard.contains("so the files are as in the best one"), "{heard}");
         // The first of two steps alone makes no difference to the tests.
         let test = "import unittest\nfrom shop import total\nclass T(unittest.TestCase):\n    def test_total(self):\n        self.assertEqual(total(['1,5', '2']), 3.5)\n";
         let shop = "from num import number\ndef total(rows):\n    return sum(float(r) for r in rows)\n";
