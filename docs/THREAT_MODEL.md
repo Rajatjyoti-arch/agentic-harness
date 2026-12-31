@@ -50,7 +50,9 @@ The goal of this security architecture is to provide **fail-closed, type-enforce
 - **Native Ollama Tool-Calling Protocol:**
   - Serializes `role: "tool"`, `tool_name: "<name>"`, and stringified `content`.
   - Correlates tool requests with results in exact sequence (tested by `test_11d_native_ollama_tool_payload_format` and `test_11d_multiple_tool_calls_and_results_in_one_turn`).
-  - Connect timeout (5s) and request timeout (configurable, default 300s) prevent permanent hangs (tested by `test_11d_provider_timeout_with_slow_server`).
+  - Connect timeout (5s) and request timeout (configurable, default 300s) prevent permanent hangs (tested by `test_11d_provider_timeout_with_slow_server`), also while the answer is being read (tested by `test_11e_failures_of_the_model_server_are_told_apart`).
+  - A cancel or a timeout closes the connection (tested by `test_11e_a_cancel_hangs_up_on_the_model_server`).
+  - Ollama silently drops the beginning of a conversation that is too long. So an answer that takes it beyond 90% of the configured context window is not acted on, and the run stops with `ContextNearLimit` (tested by `test_11e_the_context_limit_is_that_of_the_model`).
 
 ---
 
@@ -71,8 +73,8 @@ The goal of this security architecture is to provide **fail-closed, type-enforce
   POSIX virtual address space (`RLIMIT_AS`) is bounded, but resident set size (RSS) limits are ignored by the Linux kernel. A true resident memory ceiling requires cgroup v2 `memory.max`, which is not implemented in this prototype.
 - **Virtual Memory Ceiling Floor:**
   `cargo test` compiling zero-dependency fixtures requires at least 2 GiB virtual address space (1.5 GiB with `-C link-arg=-Wl,--threads=1`). At 1 GiB or below, the linker/rustc aborts with out-of-memory errors. Complex dependencies or procedural macros require higher limits.
-- **Server-Side Ollama Inference Continues on Client Cancellation:**
-  Dropping the client HTTP connection terminates the agent loop and frees client-side processes immediately, but Ollama's non-streaming background runner continues generating tokens until completion or context limit.
+- **Ollama Works On for a Moment After a Cancel:**
+  The agent loop ends at once, and Ollama stops when it notices that the connection is closed. Measured with Ollama 0.40.26 on four CPU cores: within one second while it was generating, and after five seconds while it was reading a long prompt, because it finishes the current batch first. Other versions and other providers have not been measured.
 - **Offline Compilation Restriction:**
   Network unsharing forbids network access. Crates with external dependencies not present in a pre-populated vendoring directory or local cache cannot compile.
 - **Workspace-Local Path Dependencies Only:**

@@ -3990,6 +3990,30 @@ async fn test_11e_the_context_limit_is_that_of_the_model() {
 }
 
 #[tokio::test]
+async fn test_11e_a_cancel_hangs_up_on_the_model_server() {
+    use tokio::io::AsyncReadExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let cancel = CancellationToken::new();
+    let asked = cancel.clone();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        // It never answers, and reads nothing any more once the other side has hung up.
+        while socket.read(&mut [0; 4096]).await.unwrap_or(0) > 0 {
+            asked.cancel();
+        }
+    });
+    let model = OllamaModel::new(format!("http://{address}"), "test-model");
+    let policy = DefaultPolicy::new(".");
+    let output = run_agent(&model, &[], "Say hello", &policy, 4, cancel).await;
+    assert_eq!(output.unwrap().stop_reason, StopReason::Cancelled);
+    let gone = tokio::time::timeout(Duration::from_secs(5), server).await;
+    gone.expect("the connection is still open").unwrap();
+    // It keeps connections for later, so it must not be the end of the model that closes them.
+    drop(model);
+}
+
+#[tokio::test]
 async fn test_11e_code_broken_after_the_verification_is_noticed() {
     let (workspace, policy, tools) = broken_crate("11e_broken_later");
     let spoil =
