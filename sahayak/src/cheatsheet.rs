@@ -82,6 +82,7 @@ const ALL: &[Line] = &[
         "grep -rhvNAMES '^\\s*$' FOLDER",
         "all lines that are not empty; | wc -l counts them",
     ),
+    (&["errors", "warnings"], "grep -i KIND FILE | tail -n LAST", "the last ones"),
     (&["lines"], "find FOLDERGIT -type fNAME -exec wc -l {} +", "lines of each file, and the total"),
     (&["words", "word count"], "find FOLDERGIT -type fNAME -exec wc -w {} +", "words of each file, and the total"),
     (
@@ -320,6 +321,14 @@ pub fn fit(request: &str, folder: Option<&str>, git: bool) -> String {
             ("BEFORE", endings.get(before).filter(|_| endings.len() == 2).map(|e| e.to_string())),
             ("AFTER", endings.get(1 - before.min(1)).map(|e| e.to_string())),
             ("FILE", files.first().map(|f| shell_word(f))),
+            ("KIND", Some(phrase.trim_end_matches('s').to_string())),
+            (
+                "LAST",
+                low.windows(3)
+                    .find(|w| w[0] == "last" && w[2] == phrase)
+                    .and_then(|w| w[1].parse::<u32>().ok())
+                    .map(|n| n.to_string()),
+            ),
             ("FOLDER", folder.or(only_file.filter(|_| line.starts_with("grep"))).map(|f| shell_word(f) + depth)),
             ("FLAT", yes(flat)),
             ("GIT", Some(git.to_string())),
@@ -445,6 +454,9 @@ mod tests {
         let names = sums("the md5 sum of the md5 sum of all the sorted files");
         assert!(names.starts_with("find . -type f -print0 | sort -z | xargs -r0 md5sum | md5sum   ("), "{names}");
         assert_eq!(fit("the md5 sum of the md5 sum of all the sorted files", Some("."), false).lines().count(), 2);
+        let last = |request: &str| fit(request, None, false).lines().nth(1).map(str::to_string);
+        assert_eq!(last("show me the last 3 errors in a.log").unwrap(), "grep -i error a.log | tail -n 3   (the last ones)");
+        assert_eq!(last("why are there errors in a.log?"), None);
         assert!(sums("the md5sum of the sorted list of md5 sums").contains("| cut -d' ' -f1 | sort | md5sum   ("));
         // What a small model sees, it runs: a count would be no answer to "what is different?".
         let diff = |request: &str| fit(request, Some("."), false).lines().nth(1).unwrap_or("").to_string();
