@@ -360,17 +360,27 @@ impl ScopedRunner {
     }
 }
 
-/// Keeps up to `max_bytes`, and tells whether there was more.
+/// Keeps up to `max_bytes`, and tells whether there was more. Then the middle is missing: tests say at
+/// the end how they went.
 async fn read_capped(pipe: Option<impl AsyncRead + Unpin>, max_bytes: usize) -> (String, bool) {
+    const GAP: &[u8] = b"\n[...]\n";
+    let tail = max_bytes / 2;
+    let head = max_bytes.saturating_sub(tail + GAP.len());
     let mut buf = Vec::new();
+    let mut truncated = false;
     if let Some(mut pipe) = pipe {
-        let mut first = (&mut pipe).take(max_bytes as u64 + 1);
-        let _ = first.read_to_end(&mut buf).await;
         // Closed too early, the pipe would end the program in the middle of its work.
-        let _ = tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await;
+        while pipe.read_buf(&mut buf).await.is_ok_and(|n| n > 0) {
+            if buf.len() > 2 * max_bytes {
+                buf.drain(head..buf.len() - tail);
+                truncated = true;
+            }
+        }
     }
-    let truncated = buf.len() > max_bytes;
-    buf.truncate(max_bytes);
+    if truncated || buf.len() > max_bytes {
+        buf.splice(head..buf.len() - tail, GAP.iter().copied());
+        truncated = true;
+    }
     (String::from_utf8_lossy(&buf).into_owned(), truncated)
 }
 

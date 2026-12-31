@@ -4241,6 +4241,8 @@ async fn test_11e_a_command_that_prints_too_much_may_finish() {
         (out.exit_code, out.stdout.len(), out.truncated),
         (Some(0), 1024, true)
     );
+    let (first, last) = out.stdout.split_once("\n[...]\n").unwrap();
+    assert!(first.starts_with("line 0\nline 1\n") && last.ends_with("\nline 99999\n"));
     assert!(workspace.join("src/finished").exists());
     let _ = fs::remove_dir_all(&workspace);
 }
