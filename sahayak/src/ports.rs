@@ -85,7 +85,7 @@ fn parse(ports: &str) -> Result<BTreeSet<u16>, String> {
                     .ok_or(format!("\"{part}\" is not a port. Write 22,80 or 1-1000, or leave it out for all"))?
             }
         };
-        all.extend(from..=to);
+        all.extend(from.min(to)..=from.max(to));
     }
     Ok(if all.is_empty() { (1..=u16::MAX).collect() } else { all })
 }
@@ -97,7 +97,7 @@ mod tests {
     #[test]
     fn finds_what_listens() {
         assert_eq!(parse("22, 80,8000-8002").unwrap().into_iter().collect::<Vec<_>>(), [22, 80, 8000, 8001, 8002]);
-        assert_eq!(parse("20000 to 20099").unwrap().len(), 100);
+        assert_eq!((parse("20000 to 20099").unwrap().len(), parse("80-20").unwrap().len()), (100, 61));
         assert_eq!((parse("").unwrap().len(), parse("all").unwrap().len()), (65535, 65535));
         assert!(parse("ssh").is_err() && parse("0").is_err() && parse("1-70000").is_err());
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
