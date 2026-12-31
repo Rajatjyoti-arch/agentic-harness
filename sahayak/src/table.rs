@@ -168,7 +168,9 @@ impl Table {
     fn sum_up(&self, what: &str, name: &str, columns: &[usize], rows: &[&Vec<String>]) -> Result<(f64, String), String> {
         let n = rows.len();
         if what == "count" {
-            return Ok((n as f64, format!("{n} rows")));
+            // "The total number of units" is not how many rows there are.
+            let sum = (!columns.is_empty()).then(|| self.sum_up("sum", name, columns, rows).ok()).flatten();
+            return Ok((n as f64, format!("{n} rows{}", sum.map_or(String::new(), |(_, s)| format!("; {s}")))));
         }
         let mut found: Vec<(f64, &Vec<String>)> = rows.iter().filter_map(|r| Some((value(r, columns)?, *r))).collect();
         if found.is_empty() {
@@ -226,6 +228,8 @@ mod tests {
             get(json!({"do": "count", "by": "city"})),
             "Pune: 2 rows\nDelhi: 1 rows\nNavi \"New\" Mumbai, IN: 1 rows\n[3 groups]"
         );
+        assert_eq!(get(json!({"do": "count", "column": "quantity"})), "4 rows; sum of quantity = 7 (4 rows)");
+        assert_eq!(get(json!({"do": "count", "column": "city"})), "4 rows");
         assert!(get(json!({"do": "max", "column": "Price"})).starts_with("max of Price = 1200.5 in: Order=1, City=Pune"));
         assert!(get(json!({"do": "list", "column": "quantity"})).starts_with("Order | City | Quantity | Price\n3 | Pune"));
         assert!(get(json!({})).starts_with("4 rows. The first ones:\nOrder | City"));
