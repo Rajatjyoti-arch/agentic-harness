@@ -269,7 +269,7 @@ const RISKY: &[&str] = &[
 ];
 
 /// "Find out why and fix it", "get it to run".
-fn wants_repair(request: &str) -> bool {
+pub fn wants_repair(request: &str) -> bool {
     let low = request.to_lowercase().replace('’', "'");
     let works = |o: String| words(&o).iter().any(|w| w.starts_with("work") || w.starts_with("run"));
     clauses(&low).iter().any(|c| order(c, MENDS).is_some() || order(c, &["make", "get"]).is_some_and(works))

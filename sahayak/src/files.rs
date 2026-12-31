@@ -438,10 +438,11 @@ fn json(path: &Path) -> Option<Result<(), String>> {
     // Some programs allow comments in their settings.
     let comments = text.lines().any(|l| l.trim_start().starts_with("//") || l.trim_start().starts_with("/*"));
     let why = if e.is_eof() { format!("this is missing at its end: {}", unclosed(text)) } else { e.to_string() };
-    (!comments).then(|| Err(format!("not valid JSON: {why}")))
+    (!comments).then(|| Err(format!("{} {why}", &BROKEN[1][1..])))
 }
 
-pub const SYNTAX: &str = "[a syntax error in it:";
+/// How the note begins that a file can't be read by what it is for.
+pub const BROKEN: [&str; 2] = ["[a syntax error in it:", "[not valid JSON:"];
 
 /// Why the program that a file is for can't read it.
 pub fn broken(path: &Path) -> Option<String> {
@@ -461,7 +462,7 @@ pub fn broken(path: &Path) -> Option<String> {
         return None;
     }
     let lines: Vec<&str> = said.lines().filter(|l| !l.trim().is_empty() && !l.starts_with("Node.js")).collect();
-    Some(format!("{}\n{}", &SYNTAX[1..], lines[lines.len().saturating_sub(4)..].join("\n")))
+    Some(format!("{}\n{}", &BROKEN[0][1..], lines[lines.len().saturating_sub(4)..].join("\n")))
 }
 
 /// Prints a program with up to three brackets or colons put right, if Python can read it then.
@@ -496,9 +497,20 @@ for _ in range(4):
         sys.exit()
 "#;
 
-/// Puts wrong brackets and typed `\n` in a Python file right, which small models have trouble with, and
-/// says what it did.
+/// Puts right what small models have trouble with, and says what it did: wrong brackets and typed `\n`
+/// in a Python file, and the end of a JSON file.
 pub fn mend(path: &Path) -> Option<String> {
+    if path.extension()? == "json" {
+        let text = std::fs::read_to_string(path).ok()?;
+        let end = unclosed(&text);
+        let whole = format!("{text}{end}\n");
+        // Text that was cut short would stay so.
+        if end.is_empty() || end.contains('"') || serde_json::from_str::<serde_json::Value>(&whole).is_err() {
+            return None;
+        }
+        put(path, whole.as_bytes()).ok()?;
+        return Some(format!("[{end} was missing at its end and has been added, so now it is valid JSON]"));
+    }
     let python = crate::sys::which("python3").filter(|_| path.extension().is_some_and(|e| e == "py"))?;
     let text = std::fs::read_to_string(path).ok()?;
     let real = crate::repair::real_breaks(&text);
@@ -997,6 +1009,25 @@ mod tests {
             assert!(now == right && how.contains(said), "{now} {how}");
         }
         for text in ["a = 1 +\n", "a = 'b\n", "a = ((((((((1\n", "print \"Python 2\"\n", "a = 1)  # \u{e9}\nb = = 2\n"] {
+            assert_eq!(mended(text), (text.to_string(), String::new()));
+        }
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn puts_the_end_of_json_right() {
+        let d = dir();
+        let file = d.join("a.json");
+        let mended = |text: &str| {
+            std::fs::write(&file, text).unwrap();
+            let said = mend(&file).unwrap_or_default();
+            (std::fs::read_to_string(&file).unwrap(), said)
+        };
+        let (now, said) = mended("{\n  \"a\": [1, {\"b\": \"]\"}],\n  \"c\": [2\n");
+        assert_eq!(now, "{\n  \"a\": [1, {\"b\": \"]\"}],\n  \"c\": [2\n]}\n");
+        assert_eq!(said, "[]} was missing at its end and has been added, so now it is valid JSON]");
+        // Another mistake, a text that was cut short, or none.
+        for text in ["{\"a\": [1,", "{\"a\": 1, \"b\": \"c", "{\"a\":", "{\"a\": 1}}", "", "// why\n{\"a\": 1"] {
             assert_eq!(mended(text), (text.to_string(), String::new()));
         }
         std::fs::remove_dir_all(d).unwrap();

@@ -574,15 +574,15 @@ impl Agent {
                     return failed(e);
                 }
                 // A mistake that was there before is for the user to know, and maybe to keep.
-                let own_text = name == "write" || files::broken(&path).is_none();
+                let to_mend = name == "write" || verify::wants_repair(&self.last_request) || files::broken(&path).is_none();
                 let mut r = if name == "write" {
                     files::write(&path, &s("content"), &mut self.undo)
                 } else {
                     files::edit(&path, &s("old"), &s("new"), args["line"].as_u64(), &mut self.undo)
                 };
                 if let Ok(did) = &mut r
-                    && let Some(at) = did.find(files::SYNTAX)
-                    && own_text
+                    && let Some(at) = files::BROKEN.iter().find_map(|b| did.find(b))
+                    && to_mend
                     && !verify::wants_mistakes(&self.last_request)
                     && let Some(how) = files::mend(&path)
                 {

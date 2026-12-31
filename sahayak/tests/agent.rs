@@ -1010,19 +1010,26 @@ fn a_broken_file_is_not_finished() {
     on(async {
         let files = [("a.json", "{\n  \"tags\": [\"a\",],\n  \"debug\": false\n")];
         let edit = |old: &str, new: &str| call("edit", json!({"path": "a.json", "old": old, "new": new}));
-        let (first, second) = (edit("[\"a\",]", "[\"a\"]"), edit("false\n", "false\n}\n"));
-        let script = vec![first, say("I repaired a.json. It is valid now."), second, say("I repaired a.json.")];
+        let (comma, end) = (edit("[\"a\",]", "[\"a\"]"), edit("false\n", "false\n}\n"));
+        let script = vec![end, say("I repaired a.json. It is valid now."), comma.clone(), say("I repaired a.json.")];
         let w = World::new(Mode::Auto, 8192, script).await.with(&files);
         let t = w.agent().turn("Repair a.json without changing any value.").await.unwrap();
         assert!(clean(&t) && t.corrected && t.calls == 4, "{} {:?}", t.calls, t.problems);
         let told = w.msgs(2).last().unwrap().to_string();
-        assert!(told.contains("a.json: not valid JSON: this is missing at its end: }"), "{told}");
+        assert!(told.contains("a.json: not valid JSON: trailing comma at line 2"), "{told}");
+        // A small model overlooks the end that is missing.
+        let script = vec![comma, say("I repaired a.json.")];
+        let w = World::new(Mode::Auto, 8192, script).await.with(&files);
+        let t = w.agent().turn("a.json is not valid JSON. Repair it without changing any value.").await.unwrap();
+        assert!(clean(&t) && t.calls == 2 && w.last().contains("} was missing at its end"), "{:?}", t.problems);
+        let now = std::fs::read_to_string(w.dir.join("a.json")).unwrap();
+        assert_eq!(now, "{\n  \"tags\": [\"a\"],\n  \"debug\": false\n}\n");
         // It was broken before, and nobody asked for that.
         let script = vec![edit("false", "true"), say("I set debug to true in a.json.")];
         let w = World::new(Mode::Auto, 8192, script).await.with(&files);
         assert!(clean(&w.agent().turn("set debug to true in a.json").await.unwrap()));
         // It is said each time, and in the end to the user.
-        let script = vec![edit("[\"a\",]", "[\"a\"]"), say("I repaired a.json."), say("I repaired a.json.")];
+        let script = vec![edit("false\n", "false\n}\n"), say("I repaired a.json."), say("I repaired a.json.")];
         let w = World::new(Mode::Auto, 8192, script).await.with(&files);
         let t = w.agent().turn("Repair a.json").await.unwrap();
         assert!(matches!(t.problems[..], [Problem::Broken(_)]), "{:?}", t.problems);
