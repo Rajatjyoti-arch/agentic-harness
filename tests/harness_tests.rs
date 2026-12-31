@@ -4123,6 +4123,74 @@ async fn test_11e_the_lock_file_is_made_under_the_same_rules() {
 }
 
 #[tokio::test]
+async fn test_11e_limits_hold_inside_the_sandbox() {
+    let (workspace, policy, _) = broken_crate("11e_limits");
+    let program = r#"use std::io::Write;
+fn main() {
+    let limits = std::fs::read_to_string("/proc/self/limits").unwrap();
+    for name in ["Max address space", "Max file size", "Max cpu time"] {
+        let line = limits.lines().find(|l| l.starts_with(name)).unwrap();
+        println!("{}", line.split_whitespace().collect::<Vec<_>>().join(" "));
+    }
+    let can_have = |gib: usize| Vec::<u8>::new().try_reserve_exact(gib << 30).is_ok();
+    println!("1 GiB: {}, 5 GiB: {}", can_have(1), can_have(5));
+    let mut file = std::fs::File::create("/tmp/big").unwrap();
+    for _ in 0..64 {
+        file.write_all(&[1; 1 << 20]).unwrap();
+    }
+    println!("64 MiB written");
+    let _ = file.write_all(&[1]);
+    println!("and one byte more");
+}
+"#;
+    fs::write(workspace.join("src/bin/limits.rs"), program).unwrap();
+    let args = ["run", "--offline", "--bin", "limits"].map(String::from);
+    let call = policy.validate_command("cargo", &args).unwrap();
+    let runner = ScopedRunner::new(&workspace).with_bwrap(true);
+    let out = runner
+        .execute(&call, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        out.stdout.lines().collect::<Vec<_>>(),
+        [
+            "Max address space 4294967296 4294967296 bytes",
+            "Max file size 67108864 67108864 bytes",
+            "Max cpu time 60 61 seconds",
+            "1 GiB: true, 5 GiB: false",
+            "64 MiB written",
+        ],
+        "{out:?}"
+    );
+    assert_eq!(out.exit_code, Some(128 + libc::SIGXFSZ));
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[tokio::test]
+#[ignore = "takes a minute of CPU time"]
+async fn test_11e_endless_computing_is_ended() {
+    let (workspace, policy, _) = broken_crate("11e_cpu");
+    let program = r#"fn main() {
+    // Several threads use the time of the process up sooner.
+    let threads: Vec<_> = (0..4).map(|_| std::thread::spawn(|| loop {})).collect();
+    threads.into_iter().for_each(|t| t.join().unwrap());
+}
+"#;
+    fs::write(workspace.join("src/bin/busy.rs"), program).unwrap();
+    let args = ["run", "--offline", "--bin", "busy"].map(String::from);
+    let call = policy.validate_command("cargo", &args).unwrap();
+    let runner = ScopedRunner::new(&workspace)
+        .with_bwrap(true)
+        .with_timeout(Duration::from_secs(90));
+    let out = runner
+        .execute(&call, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(out.exit_code, Some(128 + libc::SIGXCPU), "{out:?}");
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[tokio::test]
 async fn test_11e_code_broken_after_the_verification_is_noticed() {
     let (workspace, policy, tools) = broken_crate("11e_broken_later");
     let spoil =

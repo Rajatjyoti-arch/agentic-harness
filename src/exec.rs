@@ -283,37 +283,26 @@ impl ScopedRunner {
                     return Err(std::io::Error::last_os_error());
                 }
 
-                // RLIMIT_CPU: Soft = 60s, Hard = 61s
-                let cpu_limit = libc::rlimit {
-                    rlim_cur: 60,
-                    rlim_max: 61,
+                // Without its limits a command must not start. A lower one that is there already stays.
+                let limit = |kind, soft: u64, hard: u64| {
+                    let mut now = libc::rlimit {
+                        rlim_cur: 0,
+                        rlim_max: 0,
+                    };
+                    if libc::getrlimit(kind, &mut now) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    now.rlim_max = now.rlim_max.min(hard);
+                    now.rlim_cur = now.rlim_cur.min(soft);
+                    if libc::setrlimit(kind, &now) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
                 };
-                if libc::setrlimit(libc::RLIMIT_CPU, &cpu_limit) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-
-                // RLIMIT_AS: Configurable virtual address space ceiling (default 4 GiB)
-                let as_limit = libc::rlimit {
-                    rlim_cur: rlimit_as,
-                    rlim_max: rlimit_as,
-                };
-                let _ = libc::setrlimit(libc::RLIMIT_AS, &as_limit);
-
-                // RLIMIT_FSIZE: 64 MB maximum generated file size
-                let fsize_limit = libc::rlimit {
-                    rlim_cur: 64 * 1024 * 1024,
-                    rlim_max: 64 * 1024 * 1024,
-                };
-                let _ = libc::setrlimit(libc::RLIMIT_FSIZE, &fsize_limit);
-
-                // RLIMIT_NPROC: Read inherited process limit and never increase it
-                let mut current_nproc = libc::rlimit {
-                    rlim_cur: 0,
-                    rlim_max: 0,
-                };
-                if libc::getrlimit(libc::RLIMIT_NPROC, &mut current_nproc) == 0 {
-                    let _ = libc::setrlimit(libc::RLIMIT_NPROC, &current_nproc);
-                }
+                // Seconds of computing, bytes of address space, bytes of a file.
+                limit(libc::RLIMIT_CPU, 60, 61)?;
+                limit(libc::RLIMIT_AS, rlimit_as, rlimit_as)?;
+                limit(libc::RLIMIT_FSIZE, 64 << 20, 64 << 20)?;
 
                 Ok(())
             });

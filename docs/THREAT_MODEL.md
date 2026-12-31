@@ -37,6 +37,11 @@ The goal of this security architecture is to provide **fail-closed, type-enforce
   - **Terminal Injection Prevention (`--new-session`):** Isolates the process in a new session, preventing `TIOCSTI` ioctl terminal injection into the host shell.
   - **Namespace Unsharing (`--unshare-all`):** Unshares mount, IPC, PID, network, UTS, and cgroup namespaces. Network access is disabled.
 
+- **Resource Limits (`setrlimit`):**
+  - Every process gets 4 GiB of address space (`RLIMIT_AS`, configurable) and can write files of up to 64 MiB (`RLIMIT_FSIZE`). Both are checked from inside of the sandbox: 5 GiB can't be reserved, and a byte too much ends the program with `SIGXFSZ` (tested by `test_11e_limits_hold_inside_the_sandbox`).
+  - Every process is ended after 60 seconds of computing (`RLIMIT_CPU`). That test takes a minute of CPU time, so it only runs with `cargo test --locked -- --ignored` (`test_11e_endless_computing_is_ended`).
+  - A command doesn't start if a limit can't be set. Lower limits that the harness itself was started with stay as they are.
+
 - **Verifier Multi-Summary Integrity & Baseline Derivation:**
   - Pristine baseline test suite captured before Turn 1 via `cargo test --offline --locked -- --list`.
   - Parses and aggregates across ALL libtest `test result:` summary lines.
@@ -59,10 +64,6 @@ The goal of this security architecture is to provide **fail-closed, type-enforce
 
 ## 3. Controls Implemented but Not Independently Verified
 
-- **`RLIMIT_CPU` Enforcement:**
-  Configured in `pre_exec` (soft 60s, hard 61s). While unit tests verify the `setrlimit` call succeeds, independent verification with an infinite CPU busy-loop workload under sandbox execution has not been conducted.
-- **`RLIMIT_FSIZE` Enforcement:**
-  Configured in `pre_exec` (64 MiB). Independent verification of a process attempting unbuffered write syscalls exceeding 64 MiB without hitting the tmpfs bound has not been isolated into a standalone test.
 - **Offline Lockfile Generation:**
   When `Cargo.lock` is absent or empty, `ScopedRunner::execute` first runs `cargo generate-lockfile --offline`. It goes through the same sandbox, limits, timeout and cancellation as every command, with `Cargo.lock` as the only writable file instead of `src/` (tested by `test_11e_the_lock_file_is_made_under_the_same_rules`). If that fails, its error is the result, and the command doesn't run. Tested on zero-dependency fixtures, but complex workspace inheritance or multi-member crates have not been exhaustively exercised.
 
@@ -72,6 +73,8 @@ The goal of this security architecture is to provide **fail-closed, type-enforce
 
 - **`RLIMIT_RSS` Not Enforced by Linux Kernel:**
   POSIX virtual address space (`RLIMIT_AS`) is bounded, but resident set size (RSS) limits are ignored by the Linux kernel. A true resident memory ceiling requires cgroup v2 `memory.max`, which is not implemented in this prototype.
+- **Limits Count per Process:**
+  A command that starts several processes can use each limit several times, and the number of processes is not limited. Only the timeout ends all of them together.
 - **Virtual Memory Ceiling Floor:**
   `cargo test` compiling zero-dependency fixtures requires at least 2 GiB virtual address space (1.5 GiB with `-C link-arg=-Wl,--threads=1`). At 1 GiB or below, the linker/rustc aborts with out-of-memory errors. Complex dependencies or procedural macros require higher limits.
 - **Ollama Works On for a Moment After a Cancel:**
