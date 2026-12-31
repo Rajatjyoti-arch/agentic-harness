@@ -338,7 +338,8 @@ fn speaks_of_tests(part: &str) -> bool {
     raw.iter().enumerate().any(|(i, w)| match bare(w) {
         "tests" => true,
         "test" => w.ends_with(|c: char| ".,;:!?)".contains(c)) || raw.get(i + 1).is_none_or(|n| AFTER_TEST.contains(&bare(n))),
-        name => name.starts_with("test_") && !name.contains('.'),
+        name if scan::is_file(name) => name.contains("test") && raw.get(i + 1).is_some_and(|n| bare(n) == "pass"),
+        name => name.starts_with("test_"),
     })
 }
 
@@ -351,10 +352,32 @@ pub fn wants_tests(request: &str) -> bool {
     let has = |words: &[&str], list: &[&str]| words.iter().any(|w| list.contains(w));
     let mending = orders(MENDS);
     let working = orders(MAKING) || orders(CHANGING);
+    let told = ["if", "whether", "when", "which", "who", "what", "how", "say", "says", "section", "comment", "sentence"];
+    // "Fix a.py. The tests run with pytest": there is no other reason to say so. But "add a hook. It runs
+    // pytest" and "I run them with pytest every night" only tell.
+    let texts = ["readme", "readme.md", "docs", "documentation", "workflow", "hook", "pipeline", "makefile", "ci"];
+    let named = |p: &str| {
+        let Some(at) = RUNNERS.iter().filter(|r| whole(p, r)).filter_map(|r| p.find(r)).min() else { return false };
+        let (before, after) = (words(&p[..at]), words(&p[at..]));
+        let tests = ["test", "tests", "check", "verify", "try"];
+        order(p, MAKING).or(order(p, CHANGING)).is_none()
+            && !p.contains('?')
+            && !has(&before, &told)
+            && !has(
+                &before,
+                &["that", "i", "we", "it", "they"][..if before.contains(&"with") || before.contains(&"using") { 3 } else { 5 }],
+            )
+            && (has(&before, &tests)
+                || before.first().is_some_and(|w| ["run", "rerun"].contains(w))
+                || has(&after, &["must", "should", "check", "verify"])
+                || after.windows(2).any(|w| w == ["the", "tests"]))
+    };
+    let named = working && !has(&words(&low), &texts) && parts.iter().any(|p| named(p));
     let meant = parts.iter().any(|p| {
         let words = words(p);
-        if !speaks_of_tests(p) {
-            return mending && has(&words, FAILS) && RUNNERS.iter().any(|r| whole(p, r));
+        let runs = RUNNERS.iter().any(|r| whole(p, r));
+        if !speaks_of_tests(p) && !(runs && has(&words, &["passes", "succeeds"])) {
+            return mending && has(&words, FAILS) && runs;
         }
         // "The badge is shown if they pass" and "a list of tests that pass" set no aim.
         let aim = words.iter().position(|w| ["pass", "passes", "passing", "succeed", "succeeds", "green"].contains(w));
@@ -362,7 +385,6 @@ pub fn wants_tests(request: &str) -> bool {
             let before = &words[..i];
             let gets = before.iter().position(|w| ["make", "get", "until", "till"].contains(w));
             let gets = gets.is_some_and(|g| !has(&before[g..], &["of", "that", "list", "table"]));
-            let told = ["if", "whether", "when", "which", "who", "what", "how", "say", "says", "section", "comment", "sentence"];
             !has(before, &told)
                 && (gets || working && has(before, &["so", "sure", "check", "ensure", "still", "must", "should", "have", "to"]))
         });
@@ -375,7 +397,7 @@ pub fn wants_tests(request: &str) -> bool {
         };
         aimed || object(p) || mending && has(&words, FAILS)
     });
-    meant
+    (meant || named)
         && !forbids(&low, &["fix", "change", "edit", "modify", "touch"], |o| {
             has(o, &["anything", "nothing", "code", "something"])
         })
@@ -495,7 +517,7 @@ fn named_command(line: &str, at: usize, runner: &str) -> Option<String> {
         option = arg.starts_with('-') && !arg.contains('=') && arg.len() > 1;
     }
     let (lead, command) = (line[word_before(start)..start].trim().to_lowercase(), line[start..end].trim_end());
-    let led = lead.is_empty() || lead.ends_with(['(', ':', '$']) || LEADS.contains(&bare(&lead));
+    let led = lead.is_empty() || lead.ends_with(['(', ':', '$', '.', ';', '!']) || LEADS.contains(&bare(&lead));
     // "Fix a.py to make test cases pass", and "go test it".
     let prose = ["pass", "case", "cases", "suite", "it", "them", "the", "a", "this", "that", "if", "whether", "green"];
     // "Pytest is not installed, use ..."
@@ -544,8 +566,16 @@ pub fn untested(proofs: &[Proof], any: bool) -> bool {
     proofs.iter().rposition(|p| p.ok && !p.looks && !tried(p)) > proofs.iter().rposition(tried)
 }
 
+/// The words of a text in lower case. A file name such as `say.py` is one, or it would be an order.
 fn words(low: &str) -> Vec<&str> {
-    low.split(|c: char| !(c.is_alphanumeric() || c == '\'')).filter(|w| !w.is_empty()).collect()
+    let mut all = Vec::new();
+    for w in low.split_whitespace() {
+        match bare(w) {
+            file if scan::is_file(file) => all.push(file),
+            _ => all.extend(w.split(|c: char| !(c.is_alphanumeric() || c == '\'')).filter(|w| !w.is_empty())),
+        }
+    }
+    all
 }
 
 /// A request in lower case, without the "can you please" in front.
@@ -1700,6 +1730,17 @@ mod tests {
             ("Make the tests pass, run them with `docker compose run app pytest`", "docker compose run app pytest"),
             ("Fix a.py so that the tests pass:\n\n    PYTHONPATH=src python3 -m unittest", "PYTHONPATH=src python3 -m unittest"),
             ("Fix the failing test. pytest is not installed, use python3 -m unittest", "python3 -m unittest"),
+            ("Fix say.py. The tests run with pytest say_test.py", "pytest say_test.py"),
+            ("Fix a.py, the tests run with: pytest a_test.py", "pytest a_test.py"),
+            ("Fix a.py. Run the tests with pytest a_test.py.", "pytest a_test.py"),
+            ("Fix a.py so that pytest a_test.py passes", "pytest a_test.py"),
+            ("Finish a.py. Tests: python3 -m unittest a_test", "python3 -m unittest a_test"),
+            ("Finish a.py. python3 -m unittest a_test must pass", "python3 -m unittest a_test"),
+            ("Finish a.py. The tests are in a_test.py, run them with python3 -m unittest a_test", "python3 -m unittest a_test"),
+            ("Implement a.py. You can test it with python3 -m unittest a_test", "python3 -m unittest a_test"),
+            ("Write a.py. Use cargo test to check it.", "cargo test"),
+            ("Add a function to a.js. npm test runs the tests.", "npm test"),
+            ("Make a_test.py pass (python3 -m unittest a_test)", "python3 -m unittest a_test"),
         ] {
             assert_eq!(test_command(request).as_deref(), Some(command), "{request}");
             assert!(is_test(command, Some(command)), "{command}");
@@ -1712,6 +1753,13 @@ mod tests {
             "Make the tests pass. Don't run npm test, it takes an hour.",
             "Fix a.py to make test cases pass",
             "Fix it and go test it until it passes",
+            "Explain a.py. The tests run with pytest a_test.py",
+            "Write docs that say the tests run with pytest a_test.py",
+            "Add a section to README.md. The tests run with pytest a_test.py",
+            "Create a hook for git. It runs cargo test before each commit.",
+            "Change the port to 8080. I run the tests with pytest every night.",
+            "Write a script that runs the tests with pytest",
+            "Fix a.py. Do the tests run with pytest?",
         ];
         for none in others {
             assert_eq!(test_command(none), None, "{none}");

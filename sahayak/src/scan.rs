@@ -51,6 +51,11 @@ const EXTS: &[&str] = &[
     "ico",
 ];
 
+/// Whether a word is the name of a file, as far as its ending tells.
+pub fn is_file(word: &str) -> bool {
+    word.rsplit_once('.').is_some_and(|(name, ext)| !name.is_empty() && EXTS.contains(&ext))
+}
+
 const TLDS: &[&str] = &[
     "com", "org", "net", "in", "io", "dev", "ai", "gov", "edu", "local", "lan", "htb", "thm", "co", "uk", "us", "de", "fr",
     "info", "me", "app", "xyz", "nic", "internal", "home",

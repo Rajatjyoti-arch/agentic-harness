@@ -180,7 +180,8 @@ plain code. It only understands what is plain: overlooking an exception costs le
 - `.git` comes back too, unless the request names it.
 
 **What has to work.** If the request wants tests to pass and names their command, it runs by itself after the
-last call of a reply that changed something. The same goes for a command that the user says fails ("`python3
+last call of a reply that changed something. "Fix a.py. The tests run with pytest" is enough: nobody says so
+without wanting it. The same goes for a command that the user says fails ("`python3
 sum.py a.txt` gives an error, fix it"). That one also runs before anything else, so that the model sees the
 error, and for 30 seconds at most, because a server that works never ends. Neither runs if that would need a
 question or if the user doesn't want it, and no more after a run of over 20 seconds. A command that is only
