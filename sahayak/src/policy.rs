@@ -162,6 +162,24 @@ pub fn searched(cmd: &str) -> Option<String> {
     parts(cmd).into_iter().find_map(after)
 }
 
+/// `ls x | grep name` finds no more than `ls x/*name*` does. Gives that pattern.
+pub fn as_pattern(parts: &[Vec<String>]) -> Option<String> {
+    let [ls, grep] = parts else { return None };
+    let split = |p: &[String]| p[1..].iter().cloned().partition::<Vec<String>, _>(|w| w.starts_with('-'));
+    let ((shows, folders), (how, text)) = (split(ls), split(grep));
+    let ([] | [_], [text]) = (&folders[..], &text[..]) else { return None };
+    let name = text.trim_start_matches('^').trim_end_matches('$').replace("\\.", ".");
+    let plain = |c: char| c.is_alphanumeric() || "_-.".contains(c);
+    // Each line of `ls -l` begins with something else.
+    let other = shows.iter().any(|w| w.contains(['R', 'd']) || w.contains('l') && text.starts_with('^'));
+    if ls[0] != "ls" || grep[0] != "grep" || other || !how.is_empty() || name.is_empty() || !name.chars().all(plain) {
+        return None;
+    }
+    let folder = folders.first().map_or(String::new(), |f| format!("{}/", f.trim_end_matches('/')));
+    let star = |there: bool| if there { "" } else { "*" };
+    Some(format!("{folder}{}{name}{}", star(text.starts_with('^')), star(text.ends_with('$'))))
+}
+
 /// The same command with the names in brackets, if what `find` shall do with them belongs only to the
 /// last one: `find . -name '*.o' -o -name core -delete`.
 pub fn in_brackets(cmd: &str) -> Option<String> {
@@ -1209,6 +1227,20 @@ mod tests {
     #[test]
     fn searches_can_ignore_case_and_leave_themselves_out() {
         assert_eq!(ignoring_case("cat a | grep Error").as_deref(), Some("cat a | grep -i Error"));
+        for (command, pattern) in [
+            ("ls | grep foo", Some("*foo*")),
+            ("ls -la /a/b/ | grep 'foo\\.txt$'", Some("/a/b/*foo.txt")),
+            ("ls / | grep ^foo", Some("/foo*")),
+            ("ls -l a | grep ^d", None),
+            ("ls a b | grep foo", None),
+            ("ls -R a | grep foo", None),
+            ("ls | grep -v foo", None),
+            ("ls | grep 'fo*'", None),
+            ("ps | grep foo", None),
+            ("ls | grep foo | wc -l", None),
+        ] {
+            assert_eq!(as_pattern(&parts(command)).as_deref(), pattern, "{command}");
+        }
         assert_eq!(
             ignoring_case("find . -name '*.i' -exec grep x {} +").as_deref(),
             Some("find . -name '*.i' -exec grep -i x {} +")

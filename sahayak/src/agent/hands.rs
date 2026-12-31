@@ -1102,8 +1102,11 @@ impl Agent {
 
     /// What there is in subfolders that a command doesn't see.
     fn left_out(&self, command: &str) -> Option<String> {
-        let at = policy::works_in(&self.cwd, command);
-        policy::parts(command).iter().find_map(|words| files::left_out(&at, words))
+        let (at, parts) = (policy::works_in(&self.cwd, command), policy::parts(command));
+        if let Some(pattern) = policy::as_pattern(&parts) {
+            return files::left_out(&at, &["ls".into(), pattern]);
+        }
+        parts.iter().find_map(|words| files::left_out(&at, words))
     }
 
     /// Runs something that only looks, to explain what another command didn't show.

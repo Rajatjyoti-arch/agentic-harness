@@ -927,6 +927,7 @@ fn explains_what_a_result_does_not_show() {
             ("for f in *.log; do echo \"$(wc -l < $f)\"; done", "[*.log leaves out 1 more with such a name: sub/b.log]"),
             ("find . -name 'foo??' | xargs ls | wc -l", "found nothing. Then xargs runs its command once without a name"),
             ("grep error a.log", "[grep minds capital letters. With -i it also finds: Error: disk]"),
+            ("ls -a | grep log", "a.log\n[*log* leaves out 1 more with such a name: sub/b.log]"),
         ] {
             let w = World::new(Mode::Auto, 8192, vec![run(command), say("Done.")]).await.with(&files);
             w.agent().turn("look at the logs").await.unwrap();
