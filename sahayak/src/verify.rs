@@ -36,6 +36,8 @@ pub struct Proof {
 
 /// How a result starts if the user refused the call. They need not be told that it wasn't done.
 pub const SAID_NO: &str = "The user said no";
+/// This one too, if a file was to be changed because of a mere question.
+pub const ONLY_ASKED: &str = "not done: the user has only asked a question";
 /// What the result of a command says that could have changed something.
 pub const NO_CHANGE: &str = "(no output, and no file here has changed)";
 
@@ -626,6 +628,26 @@ fn wants_change(request: &str) -> Option<String> {
     let what = sentences(request).into_iter().find_map(|s| order(s, REPAIRS)).filter(|_| !hold(request))?;
     let as_said = request.to_lowercase().find(&what).and_then(|at| request.get(at..at + what.len()));
     Some(one_line(as_said.unwrap_or(&what), 200))
+}
+
+fn changing(words: &[&str]) -> bool {
+    words.iter().any(|w| CHANGES.contains(w) || REPAIRS.contains(w))
+}
+
+/// Whether a request is a question that wants no change: "is there anything wrong with a.yaml?"
+/// "Can you look into it?" may want one.
+pub fn only_asks(request: &str) -> bool {
+    let low = request.trim().to_lowercase().replace('’', "'");
+    let orders =
+        ["can you", "could you", "would you", "will you", "do you mind", "what about", "how about", "why not", "why don't"];
+    low.ends_with('?') && !changing(&words(&low)) && !orders.iter().any(|o| low.contains(o))
+}
+
+/// Whether the answer announces a change that nobody has ordered. Who asks what is wrong with a file
+/// doesn't want it changed yet.
+pub fn only_offers(request: &str, answer: &str) -> bool {
+    let changes = |s: &str| changing(&words(&s.to_lowercase()));
+    request.trim_end().ends_with('?') && !changes(request) && announces(&split_code(answer).0).is_some_and(|s| changes(&s))
 }
 
 /// Whether a request can only be answered by doing or looking at something.
@@ -1346,12 +1368,9 @@ pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) ->
     let about_date = asked_for.iter().any(|w| ["date", "day", "today", "month", "year"].contains(w));
     // The 12 of today's date, or of a folder called "unit-12", shows no number.
     let no_number = |l: &str| l.starts_with("folder: ") || l.starts_with("date: ") && !about_date;
-    let changing = |words: &[&str]| words.iter().any(|w| CHANGES.contains(w) || REPAIRS.contains(w));
-    // Who only asks what is wrong with a file doesn't want it changed yet.
-    let asks = request.trim_end().ends_with('?') && !changing(&asked_for);
     // "I will come tomorrow" can be a translation, or a sentence of a letter.
     let work = !proofs.is_empty() || needs_action(request);
-    if let Some(s) = announces(&prose).filter(|s| work && !(asks && changing(&words(&s.to_lowercase())))) {
+    if let Some(s) = announces(&prose).filter(|_| work && !only_offers(request, answer)) {
         return vec![Problem::OnlyAnnounced(s)];
     }
     let counting = asks_how_many(request);
@@ -1446,7 +1465,8 @@ pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) ->
         let open = proofs.iter().rposition(|p| !p.ok && !p.looks).filter(|i| proud && proofs[i + 1..].iter().all(|p| p.looks));
         let last_ok = proofs.iter().rev().find(|p| p.ok);
         let failed = proofs.last().filter(|p| !p.ok).or(open.map(|i| &proofs[i]));
-        if let Some(p) = failed.filter(|p| !p.out.starts_with(SAID_NO) && !(p.ran && !problems.is_empty())) {
+        let refused = |p: &Proof| [SAID_NO, ONLY_ASKED].iter().any(|w| p.out.starts_with(w));
+        if let Some(p) = failed.filter(|p| !refused(p) && !(p.ran && !problems.is_empty())) {
             // Who asks for what is missing hides nothing.
             let asks =
                 low_prose.contains("please tell me") || low_prose.contains("please run") || answer.trim_end().ends_with('?');
@@ -1721,7 +1741,16 @@ mod tests {
         let a = "Line 3 is indented by one more space. I'll fix this by editing the file.";
         let of = |request: &str| check(request, a, &[looked("config.yaml", "a:\n  b: 1\n   c: 2")], "");
         assert_eq!(of("Is there anything wrong with config.yaml?"), vec![]);
+        assert!(only_offers("Is there anything wrong with config.yaml?", a) && !only_offers("Can you fix config.yaml?", a));
         assert!(matches!(of("Can you fix config.yaml?")[..], [Problem::OnlyAnnounced(_)]));
+        for q in ["Is there anything wrong with config.yaml?", "The server doesn't start. Why?", "What does a.py do?"] {
+            assert!(only_asks(q), "{q}");
+        }
+        for q in
+            ["Can you look into it?", "Could a.py be faster? Change it", "Why don't you sort it?", "Fix a.py, ok?", "Sort it"]
+        {
+            assert!(!only_asks(q), "{q}");
+        }
         assert_eq!(check("Translate to English: Ich werde morgen kommen", "I will come tomorrow.", &[], ""), vec![]);
     }
 

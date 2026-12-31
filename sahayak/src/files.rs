@@ -183,6 +183,11 @@ impl Undo {
         self.log.len()
     }
 
+    /// Whether this file was changed in the conversation.
+    pub fn has(&self, path: &Path) -> bool {
+        self.log.iter().flatten().any(|(p, _)| p == path)
+    }
+
     fn keep(&mut self, path: &Path) -> Result<(), String> {
         // Behind a link, it is the file it points to that changes.
         let real = real(path).unwrap_or_else(|| path.to_path_buf());

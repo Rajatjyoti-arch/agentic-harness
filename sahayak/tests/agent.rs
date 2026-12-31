@@ -1005,6 +1005,26 @@ fn only_does_what_the_user_wants() {
         let w = World::new(Mode::Auto, 8192, script).await.with(&[("old.txt", "x"), ("new.txt", "")]);
         let t = w.agent().turn("find the files here whose names begin with old").await.unwrap();
         assert!(clean(&t) && t.calls == 2 && w.dir.join("old.txt").exists(), "{} {:?}", t.calls, t.problems);
+        // A question is no order, but what was changed before may go on changing.
+        let edit = |old: &str, new: &str| call("edit", json!({"path": "c.yaml", "old": old, "new": new}));
+        let script = vec![
+            edit("   b", "  b"),
+            say("Line 3 has one space too many before b."),
+            edit("   b", "  b"),
+            say("I fixed line 3."),
+            edit("b: 2", "b: 3"),
+            say("It does now."),
+        ];
+        let w = World::new(Mode::Auto, 8192, script).await.with(&[("c.yaml", "x:\n  a: 1\n   b: 2\n")]);
+        let (mut a, now) = (w.agent(), || std::fs::read_to_string(w.dir.join("c.yaml")).unwrap());
+        for (request, after) in [
+            ("Is there anything wrong with c.yaml?", "x:\n  a: 1\n   b: 2\n"),
+            ("Fix it.", "x:\n  a: 1\n  b: 2\n"),
+            ("Does it work now?", "x:\n  a: 1\n  b: 3\n"),
+        ] {
+            let t = a.turn(request).await.unwrap();
+            assert!(clean(&t) && t.calls == 2 && now() == after, "{request} {} {:?}", t.calls, t.problems);
+        }
         // Nobody says that it fails.
         let nightly = [("nightly.py", "# Clears teh list.\nopen('ran', 'w')\n")];
         let edit = call("edit", json!({"path": "nightly.py", "old": "teh", "new": "the"}));

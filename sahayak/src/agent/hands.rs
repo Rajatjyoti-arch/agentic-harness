@@ -8,7 +8,7 @@ use crate::receipts::hide_secrets;
 use crate::spare::covers;
 use crate::text::{bare, one_line, page, shell_word};
 use crate::ui::Answer;
-use crate::verify::{CALCULATE, DOUBLES, NO_CHANGE, SAID_NO};
+use crate::verify::{CALCULATE, DOUBLES, NO_CHANGE, ONLY_ASKED, SAID_NO};
 use crate::{cheatsheet, files, repair, scan, web};
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -569,9 +569,13 @@ impl Agent {
                         return failed(format!("another agent already wrote {}. Use a different file.", path.display()));
                     }
                 }
-                let real = files::real(&path).unwrap_or_else(|| path.clone());
-                if !own && path.exists() && !self.spared.hit(&self.cwd, &[path.clone(), real]).is_empty() {
+                let names = [path.clone(), files::real(&path).unwrap_or_else(|| path.clone())];
+                if !own && path.exists() && !self.spared.hit(&self.cwd, &names).is_empty() {
                     return failed(format!("not done: the user wants {} left alone", path.display()));
+                }
+                // "Does it work now?" may lead to more changes of what was changed before.
+                if !own && path.exists() && verify::only_asks(&self.last_request) && !self.undo.has(&names[1]) {
+                    return failed(format!("{ONLY_ASKED}. Answer it, and say what you would change."));
                 }
                 let may = self.rule(false, |r| if own { r.change_here() } else { r.change_file(&path) });
                 if let Err(e) = self.allowed(may, detail).await {

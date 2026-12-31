@@ -122,7 +122,7 @@ fn pattern(request: &str) -> Option<(String, Vec<(Kind, String)>)> {
 fn trouble(tool: &str, out: &str) -> Option<String> {
     let last = out.lines().rev().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('['))?;
     // Only what was tried can fail. The rest is about permissions.
-    let tried = !["Not run", "Not allowed", crate::verify::SAID_NO].iter().any(|w| out.starts_with(w));
+    let tried = !["Not run", "Not allowed", "not done: ", crate::verify::SAID_NO].iter().any(|w| out.starts_with(w));
     tried.then(|| format!("{tool}: {}", shape(crate::text::head(last, 300)).0))
 }
 
