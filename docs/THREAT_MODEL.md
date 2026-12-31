@@ -83,6 +83,8 @@ The goal of this security architecture is to provide **fail-closed, type-enforce
   The agent loop ends at once, and Ollama stops when it notices that the connection is closed. Measured with Ollama 0.40.26 on four CPU cores: within one second while it was generating, and after five seconds while it was reading a long prompt, because it finishes the current batch first. Other versions and other providers have not been measured.
 - **Offline Compilation Restriction:**
   Network unsharing forbids network access. Crates with external dependencies not present in a pre-populated vendoring directory or local cache cannot compile.
+- **Rust Has to Be Installed for the Whole System:**
+  The sandbox hides the home folder, and with it a toolchain that rustup has put there. No command finds `cargo` then.
 - **Workspace-Local Path Dependencies Only:**
   Path dependencies resolving outside `<workspace>` fail because external host filesystems are unmounted.
 
