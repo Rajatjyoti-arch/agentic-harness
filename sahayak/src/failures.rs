@@ -25,11 +25,11 @@ pub fn digest(out: &str, cwd: &Path) -> Option<String> {
             own.extend(frame(l).filter(|(p, _)| crate::files::inside(cwd, p)));
         }
         let mut error = one_line(lines.next().unwrap_or(""), 400);
-        error.push_str(&kinds(&error).unwrap_or_default());
         let notes: Vec<&str> = std::iter::from_fn(|| lines.next_if(|l| !l.starts_with("====") && *l != TRACE)).collect();
-        error.push_str(&difference(&notes).unwrap_or_default());
         let (Some((test, line)), Some((last, at))) = (own.first(), own.last()) else { continue };
         let mut text = body(test, *line);
+        error.push_str(&remark(&error, &text).unwrap_or_default());
+        error.push_str(&difference(&notes).unwrap_or_default());
         if last != test
             && let Ok(program) = std::fs::read_to_string(last)
         {
@@ -62,9 +62,22 @@ pub fn digest(out: &str, cwd: &Path) -> Option<String> {
     Some(format!("{same}{} of {ran} failed.", all.len()))
 }
 
-/// Small models overlook that 'A' and ['A'] are not the same kind of thing, and don't know what to
-/// make of 9.79 instead of 9.78.
-fn kinds(error: &str) -> Option<String> {
+/// What a person sees at once and a small model doesn't: that 'A' and ['A'] are not the same kind of
+/// thing, that only blanks differ, that the test calls it in another way.
+fn remark(error: &str, test: &str) -> Option<String> {
+    if error.contains("positional argument") || error.contains("got multiple values for") {
+        if test.contains("(*") {
+            return Some(" (the * passes each item by itself, so it has to take any number of them, as in def f(*items))".into());
+        }
+        let name = error.split_once("missing 1 ")?.1.split('\'').nth(1)?;
+        return Some(format!(" (the test calls it without {name}, so {name} needs a default value, such as {name}=None)"));
+    }
+    if error.starts_with("UnboundLocalError") {
+        return Some(" (no line that ran before this one has given it a value)".into());
+    }
+    if error.contains(r"bad escape \p") {
+        return Some(r" (Python has no \p{...}. [^\w\s] is anything but letters, digits, _ and blanks)".into());
+    }
     let kind = |s: &str| match s.chars().next()? {
         '\'' | '"' => Some("a string"),
         '[' => Some("a list"),
@@ -80,8 +93,18 @@ fn kinds(error: &str) -> Option<String> {
     if numbers.is_some_and(|(a, b)| (a - b).abs() < b.abs() / 100.0) && a.contains('.') {
         return Some(" (nearly right: maybe something is rounded too early, before the last step)".into());
     }
+    let solid = |s: &str| s.replace(r"\n", "").replace(' ', "");
+    if a.starts_with(['\'', '"']) && a != b && solid(a) == solid(b) {
+        let lines = |s: &str| s.trim_matches(['\'', '"']).split(r"\n").map(|l| l.trim_end().to_string()).collect::<Vec<_>>();
+        let (with, without) = if a.len() > b.len() { ("first", "second") } else { ("second", "first") };
+        return Some(match lines(a) == lines(b) {
+            true => format!(" (only this differs: the {with} has blanks at the end of lines that the {without} doesn't have)"),
+            false => " (only blanks and line breaks differ)".into(),
+        });
+    }
     let (a, b) = (kind(a)?, kind(b)?);
-    (a != b).then(|| format!(" (one is {a}, the other {b})"))
+    let why = if a == "None" { ". A function that ends without return gives None" } else { "" };
+    (a != b).then(|| format!(" (one is {a}, the other {b}{why})"))
 }
 
 /// Python's notes about two lists that differ, in one line. In two long lists small models don't see
@@ -163,8 +186,26 @@ mod tests {
         let said = digest(&out, &dir).unwrap();
         assert!(said.contains("KeyError: 'x'") && !said.contains("ValueError") && said.ends_with("1 of 2 failed."), "{said}");
         assert_eq!(digest("test result: FAILED. 1 passed; 1 failed", &dir), None);
-        assert_eq!(kinds("AssertionError: 'A' != ['A']").as_deref(), Some(" (one is a string, the other a list)"));
-        assert_eq!(kinds("AssertionError: None != 3").as_deref(), Some(" (one is None, the other a number)"));
+        let says = |error: &str, test: &str, what: &str| {
+            let said = remark(error, test).unwrap_or_default();
+            assert!(if what.is_empty() { said.is_empty() } else { said.contains(what) }, "{error}: {said}");
+        };
+        says("AssertionError: 'A' != ['A']", "", "(one is a string, the other a list)");
+        says("AssertionError: None != 3", "", "(one is None, the other a number. A function that ends without return");
+        says("AssertionError: 'one hundredten' != 'one hundred ten'", "", "(only blanks and line breaks differ)");
+        says(r"AssertionError: 'a \nb. ' != 'a\nb.'", "", "the first has blanks at the end of lines that the second doesn't");
+        says(r"AssertionError: ' a\nb' != ' a \nb'", "", "the second has blanks at the end of lines");
+        says("AssertionError: 'a' != 'b'", "", "");
+        let missing = "TypeError: Garden.__init__() missing 1 required positional argument: 'students'";
+        says(missing, "    garden = Garden(\"RC\")\n", "needs a default value, such as students=None");
+        says(missing, "    garden = Garden(*rows)\n", "any number of them");
+        says("TypeError: f() takes 1 positional argument but 2 were given", "    f(1, 2)\n", "");
+        says("TypeError: f() got multiple values for argument 'q'", "    f(*a, q=1)\n", "any number of them");
+        says(
+            "UnboundLocalError: cannot access local variable 'a' where it is not associated with a value",
+            "",
+            "no line that ran",
+        );
         let notes = [
             "",
             "Second list contains 2 additional elements.",
@@ -178,9 +219,10 @@ mod tests {
         let notes = ["", "First differing element 1:", "'B'", "'B B'", "", "First list contains 1 additional elements."];
         assert_eq!(difference(&notes).as_deref(), Some(" (the first difference is at index 1: 'B' and 'B B')"));
         assert_eq!(difference(&["", "- abc", "+ abd"]), None);
-        assert!(kinds("AssertionError: 9.79 != 9.78").unwrap().starts_with(" (nearly right"));
-        assert_eq!((kinds("AssertionError: 1.5 != 9.78"), kinds("AssertionError: 1000 != 1001")), (None, None));
-        assert_eq!((kinds("AssertionError: 1 != 2"), kinds("AssertionError: ValueError not raised")), (None, None));
+        says("AssertionError: 9.79 != 9.78", "", "(nearly right");
+        for plain in ["1.5 != 9.78", "1000 != 1001", "1 != 2", "ValueError not raised"] {
+            says(&format!("AssertionError: {plain}"), "", "");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

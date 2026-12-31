@@ -439,6 +439,11 @@ impl Agent {
         {
             args["content"] = lines.into();
         }
+        if def.name == "run"
+            && let Some(command) = args["command"].as_str().and_then(repair::end_of_exec)
+        {
+            args["command"] = command.into();
+        }
         // The user, or a result, may speak of the other folder.
         let known = |name: &str| self.msgs.iter().any(|m| !matches!(m, Msg::Assistant { .. }) && m.text().contains(name));
         if let Some(path) = args["path"].as_str().and_then(|p| repair::mistyped(&self.cwd, p, known)) {

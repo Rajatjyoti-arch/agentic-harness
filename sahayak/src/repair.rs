@@ -337,6 +337,11 @@ fn convert(v: &mut Value, want: &str) {
     }
 }
 
+/// `find -exec` ends with `\;`. In `\ ;` a blank has slipped in, and that can't mean anything else.
+pub fn end_of_exec(command: &str) -> Option<String> {
+    (command.contains("-exec") && command.contains(r"\ ;")).then(|| command.replace(r"\ ;", r"\;"))
+}
+
 /// Mends a file whose line breaks were escaped twice, so that it arrived as one line with `\n` in it.
 pub fn real_lines(text: &str) -> Option<String> {
     // A single one may as well be a folder.
@@ -700,7 +705,9 @@ y = z
     }
 
     #[test]
-    fn line_breaks_that_were_escaped_twice() {
+    fn blanks_and_line_breaks_that_slipped_in() {
+        assert_eq!(end_of_exec(r"find . -exec wc -l {} \ ; | sort").unwrap(), r"find . -exec wc -l {} \; | sort");
+        assert_eq!(end_of_exec(r"find . -exec wc -l {} \;").or(end_of_exec(r"ls my\ ;ls")), None);
         let wrote = r#"def f(x):\n    # don't\n    print("a\nb", 'c')\n\treturn x\n"#;
         assert!(has_typed_breaks("a\\nb") && has_typed_breaks("one\ntwo\\nthree") && !has_typed_breaks("print(\"a\\nb\")"));
         assert_eq!(real_lines(wrote).unwrap(), "def f(x):\n    # don't\n    print(\"a\\nb\", 'c')\n\treturn x\n");

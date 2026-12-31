@@ -132,12 +132,11 @@ Each of these answers a failure that was seen with a 4B model:
   writes them inside of JSON, where they look like the end of a text: `split(",")` comes back as `split("|")`. If
   the line is otherwise as it was, it is put right. Next to the right line, one like it is new and stays.
 - A file that arrives as one long line with `\n` in it gets its line breaks, and so does a Python file with some of
-  each. That happened in one of twelve files. A file with a syntax error
+  each. That was wrong in 25 of 705 files that a 4B model wrote for the exercises. A file with a syntax error
   (Python, JSON, shell, JavaScript) is saved, but the result says where the error is. If functions that
   were in it are gone, they are named.
-- One in ten Python files that a 4B model wrote for the exercises could not be read. If it isn't the line breaks, it
-  is mostly a bracket: one too many, none at the end, or the wrong kind. It often makes the same slip again when it is asked to
-  correct it. Python says which one it is, so up to three of them (or a missing `:`) are put right at once if the
+- Another 48 of these files could not be read, mostly because of a bracket: one too many, none at the end, or the
+  wrong kind. The model often makes the same slip again when it is asked to correct it. Python says which one it is, so up to three of them (or a missing `:`) are put right at once if the
   whole file can be read then. The result says which lines had them. A mistake that was there before an `edit` stays,
   and so does one that the user has asked for.
 - A file that is only shown in the answer, although the user named it and wants it made or changed, is
@@ -145,8 +144,10 @@ Each of these answers a failure that was seen with a 4B model:
   and guesses. Not if the user wants to see it first, or if the new version lacks something: a name that
   the file defines now, the end of a text, or anything behind "the rest stays the same".
 - Failed Python tests: the code of the first three and what went wrong, instead of a hundred lines of
-  frames. "The same failures as before" if a change made no difference, and "one is a string, the other
-  a list" if that is the cause.
+  frames. "The same failures as before" if a change made no difference. What a person sees at once is said,
+  because the same error stayed after the next try in 110 of 206 cases where two texts differed, and in all 21 with
+  a missing argument: one is a string, the other a list; only blanks differ, and where; the test calls it without
+  that argument, so it needs a default value; a function without `return` gives None.
 - A text to replace that occurs more than once: a whole word wins over a part of one, otherwise the
   lines are listed, and the model is told to give the whole line.
 - A missing file: names that are close are listed. A text that isn't in a file: the closest line.
@@ -159,6 +160,7 @@ Each of these answers a failure that was seen with a 4B model:
 - `sudo` in front of a command that doesn't need it, with nobody there to say yes: "try it without". In front of a
   package manager and others that do need it: "tell the user to run this command".
 - `mv *.jpg *.jpeg pics` where there is no .jpeg file: if the rest was done, that is no failure.
+- `find -exec ... \ ;`, the only slip that is frequent in shell commands (34 of about 2,500): it becomes `\;`.
 - `find` and `ls` show names with a blank in quotes, because a 4B model took `./photo 5.jpeg` for a file in the
   folder `photo`. If `xargs` or `for f in $(...)` takes one for two files, it gets the real name and the same
   command written so that each line is one name.
