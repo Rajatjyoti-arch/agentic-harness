@@ -22,6 +22,7 @@ The goal of this security architecture is to provide **fail-closed, type-enforce
   - File operations must traverse typed, path-jailed tools (`read_file`, `write_file`, `list_dir`).
 
 - **Kernel-Level Bubblewrap Confinement:**
+  - **No Fallback:** If Bubblewrap is not installed, the default policy denies every command. A runner that was told to use it with `with_bwrap(true)` fails, too, instead of running the command without it.
   - **Read-Only Container Root (`--remount-ro /`):** The container root tmpfs is remounted strictly read-only. Creating files under `/` fails with `EROFS` (tested by `test_11d_sandbox_root_ro_write_fails_with_erofs`).
   - **Read-Only Device Filesystem (`--remount-ro /dev`):** Devtmpfs contains only standard POSIX virtual device nodes (`null`, `zero`, `full`, `random`, `urandom`, `tty`) and is remounted read-only.
   - **Read-Only `tests/` (`--ro-bind tests/ tests/`):** The test directory has a dedicated read-only kernel mount. Writes fail with `EROFS` (tested by `test_11d_sandbox_tests_dir_ro_write_fails_with_erofs`).

@@ -62,7 +62,7 @@ impl ScopedRunner {
         self
     }
 
-    /// Configures whether bubblewrap isolation is enabled.
+    /// Configures whether bubblewrap isolation is enabled. By default it is if bubblewrap is installed.
     pub fn with_bwrap(mut self, enabled: bool) -> Self {
         self.use_bwrap = enabled;
         self
@@ -111,8 +111,9 @@ impl ScopedRunner {
         writable: &Path,
         cancel_token: &CancellationToken,
     ) -> Result<ExecutionOutput, ExecutionError> {
-        // If bubblewrap is available and enabled, construct the sandboxed container command
-        let (exec_program, exec_args) = if self.use_bwrap && is_bwrap_available() {
+        // If bubblewrap is enabled, construct the sandboxed container command. If it isn't installed, that
+        // fails. Running without it would be worse.
+        let (exec_program, exec_args) = if self.use_bwrap {
             let mut bwrap_args = Vec::new();
 
             // Prevent TIOCSTI ioctl terminal injection
