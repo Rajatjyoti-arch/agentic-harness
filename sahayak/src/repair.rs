@@ -445,6 +445,12 @@ pub fn shown_file(request: &str, answer: &str, cwd: &Path) -> Option<(String, St
             }
         }
     }
+    // "settings.json is not valid. Repair it."
+    if let [(name, meant)] = &mut names[..] {
+        let verbs = if files::resolve(cwd, name).exists() { CHANGING } else { MAKING };
+        let it = |s: &str| verify::order(s, verbs).is_some_and(|o| o.split_whitespace().nth(1).map(bare) == Some("it"));
+        *meant |= verify::sentences(request).into_iter().any(it);
+    }
     let mut found: Vec<(&str, String, String)> = Vec::new();
     let mut parts = answer.split("```");
     let mut rest = parts.next()?.to_string();
@@ -829,6 +835,8 @@ y = z
         let both = format!("Now:\n```\nDear Sir,\npay now.\n\nBob\n```\nBetter:\n```\n{polite}```");
         assert_eq!(shown("Improve b.txt", &both).unwrap().1, polite, "a quote is no new version");
         assert_eq!(shown("Can you improve b.txt?", &format!("```\n{polite}```")).unwrap().1, polite);
+        assert!(shown("b.txt sounds rude. Rewrite it, please.", &format!("```\n{polite}```")).is_some());
+        assert!(shown("I have read b.txt. Is it rude?", &format!("```\n{polite}```")).is_none());
         for (request, answer) in [
             // Only a part of the file, or cut off.
             (q, "```python\ndef f():\n    return 1\n```"),
