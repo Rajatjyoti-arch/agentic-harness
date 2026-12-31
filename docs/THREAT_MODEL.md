@@ -3,7 +3,7 @@
 ## 1. Threat Profile
 The agent harness executes LLM-proposed actions against a local code repository. Language models frequently hallucinate destructive command arguments, attempt unauthorized file traversals, invoke shell interpreters with arbitrary sub-shells, or perform reward hacking by rewriting tests to artificially pass verification.
 
-The goal of this security architecture is to provide **fail-closed, type-enforced, kernel-isolated confinement** where untrusted model outputs cannot escape declared workspace boundaries, access host secrets, execute arbitrary commands, or tamper with test verification.
+The goal of this security architecture is to provide **fail-closed, type-enforced, kernel-isolated confinement** where untrusted model outputs cannot escape declared workspace boundaries, access host secrets, execute arbitrary commands, or change the tests. Whether code is honest with those tests is another matter (see section 4).
 
 ---
 
@@ -73,6 +73,8 @@ The goal of this security architecture is to provide **fail-closed, type-enforce
 
 ## 4. Known Limitations and Residual Risks
 
+- **Code Can Lie to the Tests:**
+  What the model writes runs in the same process as the test framework, and the verifier only sees the output and the exit code of that process. A fake summary from `println!` doesn't get through, because libtest captures it (tested by `test_f4_forged_summary_line_fails_verification`). But code that writes a complete fake run to `std::io::stdout()` and then exits with 0 passes the verification (tried by hand). So does code that only knows the answers which the tests expect. The verifier protects against mistakes and simple shortcuts, not against code that is written to deceive it. Read the diff before you use it.
 - **`RLIMIT_RSS` Not Enforced by Linux Kernel:**
   POSIX virtual address space (`RLIMIT_AS`) is bounded, but resident set size (RSS) limits are ignored by the Linux kernel. A true resident memory ceiling requires cgroup v2 `memory.max`, which is not implemented in this prototype.
 - **Limits Count per Process:**
