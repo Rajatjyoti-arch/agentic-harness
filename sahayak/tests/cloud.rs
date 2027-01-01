@@ -274,3 +274,45 @@ fn a_task_ends_when_it_has_cost_enough() {
     assert!(String::from_utf8_lossy(&o.stderr).contains("task_tokens"), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(seen.lock().unwrap().len(), 5);
 }
+
+/// When the window is full, the model writes down what matters and goes on with that, and its proofs
+/// still count.
+#[test]
+fn a_long_task_goes_on_after_a_handover() {
+    let calls = |calls: &[(&str, Value)]| {
+        let all: Vec<Value> = (calls.iter().enumerate())
+            .map(|(i, (name, args))| json!({"index": i, "id": format!("c{i}"), "function": {"name": name, "arguments": args.to_string()}}))
+            .collect();
+        json!({"tool_calls": all})
+    };
+    let answer = move |n: usize, asked: &Asked| {
+        let last = asked.body["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap_or("").to_string();
+        let tokens = asked.body.to_string().len() / 4;
+        let delta = if last.contains("Write down what you need") {
+            json!({"content": "The kettle is in note.txt. Next: answer."})
+        } else if last.contains("You wrote this down") {
+            json!({"content": "The kettle costs 42 euros."})
+        } else if n == 0 {
+            let plan = json!({"steps": [{"step": "Read the note", "state": "done"}, {"step": "Read the log", "state": "doing"}]});
+            calls(&[("plan", plan), ("read", json!({"path": "note.txt"})), ("read", json!({"path": "log.txt"}))])
+        } else {
+            calls(&[("read", json!({"path": "log.txt", "start": n * 400}))])
+        };
+        let usage = json!({"prompt_tokens": tokens, "completion_tokens": 10});
+        (200, format!("data: {}\n\ndata: [DONE]\n\n", json!({"choices": [{"delta": delta}], "usage": usage})))
+    };
+    let (url, seen) = provider(answer);
+    let mut config = model(&url, "openai");
+    config["model"]["ctx"] = json!(30_000);
+    let place = Place::new(&config);
+    let log: String = (0..20_000).map(|i| format!("line {i} of a long log\n")).collect();
+    std::fs::write(place.0.join("work/log.txt"), log).unwrap();
+    let (answer, shown) = place.ask_and_see();
+    assert!(answer.trim() == "The kettle costs 42 euros." && shown.contains("✓ Read the note"), "{answer}\n{shown}");
+    assert!(!shown.contains("check:"), "what was read before is still a proof:\n{shown}");
+    let seen = seen.lock().unwrap();
+    let msgs = seen.last().unwrap().body["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 2);
+    let text = msgs[1]["content"].as_str().unwrap();
+    assert!(text.contains("› Read the log") && text.ends_with("What does the kettle in note.txt cost?"), "{text}");
+}

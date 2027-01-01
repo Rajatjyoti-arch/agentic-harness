@@ -83,7 +83,7 @@ impl Default for Config {
             offline: false,
             max_steps: 25,
             max_tokens: 1500,
-            task_tokens: 1_000_000,
+            task_tokens: 2_000_000,
             command_minutes: 15,
             learn: true,
             browser: BrowserCfg::default(),

@@ -7,7 +7,6 @@ use crate::policy::{self, Mode, Risk, Setting, Verdict};
 use crate::receipts::hide_secrets;
 use crate::spare::covers;
 use crate::text::{bare, keywords, one_line, page, shell_word, visible};
-use crate::ui::Answer;
 use crate::verify::{CALCULATE, DOUBLES, NO_CHANGE, ONLY_ASKED, SAID_NO, SOME_PORTS};
 use crate::{cheatsheet, files, repair, scan, web};
 use std::collections::BTreeSet;
@@ -171,7 +170,7 @@ impl Agent {
     pub(super) async fn calls(&mut self, r: Reply, run: &mut Run) -> bool {
         let Reply { text, mut calls, echo, .. } = r;
         // Small models repeat themselves. Big ones read many files at once.
-        let most = if self.llm.ep.is_local() { 8 } else { 40 };
+        let most = if self.local() { 8 } else { 40 };
         let left_out = calls.len().saturating_sub(most);
         calls.truncate(most);
         let meant: Vec<_> = calls.iter().map(|c| self.resolve(&c.name, c.args.clone())).collect();
@@ -230,7 +229,8 @@ impl Agent {
         if start.is_some() && changed {
             (run.start, run.failed, run.passing) = (start, 1, run.last.0);
         }
-        if run.failed > 2 && run.fresh < 3 {
+        // A big one finds its mistake, and a new try would throw away work that was paid for.
+        if run.failed > 2 && run.fresh < 3 && self.local() {
             self.start_over(run);
         }
         all_ok
@@ -272,7 +272,7 @@ impl Agent {
         let same = |(path, text): (&PathBuf, &String)| {
             run.wrote[path].left.as_ref() == Some(text) && std::fs::read_to_string(path).is_ok_and(|t| t == *text)
         };
-        let able = !run.slow && !self.shared.cancel.is_set() && self.may_run_alone(&command);
+        let able = self.local() && !run.slow && !self.shared.cancel.is_set() && self.may_run_alone(&command);
         if run.best.0 <= run.last.0 || !able || !run.last.1.iter().all(same) {
             return;
         }
@@ -302,7 +302,8 @@ impl Agent {
     /// Runs the tests that the request names if something has changed since. Small models forget
     /// to, and say that the tests "should pass".
     async fn test(&mut self, budget: usize, run: &mut Run) -> String {
-        let due = !run.slow && verify::untested(&run.proofs, false);
+        // A big one does so itself, when it has made all changes that belong together.
+        let due = self.local() && !run.slow && verify::untested(&run.proofs, false);
         let Some(command) = run.tests.clone().filter(|_| due).map(limited) else { return String::new() };
         if self.shared.cancel.is_set() || !self.may_run_alone(&command) {
             return String::new();
@@ -342,6 +343,10 @@ impl Agent {
 
     /// Runs one call and records it. Returns what the model is told, and the receipt.
     async fn act(&mut self, name: &str, args: Value, budget: usize, run: &mut Run) -> (String, u32) {
+        if name == "plan" {
+            self.plan = self.ui.plan(&args["steps"]);
+            return ("Noted.".into(), 0);
+        }
         let key = key(name, &args);
         let again = run.again(&key);
         if let Some(Seen { receipt, .. }) = again.filter(|s| !s.quick) {

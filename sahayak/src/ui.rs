@@ -245,6 +245,33 @@ impl Ui {
         self.raw(&format!("{} {}  {}", self.paint(OWN, "●"), self.paint("1", &printable(tool)), printable(&detail)));
     }
 
+    /// Shows the steps of a plan, and returns them as text.
+    pub fn plan(&self, steps: &Value) -> String {
+        let steps: Vec<(String, &str)> = (steps.as_array().into_iter().flatten())
+            .map(|s| (printable(s["step"].as_str().unwrap_or("")), s["state"].as_str().unwrap_or("open")))
+            .collect();
+        if let Some(app) = &self.app {
+            self.close();
+            app.plan(&steps);
+        }
+        let mark = |state: &str| match state {
+            "done" => "✓",
+            "doing" => "›",
+            _ => "·",
+        };
+        let text: Vec<String> = steps.iter().map(|(step, state)| format!("{} {}", mark(state), one_line(step, 200))).collect();
+        self.raw(&format!("{} {}", self.paint(OWN, "●"), self.paint("1", "plan")));
+        for (line, (_, state)) in text.iter().zip(&steps) {
+            let color = match *state {
+                "done" => "2",
+                "doing" => "1",
+                _ => "",
+            };
+            self.raw(&format!("  {}", self.paint(color, line)));
+        }
+        text.join("\n")
+    }
+
     /// `change` is a file that was changed, with what was in it before and what is now.
     pub fn done(&self, ok: bool, receipt: u32, ms: u64, output: &str, change: Option<(&Path, Option<&str>, &str)>) {
         if let Some(app) = &self.app {

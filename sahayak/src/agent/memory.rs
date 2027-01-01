@@ -59,13 +59,14 @@ impl Agent {
             crate::sys::today(),
             crate::sys::system()
         );
-        let project = ["AGENTS.md", "CLAUDE.md"].map(|n| self.cwd.join(n)).into_iter().find(|p| p.exists());
-        let max = (self.llm.ep.ctx / 4).min(if self.llm.ep.is_local() { 2000 } else { 32_000 });
-        for (title, path) in
-            [("The user asked you to remember", Some(self.shared.home.join("notes.md"))), ("Notes about this project", project)]
-        {
-            if let Some(path) = path
-                && let Ok(t) = std::fs::read_to_string(&path)
+        let notes = |dir: &Path| ["AGENTS.md", "CLAUDE.md"].map(|n| dir.join(n)).into_iter().find(|p| p.exists());
+        // Those of a whole repository also count in its folders, and the nearest come last.
+        let top = self.cwd.ancestors().position(|d| d.join(".git").exists()).filter(|_| !self.local()).unwrap_or(0);
+        let above: Vec<PathBuf> = self.cwd.ancestors().take(top + 1).filter_map(notes).collect();
+        let max = (self.llm.ep.ctx / 4).min(if self.local() { 2000 } else { 32_000 });
+        let own = [("The user asked you to remember", self.shared.home.join("notes.md"))];
+        for (title, path) in own.into_iter().chain(above.into_iter().rev().map(|p| ("Notes about this project", p))) {
+            if let Ok(t) = std::fs::read_to_string(&path)
                 && !t.trim().is_empty()
             {
                 let t = crate::text::visible(t);
@@ -109,13 +110,71 @@ impl Agent {
 
     /// Longest tool result that goes into the conversation, in characters.
     pub(super) fn budget(&self) -> usize {
-        (self.llm.ep.ctx * 3 / 8).min(30_000)
+        (self.llm.ep.ctx * 3 / 8).min(if self.local() { 30_000 } else { 60_000 })
     }
 
     /// Estimated size of the next prompt in tokens.
     pub(super) fn size(&self) -> usize {
         let sum: usize = self.msgs[1..].iter().map(tokens).sum();
         ((sum + self.fixed) as f64 * self.scale) as usize
+    }
+
+    /// The model writes down what it needs to go on, and then starts with an empty window and that. Big
+    /// models do this well, and a long task depends on it: why something was decided is in no receipt.
+    pub(super) async fn hand_over(&mut self, t: &mut Turn) -> Result<(), LlmError> {
+        let Some(now) = self.msgs.iter().rposition(|m| m.request().is_some()) else { return Ok(()) };
+        self.ui.quiet("the window is nearly full, so writing down what matters");
+        self.msgs.push(Msg::automatic(HANDOVER.into()));
+        let ask = Ask {
+            msgs: &self.msgs,
+            // Without them the provider would have to read everything again.
+            tools: &self.tools,
+            names: &self.names,
+            think: false,
+            max_tokens: 16_000,
+            temperature: 0.2,
+            enough: &|_| false,
+        };
+        let r = self.llm.chat(&ask, &self.shared.cancel, &|_| {}).await;
+        self.msgs.pop();
+        let r = match r {
+            Ok(r) => r,
+            Err(LlmError::TooLong(_)) => Reply::default(),
+            Err(e) => return Err(e),
+        };
+        t.calls += 1;
+        t.stats.add(&r.stats);
+        if r.text.trim().is_empty() || r.cut {
+            self.compact(self.llm.ep.ctx * 2 / 5);
+            return Ok(());
+        }
+        // What tools have shown stays a proof, also when the conversation no longer has it.
+        let shown = self.msgs.iter().rev().filter_map(|m| match m {
+            Msg::Tool { receipt: 1.., text, .. } => Some(text.as_str()),
+            _ => None,
+        });
+        self.facts = head(&shown.chain([self.facts.as_str()]).collect::<Vec<_>>().join("\n"), FACTS).to_string();
+        let request = self.msgs[now].request().unwrap_or("").to_string();
+        let asked: Vec<String> =
+            self.msgs[..now].iter().filter_map(Msg::request).map(|q| format!("- {}", one_line(q, 1000))).collect();
+        let mut text = self.opening();
+        if !asked.is_empty() {
+            let last = asked.len().saturating_sub(30);
+            text.push_str(&format!("What the user asked for earlier:\n{}\n", asked[last..].join("\n")));
+        }
+        text.push_str(&format!(
+            "The conversation got too long, so it starts again here. You wrote this down for yourself:\n{}\n{}\nGo on from there. The request was:\n",
+            r.text.trim(),
+            if self.plan.is_empty() { String::new() } else { format!("\nYour plan:\n{}\n", self.plan) }
+        ));
+        self.msgs.truncate(1);
+        self.described.clear();
+        self.listed = false;
+        (self.known, self.scale) = (0, 1.0);
+        self.session.cut();
+        let skip = text.len();
+        self.push(Msg::User { text: text + &request, skip });
+        Ok(())
     }
 
     /// Makes room in one big step, because the model server has to read everything again that comes
@@ -187,6 +246,14 @@ impl Agent {
         self.msgs.extend(steps);
     }
 }
+
+const HANDOVER: &str = "[automatic] The conversation has become too long and will be cut here. Don't call a tool. \
+Write down what you need to go on without it: what the user wants, in their words, with every condition they named; \
+what is done; which files you changed and how they are now; what you decided and why; what you tried that did not \
+work; commands, paths, names and numbers that you still need; what is open, and the very next step.";
+
+/// How many characters of earlier results still count as shown.
+pub(super) const FACTS: usize = 400_000;
 
 /// The steps that don't matter any more: old versions of a file, commands that ran again later, and
 /// answers that were sent back.

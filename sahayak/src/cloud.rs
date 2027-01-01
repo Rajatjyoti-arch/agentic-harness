@@ -49,8 +49,6 @@ impl Provider {
     }
 }
 
-/// How much of a big model's window is used. Each step sends all of it again, and that is paid for.
-pub const WINDOW: usize = 200_000;
 /// What a model is taken to hold if its provider doesn't say.
 const USUAL: usize = 128_000;
 
@@ -160,7 +158,7 @@ fn offers(list: &Value) -> Vec<Offer> {
         let ctx =
             ["max_input_tokens", "context_length", "context_window", "max_context_length"].iter().find_map(|k| m[k].as_u64());
         let talks = !OTHER.iter().any(|o| id.to_lowercase().contains(o));
-        talks.then(|| Offer { id, ctx: ctx.map_or(USUAL, |n| n as usize).min(WINDOW) })
+        talks.then(|| Offer { id, ctx: ctx.map_or(USUAL, |n| n as usize) })
     };
     let mut all: Vec<&Value> = list["data"].as_array().into_iter().flatten().collect();
     // The newest first, as far as the list says.
@@ -522,7 +520,7 @@ mod tests {
     fn lists_only_models_that_can_be_talked_to() {
         let list = json!({"data": [{"id": "old", "created": 1}, {"id": "x-embed"}, {"id": "models/new", "created": 2, "context_window": 32_000}, {"id": "big", "max_input_tokens": 1_000_000}]});
         let all: Vec<_> = offers(&list).into_iter().map(|o| (o.id, o.ctx)).collect();
-        assert_eq!(all, [("new".into(), 32_000), ("old".into(), USUAL), ("big".into(), WINDOW)]);
+        assert_eq!(all, [("new".into(), 32_000), ("old".into(), USUAL), ("big".into(), 1_000_000)]);
         assert_eq!(split("openrouter/deepseek/x").map(|(p, m)| (p.name, m)), Some(("openrouter", "deepseek/x")));
         assert!(split("qwen3:4b").is_none() && named("nothing").is_none());
         assert_eq!(named("https://api.example.com/v1/").unwrap().key, "API_EXAMPLE_COM_API_KEY");

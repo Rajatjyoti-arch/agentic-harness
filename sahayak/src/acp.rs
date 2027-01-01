@@ -77,6 +77,17 @@ impl App {
         id
     }
 
+    pub fn plan(&self, steps: &[(String, &str)]) {
+        let status = |state: &str| match state {
+            "done" => "completed",
+            "doing" => "in_progress",
+            _ => "pending",
+        };
+        let entries: Vec<Value> =
+            steps.iter().map(|(s, state)| json!({"content": s, "priority": "medium", "status": status(state)})).collect();
+        self.update("plan", json!({"entries": entries}));
+    }
+
     pub fn done(&self, id: &str, ok: bool, receipt: u32, output: &str, change: Option<(&Path, Option<&str>, &str)>) {
         let content = match change {
             Some((path, old, new)) => json!({"type": "diff", "path": path, "oldText": old, "newText": new}),

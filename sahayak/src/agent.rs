@@ -17,7 +17,7 @@ use crate::session::Session;
 use crate::shelf::{self, Item, Source};
 use crate::spare::Spared;
 use crate::text::{clip, count, est_tokens, secs};
-use crate::ui::Ui;
+use crate::ui::{Answer, Ui};
 use crate::verify::{self, Problem, Proof};
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
@@ -43,6 +43,7 @@ const SYSTEM_BIG: &str = "You are Sahayak, an agent on the user's computer. You 
 - To find out or change anything, call a tool. Never guess or make up results.
 - Calls that don't depend on each other go together in one reply.
 - Look at what is around a change first, and change only what the task needs.
+- For a task of several steps, keep a plan.
 - After a change, run what shows whether it works.
 - If a tool fails, find the cause. Go on until the whole task is done, or say what stands in the way.
 - In your answer, report only what tool results show. Copy names and numbers exactly.
@@ -81,6 +82,17 @@ pub fn core_tools() -> Vec<ToolDef> {
         ),
         tool("use_tool", "Call an extra tool by name", json!({"name": s(), "args": {"type": "object"}}), &["name", "args"]),
     ]
+}
+
+fn plan_tool() -> ToolDef {
+    ToolDef::new(
+        "plan",
+        "Show the user the steps of a longer task and how far you are. Send all steps each time",
+        json!({"type": "object", "properties": {"steps": {"type": "array", "items": {"type": "object", "properties": {
+            "step": {"type": "string"},
+            "state": {"type": "string", "enum": ["open", "doing", "done"]}
+        }, "required": ["step", "state"]}}}, "required": ["steps"]}),
+    )
 }
 
 /// Tools that are always available but described only when they fit the request.
@@ -186,6 +198,8 @@ pub struct Agent {
     names: Vec<String>,
     /// Tools from the shelf that the conversation explains.
     described: HashSet<String>,
+    /// The steps that the model has set itself, and how far it is.
+    plan: String,
     /// The conversation names all the other tools.
     listed: bool,
     browser: Option<Browser>,
@@ -331,20 +345,12 @@ fn size(tool: &ToolDef) -> usize {
 
 impl Agent {
     pub fn new(shared: Rc<Shared>, llm: Rc<Llm>, ui: Ui, cwd: PathBuf, session: Session, helper: bool) -> Self {
-        let mut shelf = extras(&shared, &cwd);
-        if helper {
-            shelf.retain(|i| i.def.name != "delegate");
-        }
-        let mut tools = core_tools();
-        if shared.cfg.borrow().offline {
-            tools.retain(|t| t.name != "web");
-            shelf.retain(|i| i.def.name != "browser");
-        }
         let mut a = Self {
             ledger: Ledger::open(&session.dir),
             undo: Undo::new(session.dir.join("undo")),
-            names: tools.iter().chain(shelf.iter().map(|i| &i.def)).map(|d| d.name.clone()).collect(),
-            fixed: est_tokens(system(&llm)) + tools.iter().map(size).sum::<usize>(),
+            names: vec![],
+            fixed: 0,
+            plan: String::new(),
             described: HashSet::new(),
             listed: false,
             browser: None,
@@ -368,12 +374,31 @@ impl Agent {
             ui,
             cwd,
             session,
-            tools,
-            shelf,
+            tools: vec![],
+            shelf: vec![],
             helper,
         };
+        a.equip();
         a.resume();
         a
+    }
+
+    /// The tools and instructions that suit the model.
+    fn equip(&mut self) {
+        let (mut tools, mut shelf) = (core_tools(), extras(&self.shared, &self.cwd));
+        let offline = self.shared.cfg.borrow().offline;
+        let barred =
+            |t: &ToolDef| self.helper && t.name == "delegate" || offline && ["web", "browser"].contains(&t.name.as_str());
+        shelf.retain(|i| !barred(&i.def));
+        tools.retain(|t| !barred(t));
+        if !self.local() {
+            // It is told about these at once. For a small one they would be a burden.
+            tools.push(plan_tool());
+            tools.extend(shelf.extract_if(.., |i| ["browser", "delegate"].contains(&i.def.name.as_str())).map(|i| i.def));
+        }
+        self.names = tools.iter().chain(shelf.iter().map(|i| &i.def)).map(|d| d.name.clone()).collect();
+        self.fixed = est_tokens(system(&self.llm)) + tools.iter().map(size).sum::<usize>();
+        (self.tools, self.shelf) = (tools, shelf);
     }
 
     /// Goes on with another model. It gets the conversation, but not what the one before only thought.
@@ -382,6 +407,7 @@ impl Agent {
         self.msgs[0] = Msg::System { text: system(&llm).into() };
         self.warmed.set(false);
         (self.known, self.scale, self.llm) = (0, 1.0, llm);
+        self.equip();
     }
 
     /// An agent for one job of a swarm. What misled this one may have led to that job.
@@ -440,6 +466,10 @@ impl Agent {
         Ok(path)
     }
 
+    fn local(&self) -> bool {
+        self.llm.ep.is_local()
+    }
+
     fn push(&mut self, m: Msg) {
         self.session.save(&m);
         self.keep_private(&m);
@@ -470,6 +500,7 @@ impl Agent {
         self.last_request = request.to_string();
         self.hear(request);
         self.steps.clear();
+        self.plan.clear();
 
         let broken = verify::failing_command(request, |f| crate::files::resolve(&self.cwd, f).is_file());
         let tests = verify::test_command(request).or(broken.clone());
@@ -535,7 +566,9 @@ impl Agent {
         t.changed = self.undo.steps() > steps;
         t.stats.total_ms = begin.elapsed().as_millis() as u64;
         let confirmed = if result.is_ok() && t.problems.is_empty() { t.answer.as_str() } else { "" };
-        self.facts = [request, confirmed, &self.facts].map(|s| crate::text::head(s, 10_000)).join("\n");
+        self.facts = [request, confirmed, &self.facts]
+            .map(|s| crate::text::head(s, if self.local() { 10_000 } else { memory::FACTS }))
+            .join("\n");
         if learn && !matches!(result, Err(LlmError::Cancelled)) {
             let clean =
                 result.is_ok() && t.problems.is_empty() && !t.corrected && verify::worth_repeating(&t.answer, &run.proofs);
@@ -561,21 +594,33 @@ impl Agent {
 
     async fn work(&mut self, run: &mut Run, t: &mut Turn) -> Result<(), LlmError> {
         let local = self.llm.ep.is_local();
-        let (max_steps, most) = {
+        // A big model may need hundreds of steps. What they cost is the limit.
+        let (max_steps, mut most, stuck) = {
             let c = self.shared.cfg.borrow();
-            if local { (c.max_steps, usize::MAX) } else { (c.max_steps.max(200), c.task_tokens) }
+            if local { (c.max_steps, usize::MAX, 3) } else { (usize::MAX, c.task_tokens, 10) }
         };
         let (mut closing, mut nudged, mut cut, mut unreadable, mut again) = (false, false, 0, 0, 0);
         // The answers that were sent back, their problems, and how much had been changed and done by then.
         let mut sent: Vec<(String, Vec<Problem>, usize, usize)> = vec![];
         let (request, cwd) = (self.last_request.clone(), self.cwd.clone());
         loop {
-            let dear = t.stats.worth() > most;
-            if dear && !closing {
-                self.ui
-                    .warn("This has cost as much as one task may (\"task_tokens\" in the settings). Say \"go on\" if it should.");
+            let mut dear = !closing && t.stats.worth() > most;
+            if dear && self.ui.has_person() && !self.helper {
+                let so_far = format!(
+                    "This task has read {} tokens ({} reused) and written {} so far. Go on?",
+                    count(t.stats.prompt),
+                    count(t.stats.cached),
+                    count(t.stats.output)
+                );
+                match self.ui.ask(&so_far, "", None).await {
+                    Answer::Stop => return Err(LlmError::Cancelled),
+                    Answer::No(_) => {}
+                    _ => (most, dear) = (most + self.shared.cfg.borrow().task_tokens, false),
+                }
+            } else if dear {
+                self.ui.warn("This has cost as much as one task may: \"task_tokens\" in the settings.");
             }
-            if !closing && (dear || t.calls >= max_steps || run.repeats >= 3 || cut >= 2) {
+            if !closing && (dear || t.calls >= max_steps || run.repeats >= stuck || cut >= 2) {
                 closing = true;
                 self.push(Msg::automatic(
                     "[automatic] Stop calling tools now. Say what you found, and what is still open.".into(),
@@ -619,7 +664,7 @@ impl Agent {
                     ));
                 } else {
                     let repeats = self.repeats(&r.calls, run);
-                    if repeats && again < 2 {
+                    if repeats && local && again < 2 {
                         // In the conversation, a copy would only make the next one more likely.
                         again += 1;
                         self.ui.quiet("the same step again, so asking for another one");
@@ -745,7 +790,11 @@ impl Agent {
         };
         let room = ctx - max_tokens;
         if self.size() > room * 5 / 6 {
-            self.compact(room * 2 / 5);
+            if self.local() {
+                self.compact(room * 2 / 5);
+            } else {
+                self.hand_over(t).await?;
+            }
         }
         let mut again = true;
         loop {

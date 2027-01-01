@@ -60,12 +60,16 @@ impl Session {
         }
     }
 
+    /// What was said before is kept in the file, but the conversation goes on without it.
+    pub fn cut(&self) {
+        self.save(&Msg::System { text: String::new() });
+    }
+
     pub fn load(&self) -> Vec<Msg> {
-        std::fs::read_to_string(self.dir.join("chat.jsonl"))
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|l| serde_json::from_str(l).ok())
-            .collect()
+        let text = std::fs::read_to_string(self.dir.join("chat.jsonl")).unwrap_or_default();
+        let mut all: Vec<Msg> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+        let from = all.iter().rposition(|m| matches!(m, Msg::System { .. })).map_or(0, |i| i + 1);
+        all.split_off(from)
     }
 }
 
@@ -97,12 +101,14 @@ mod tests {
         let (a, b) = (Path::new("/a"), Path::new("/b"));
         let first = Session::start(&home, a, false).unwrap();
         first.save(&Msg::User { text: "hi".into(), skip: 0 });
+        first.cut();
+        first.save(&Msg::User { text: "hello".into(), skip: 0 });
         let _empty = Session::start(&home, a, false).unwrap();
         let other = Session::start(&home, b, false).unwrap();
         other.save(&Msg::User { text: "yo".into(), skip: 0 });
         let got = Session::last(&home, a).unwrap();
         assert_eq!(got.dir, first.dir, "skips the empty one and the other folder");
-        assert_eq!(got.load(), vec![Msg::User { text: "hi".into(), skip: 0 }]);
+        assert_eq!(got.load(), vec![Msg::User { text: "hello".into(), skip: 0 }]);
         assert!(Session::last(&home, Path::new("/c")).is_none());
         for _ in 0..KEEP + 5 {
             Session::start(&home, a, true).unwrap().save(&Msg::User { text: "cron".into(), skip: 0 });
