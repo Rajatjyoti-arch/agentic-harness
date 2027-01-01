@@ -208,9 +208,17 @@ pub fn as_command<'a>(args: &Value, find: impl Fn(&str) -> Option<&'a ToolDef>) 
     let mut found = Map::new();
     let mut last = None;
     for word in rest.split(' ') {
-        match (word.split_once('=').filter(|(k, _)| props[*k].is_object()), &last) {
+        // What stands in quotes is a text, even if it looks like an argument.
+        let quoted = last
+            .as_ref()
+            .and_then(|k: &String| found[k].as_str())
+            .is_some_and(|v| ['"', '\''].iter().any(|q| v.strip_prefix(*q).is_some_and(|rest| !rest.ends_with(*q))));
+        match (word.split_once('=').filter(|(k, _)| !quoted && props[*k].is_object()), &last) {
             (Some((k, v)), _) => {
-                found.insert(k.to_string(), v.into());
+                // Nobody knows which of the two is meant.
+                if found.insert(k.to_string(), v.into()).is_some() {
+                    return None;
+                }
                 last = Some(k.to_string());
             }
             (None, Some(k)) => found[k] = format!("{} {word}", found[k].as_str()?).into(),
@@ -763,6 +771,18 @@ y = z
 ```"#;
         let (calls, _) = calls_in_text(file, &names);
         assert_eq!(calls[0].1["content"], "use:\n```\nls\n```\ndone", "the end mark inside the file is not the end");
+    }
+
+    #[test]
+    fn reads_a_call_that_stands_in_a_command() {
+        let write = def(j!({"properties": {"path": {"type": "string"}, "content": {"type": "string"}}}));
+        let call =
+            |cmd: &str| as_command(&j!({"command": cmd}), |name| (name == "write").then_some(&write)).map(|(_, args)| args);
+        let want = j!({"path": "app.ini", "content": "[data] name=x path=data.csv"});
+        assert_eq!(call("write path=app.ini content=\"[data] name=x path=data.csv\""), Some(want));
+        assert_eq!(call("write path=app.ini content=two words"), Some(j!({"path": "app.ini", "content": "two words"})));
+        assert_eq!(call("write path=app.ini content=x path=data.csv"), None);
+        assert_eq!(call("ls path=app.ini"), None);
     }
 
     #[test]
