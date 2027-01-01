@@ -50,7 +50,7 @@ Each run gets a new copy of the broken crate in the temporary folder and writes 
 
 ## Execution boundaries
 
-- File tools enforce workspace paths and restrict edits to `src/`. The default command policy limits execution to approved Cargo and Rust compiler commands.
+- File tools enforce workspace paths and restrict edits to `src/`, which includes unit tests that are in there. The default command policy limits execution to approved Cargo and Rust compiler commands.
 - Bubblewrap gives test commands a read-only workspace with writable source, an isolated network namespace and an empty home mount. The default policy denies command execution when Bubblewrap is unavailable.
 - Timeouts and cancellation terminate the command process group. The verification loop limits repair retries.
 
