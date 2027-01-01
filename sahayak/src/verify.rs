@@ -560,9 +560,14 @@ pub fn tests(request: &str, proofs: &[Proof]) -> Option<Problem> {
     let mut lines = last.out.lines().rev();
     // Small models forget the exit code when they write a test.
     let says_so = |l: &&str| {
-        let low = l.to_lowercase();
+        // The name of "test_fails_on_zero ... ok" says nothing.
+        let name = |w| if str::contains(w, '_') && w.starts_with("test") { "test" } else { w };
+        let low = l.to_lowercase().split_whitespace().map(name).collect::<Vec<_>>().join(" ");
         let has = |these: &[&str]| words(&low).iter().any(|w| these.contains(w));
-        has(&["test", "tests"]) && has(&["fail", "fails", "failed"]) && !has(&["0", "no", "none", "not", "passed"])
+        !low.ends_with(" ok")
+            && has(&["test", "tests"])
+            && has(&["fail", "fails", "failed"])
+            && !has(&["0", "no", "none", "not", "passed"])
     };
     let telling = |l: &&str| !l.trim().is_empty() && !l.starts_with('[');
     let error = match last.ok {
@@ -1960,6 +1965,8 @@ mod tests {
         assert_eq!(check(q, said, &[write(), run(true, "1")], ""), vec![]);
         assert_eq!(check(q, said, &[write(), run(false, "NameError: x")], ""), vec![Problem::TestsFail("NameError: x".into())]);
         let own = |out: &str| check(q, said, &[write(), run(true, out)], "");
+        assert_eq!(own("test_div ... ok\ntest_fails_on_zero (a_test.T.test_fails_on_zero) ... ok\n\nOK"), vec![]);
+        assert_eq!(own("test_div failed"), vec![Problem::TestsFail("test_div failed".into())]);
         assert_eq!(own("1\nTest failed: 2 is missing\nbye"), vec![Problem::TestsFail("Test failed: 2 is missing".into())]);
         assert_eq!(own("Tests passed: 3, failed: 0\nfailed logins: 2"), vec![]);
         for q in ["Write a.py", "Write a.py, but don't run it", "Write a.py and tell me how to run it"] {
