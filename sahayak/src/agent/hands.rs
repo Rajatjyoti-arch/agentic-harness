@@ -662,6 +662,7 @@ impl Agent {
                     }
                 }
                 let mut done = crate::swarm::run(self, tasks).await;
+                done.iter().for_each(|d| self.spent.add(&d.cost));
                 for undo in done.iter_mut().filter_map(|d| d.undo.take()) {
                     self.undo.adopt(undo);
                 }

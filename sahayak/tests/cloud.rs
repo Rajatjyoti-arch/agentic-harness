@@ -316,3 +316,52 @@ fn a_long_task_goes_on_after_a_handover() {
     let text = msgs[1]["content"].as_str().unwrap();
     assert!(text.contains("› Read the log") && text.ends_with("What does the kettle in note.txt cost?"), "{text}");
 }
+
+#[test]
+fn trouble_on_the_way_does_not_end_a_task() {
+    let chunk = |delta: Value| format!("data: {}\n\n", json!({"choices": [{"delta": delta}]}));
+    let call = |id: &str, path: &str| json!({"index": 0, "id": id, "function": {"name": "read", "arguments": format!("{{\"path\": \"{path}\"}}")}});
+    // Two calls with the same number, as Google has sent them.
+    let two = chunk(json!({"tool_calls": [call("c1", "note.txt")]})) + &chunk(json!({"tool_calls": [call("c2", "b.txt")]}));
+    let answer = chunk(json!({"content": "The kettle costs 42 euros."}));
+    let (url, seen) = provider(move |n, _| match n {
+        0 => (429, json!({"error": {"message": "Check your plan and billing details. Please retry in 0.1s."}}).to_string()),
+        1 => (200, chunk(json!({"content": "I lo"})) + "data: {\"error\": {\"message\": \"Overloaded\"}}\n\n"),
+        2 => (200, two.clone()),
+        _ => (200, answer.clone()),
+    });
+    let place = Place::new(&model(&url, "openai"));
+    std::fs::write(place.0.join("work/b.txt"), "b").unwrap();
+    assert_eq!(place.ask().trim(), "The kettle costs 42 euros.");
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 4);
+    let calls = &seen[3].body["messages"][2]["tool_calls"];
+    assert!(calls[0]["id"] == "c1" && calls[1]["id"] == "c2" && calls[2].is_null(), "{calls}");
+}
+
+#[test]
+fn a_key_that_no_longer_works_can_be_replaced() {
+    let (url, _) = provider(|_, asked| match asked.head.contains(KEY) {
+        true => (200, json!({"data": [{"id": "new"}]}).to_string()),
+        false => (401, json!({"error": "Revoked"}).to_string()),
+    });
+    let place = Place::new(&json!({}));
+    let saved = || std::fs::read_to_string(place.0.join("home/keys.json")).unwrap();
+    std::fs::write(place.0.join("home/keys.json"), json!({"127_0_0_1_API_KEY": "old"}).to_string()).unwrap();
+    let o = place.run(&["connect", &url, "new"], &format!("{KEY}\n"));
+    assert!(o.status.success() && saved().contains(KEY), "{}", String::from_utf8_lossy(&o.stderr));
+}
+
+/// "openai/gpt-oss" is the name of a model in LM Studio, and must not send anything to OpenAI.
+#[test]
+fn a_name_with_a_slash_stays_on_the_server_that_has_it() {
+    let (url, seen) = provider(|_, asked| match asked.path.as_str() {
+        "/v1/models" => (200, json!({"data": [{"id": "openai/gpt-oss"}]}).to_string()),
+        "/v1/chat/completions" => (200, format!("data: {}\n\n", json!({"choices": [{"delta": {"content": "Hello."}}]}))),
+        _ => (404, String::new()),
+    });
+    let place = Place::new(&json!({"model": {"url": url, "model": "other", "api": "openai"}}));
+    let o = place.run(&["--model", "openai/gpt-oss", "-p", "Say hello"], "");
+    assert!(String::from_utf8_lossy(&o.stdout).contains("Hello."), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(seen.lock().unwrap().iter().any(|a| a.body["model"] == "openai/gpt-oss"));
+}

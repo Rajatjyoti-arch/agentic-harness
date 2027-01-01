@@ -135,6 +135,8 @@ pub enum LlmError {
     MissingModel(String),
     Auth(String),
     TooLong(String),
+    /// The connection broke in the middle of a reply.
+    Lost(String),
     /// The model wrote a tool call that the server could not read.
     BadCall(String),
     Other(String),
@@ -147,6 +149,7 @@ impl fmt::Display for LlmError {
             LlmError::Unreachable(url) => {
                 write!(f, "can't reach the model server at {url}. If you use Ollama, start it with: ollama serve")
             }
+            LlmError::Lost(s) => f.write_str(s),
             LlmError::MissingModel(m) => {
                 write!(f, "the model \"{m}\" isn't installed. Get it with: ollama pull {m}")
             }
@@ -260,6 +263,8 @@ impl Llm {
 
     async fn send(&self, ask: &Ask<'_>, part: &Part<'_>, cancel: &Cancel, live: &dyn Fn(Live<'_>)) -> Result<Reply, LlmError> {
         let mut attempt = 0;
+        // Limits are often for a minute.
+        let tries = if self.ep.is_local() { RETRIES } else { 6 };
         loop {
             let without = *self.without.lock().unwrap_or_else(|e| e.into_inner());
             let started = std::cell::Cell::new(false);
@@ -275,15 +280,16 @@ impl Llm {
                     change(&mut w);
                 }
                 // Safe to repeat only while the user has seen nothing of this reply.
-                Err(Fail::Retry(_, pause)) if attempt < RETRIES && !started.get() => {
+                Err(Fail::Retry(_, pause)) if attempt < tries && !started.get() => {
                     attempt += 1;
                     let usual = if self.ep.is_local() { 400 } else { 2000 };
-                    let pause = pause.unwrap_or(Duration::from_millis(usual * 3u64.pow(attempt - 1)));
+                    let pause = pause.unwrap_or(Duration::from_millis((usual * 3u64.pow(attempt - 1)).min(30_000)));
                     tokio::select! {
                         () = tokio::time::sleep(pause) => {}
                         () = cancel.wait() => return Err(LlmError::Cancelled),
                     }
                 }
+                Err(Fail::Retry(why, _)) if started.get() => return Err(LlmError::Lost(why.to_string())),
                 Err(Fail::Retry(why, _)) => return Err(why),
                 Err(Fail::Final(why)) => return Err(why),
                 Ok(reply) => return Ok(reply),
@@ -402,6 +408,7 @@ impl Llm {
         if status >= 400 {
             let pause = resp.headers().get("retry-after").and_then(|v| v.to_str().ok()?.parse().ok());
             let text = resp.text().await.unwrap_or_default();
+            let pause = pause.or(cloud::wait(&text));
             return Err(match self.refused(status, &text, without, ask) {
                 // Too many requests for now, or too busy. What is paid for by the month comes back later than this.
                 Fail::Retry(why, _) if [429, 503, 529].contains(&status) && !self.ep.is_local() => match pause {
@@ -433,7 +440,7 @@ impl Llm {
             while let Some(i) = buf.iter().position(|b| *b == b'\n') {
                 let line: Vec<u8> = buf.drain(..=i).collect();
                 let line = String::from_utf8_lossy(&line);
-                for ev in parse.line(line.trim(), &mut reply).map_err(Fail::Final)? {
+                for ev in parse.line(line.trim(), &mut reply).map_err(|e| self.broke(e))? {
                     said += usize::from(!matches!(ev, Piece::Progress(..)));
                     match ev {
                         Piece::Progress(d, t) => (done, total) = (d, t),
@@ -441,6 +448,10 @@ impl Llm {
                             first.get_or_insert_with(|| begin.elapsed());
                             live(Live::Thinking(&s));
                             reply.thought.push_str(&s);
+                        }
+                        Piece::Call(s) => {
+                            first.get_or_insert_with(|| begin.elapsed());
+                            live(Live::Call(&s));
                         }
                         Piece::Text(s) => {
                             first.get_or_insert_with(|| begin.elapsed());
@@ -475,9 +486,13 @@ impl Llm {
         }
         if !buf.is_empty() {
             let line = String::from_utf8_lossy(&buf).to_string();
-            parse.line(line.trim(), &mut reply).map_err(Fail::Final)?;
+            parse.line(line.trim(), &mut reply).map_err(|e| self.broke(e))?;
         }
         parse.finish(&self.ep.model, &mut reply);
+        if self.ep.is_local() {
+            // In a small window there is no room for old thoughts.
+            reply.echo = Value::Null;
+        }
         // Or it notices by itself that it was still thinking.
         if let (Part::Rest { .. }, Some((thought, answer))) = (part, reply.text.rsplit_once("\n</think>")) {
             (reply.thought, reply.text) = (thought.to_string(), answer.trim_start().to_string());
@@ -506,6 +521,11 @@ impl Llm {
         let whole = if reply.calls.is_empty() { reply.text.trim() } else { reply.text.strip_suffix('\n').unwrap_or(&reply.text) };
         reply.text = whole.to_string();
         Ok(reply)
+    }
+
+    /// An error in the middle of a reply. With a provider it means that it is too busy.
+    fn broke(&self, e: LlmError) -> Fail {
+        if matches!(e, LlmError::Other(_)) && !self.ep.is_local() { Fail::Retry(e, None) } else { Fail::Final(e) }
     }
 
     fn transport(&self, e: &reqwest::Error) -> Fail {
@@ -538,12 +558,14 @@ impl Llm {
             }
         }
         match status {
+            404 if !self.ep.is_local() => Fail::Final(LlmError::Other(format!(
+                "{} doesn't offer \"{}\" ({why}). To choose another: sahayak connect",
+                self.ep.url, self.ep.model
+            ))),
             404 if low.contains("model") || low.contains("not found") => {
                 Fail::Final(LlmError::MissingModel(self.ep.model.clone()))
             }
-            429 if ["billing", "credit", "insufficient_quota"].iter().any(|w| low.contains(w)) => {
-                Fail::Final(LlmError::Other(why))
-            }
+            429 if text.contains("insufficient_quota") || low.contains("credit") => Fail::Final(LlmError::Other(why)),
             401 | 403 => Fail::Final(LlmError::Auth(why)),
             _ if is_too_long(&low) => Fail::Final(LlmError::TooLong(why)),
             408 | 429 | 500..=599 => Fail::Retry(LlmError::Other(format!("the model server said: {why} ({status})")), None),
@@ -596,6 +618,8 @@ fn is_bad_call(error: &str) -> bool {
 
 fn is_too_long(error: &str) -> bool {
     error.contains("context") && (error.contains("exceed") || error.contains("length"))
+        || error.contains("prompt is too long")
+        || error.contains("token count") && error.contains("exceeds")
 }
 
 enum Fail {
@@ -626,6 +650,8 @@ pub enum Piece {
     Progress(usize, usize),
     Think(String),
     Text(String),
+    /// The arguments of a call as far as they are written.
+    Call(String),
 }
 
 struct Parser {
@@ -633,13 +659,22 @@ struct Parser {
     tags: ThinkTags,
     /// OpenAI sends tool calls in fragments, keyed by index.
     partial: Vec<(String, String, String)>,
+    /// A call that came with the number of another one, and where it is now.
+    moved: Option<(usize, usize)>,
     parts: cloud::Parts,
     extras: cloud::Extras,
 }
 
 impl Parser {
     fn new(api: Api) -> Self {
-        Self { api, tags: ThinkTags::default(), partial: vec![], parts: Default::default(), extras: Default::default() }
+        Self {
+            api,
+            tags: ThinkTags::default(),
+            partial: vec![],
+            moved: None,
+            parts: Default::default(),
+            extras: Default::default(),
+        }
     }
 
     fn line(&mut self, line: &str, r: &mut Reply) -> Result<Vec<Piece>, LlmError> {
@@ -738,7 +773,18 @@ impl Parser {
             self.content(s, r, &mut out);
         }
         for c in d["tool_calls"].as_array().into_iter().flatten() {
-            let i = c["index"].as_u64().map_or(self.partial.len(), |i| i as usize);
+            let mut i = c["index"].as_u64().map_or(self.partial.len(), |i| i as usize);
+            // Google has given all calls the same number.
+            let id = c["id"].as_str().unwrap_or("");
+            if !id.is_empty() && self.partial.get(i).is_some_and(|p| !p.0.is_empty() && p.0 != id) {
+                let free = self.partial.iter().position(|p| p.0 == id).unwrap_or(self.partial.len());
+                self.moved = Some((i, free));
+            }
+            if let Some((from, to)) = self.moved
+                && from == i
+            {
+                i = to;
+            }
             if i > 64 {
                 continue;
             }
@@ -758,6 +804,7 @@ impl Parser {
                 o @ Value::Object(_) => slot.2 = o.to_string(),
                 _ => {}
             }
+            out.push(Piece::Call(slot.2.clone()));
         }
         if choice["finish_reason"] == json!("length") {
             r.cut = true;
@@ -768,6 +815,8 @@ impl Parser {
             r.stats.prompt = n as usize;
             r.stats.output = u["completion_tokens"].as_u64().unwrap_or(0) as usize;
             if let Some(c) = u["prompt_tokens_details"]["cached_tokens"].as_u64() {
+                r.stats.cached = c as usize;
+            } else if let Some(c) = u["prompt_cache_hit_tokens"].as_u64() {
                 r.stats.cached = c as usize;
             }
         }

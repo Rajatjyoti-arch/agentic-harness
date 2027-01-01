@@ -44,8 +44,13 @@ sahayak --effort high                        # let it think more
 
 While talking, `/model NAME` goes on with another model, also one from another provider
 (`/model openai/gpt-NAME`). Under each answer stands what it took: time, tokens read, reused and written, and
-with OpenRouter the price. A task that has used up `"task_tokens"` (now 1,000,000 new tokens; reused ones count
-a tenth, written ones five times) ends with what it has found, so that nobody wakes up to a bill.
+with OpenRouter the price.
+
+**Long tasks.** The whole window of the model is used, 1,000,000 tokens where it has them, and a task may take
+hundreds of steps. It keeps a plan that you can see. Before the window is full, the model writes down what it
+needs (your conditions, what is done and why, what is open) and goes on with that. When a task has used up
+`"task_tokens"` (now 2,000,000 new tokens; reused ones count a tenth, written ones five times), Sahayak asks
+you whether to go on. With `-p` it ends there and says what it has done, so that nobody wakes up to a bill.
 
 A key that is already in `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `DEEPSEEK_API_KEY`,
 `OPENROUTER_API_KEY`, `XAI_API_KEY`, `MISTRAL_API_KEY` or `GROQ_API_KEY` is used from there. One that you type
@@ -189,13 +194,13 @@ All of these are optional and go into the same file.
 | setting | meaning |
 |---|---|
 | `"mode": "auto"` | the mode to start in |
-| `"model": {"url": …, "model": …, "api": …, "key_env": …, "ctx": …, "effort": …}` | which model. `sahayak connect` writes this. `"ctx"` is how many tokens of its window are used, at most 200,000 at first, because each step sends all of it again. `"api"` is `anthropic`, `responses` (OpenAI), `openai` (all that speak like its older interface) or `ollama` |
+| `"model": {"url": …, "model": …, "api": …, "key_env": …, "ctx": …, "effort": …}` | which model. `sahayak connect` writes this. `"ctx"` is how many tokens of its window are used. Less is cheaper, because each step sends all of it again. `"api"` is `anthropic`, `responses` (OpenAI), `openai` (all that speak like its older interface) or `ollama` |
 | `"workers": [ … ]` | more model servers, in the same form. A swarm uses them all at once. `"key_env"` names the variable that holds a key |
 | `"think": true` | let a local model reason before each step |
 | `"browser": {"show": true}` | show the browser window |
 | `"search_url": "http://nas.local/search?q="` | your own search page |
 | `"offline": true` | the same as `--offline`: no web, no browser, and no network for commands. The model server and your MCP servers are still used |
-| `"command_minutes": 15`, `"max_steps": 25`, `"task_tokens": 1000000` | limits. A model behind a key may take 200 steps, and `task_tokens` is only for those |
+| `"command_minutes": 15`, `"max_steps": 25`, `"task_tokens": 2000000` | limits. `max_steps` is for local models, `task_tokens` for those behind a key |
 
 Skills in the usual `SKILL.md` layout are found in `.agents/skills`, `.claude/skills` and
 `~/.sahayak/skills`.

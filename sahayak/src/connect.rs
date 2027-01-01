@@ -18,9 +18,20 @@ pub async fn connect(ui: &Ui, home: &Path, who: &str, model: &str) -> Result<End
             let names: Vec<&str> = PROVIDERS.iter().map(|p| p.name).collect();
             format!("there is no provider \"{who}\". Use {}, local, or the address of a server", names.join(", "))
         })?;
-        let (offers, typed) = match cloud::key(p.key) {
-            Some(key) => (cloud::models(&p, &key).await?, None),
-            None => {
+        let old = cloud::key(p.key);
+        let offers = match &old {
+            Some(key) => Some(cloud::models(&p, key).await),
+            None => None,
+        };
+        let (offers, typed) = match offers {
+            Some(Ok(offers)) => (offers, None),
+            Some(Err(e)) if std::env::var(p.key).is_ok_and(|k| !k.trim().is_empty()) => {
+                return Err(format!("{e}\nThe key is from {} in your environment. Change it there", p.key));
+            }
+            failed => {
+                if let Some(Err(e)) = failed {
+                    ui.warn(&format!("The saved key: {e}"));
+                }
                 let key = ui.secret(&format!("API key for {} (hidden) › ", p.name)).await.ok_or("no key was given")?;
                 (cloud::models(&p, &key).await?, Some(key))
             }

@@ -198,6 +198,8 @@ pub struct Agent {
     names: Vec<String>,
     /// Tools from the shelf that the conversation explains.
     described: HashSet<String>,
+    /// What helpers have cost since the last reply.
+    spent: Stats,
     /// The steps that the model has set itself, and how far it is.
     plan: String,
     /// The conversation names all the other tools.
@@ -350,6 +352,7 @@ impl Agent {
             undo: Undo::new(session.dir.join("undo")),
             names: vec![],
             fixed: 0,
+            spent: Stats::default(),
             plan: String::new(),
             described: HashSet::new(),
             listed: false,
@@ -597,13 +600,14 @@ impl Agent {
         // A big model may need hundreds of steps. What they cost is the limit.
         let (max_steps, mut most, stuck) = {
             let c = self.shared.cfg.borrow();
-            if local { (c.max_steps, usize::MAX, 3) } else { (usize::MAX, c.task_tokens, 10) }
+            if local { (c.max_steps, usize::MAX, 3) } else { (usize::MAX, c.task_tokens / if self.helper { 4 } else { 1 }, 10) }
         };
         let (mut closing, mut nudged, mut cut, mut unreadable, mut again) = (false, false, 0, 0, 0);
         // The answers that were sent back, their problems, and how much had been changed and done by then.
         let mut sent: Vec<(String, Vec<Problem>, usize, usize)> = vec![];
         let (request, cwd) = (self.last_request.clone(), self.cwd.clone());
         loop {
+            t.stats.add(&std::mem::take(&mut self.spent));
             let mut dear = !closing && t.stats.worth() > most;
             if dear && self.ui.has_person() && !self.helper {
                 let so_far = format!(
@@ -796,7 +800,7 @@ impl Agent {
                 self.hand_over(t).await?;
             }
         }
-        let mut again = true;
+        let (mut again, mut lost) = (true, 0);
         loop {
             let new: usize = self.msgs[self.known.min(self.msgs.len())..].iter().map(memory::tokens).sum();
             let fixed = if self.known == 0 && !self.warmed.get() { self.fixed } else { 0 };
@@ -817,6 +821,12 @@ impl Agent {
                     state.learn(&self.llm.ep.model, &r.stats);
                     state.save(&self.shared.home);
                     return Ok(r);
+                }
+                Err(LlmError::Lost(why)) if !self.local() && lost < 3 => {
+                    lost += 1;
+                    // It has to be paid for all the same.
+                    t.stats.prompt += self.size();
+                    self.ui.quiet(&format!("{why}. Trying again"));
                 }
                 Err(LlmError::TooLong(_)) if again => {
                     again = false;

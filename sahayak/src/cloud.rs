@@ -78,10 +78,20 @@ pub fn named(who: &str) -> Option<Provider> {
 
 /// The model that `said` means: "openai/gpt-…", or only a name at the provider that is in use.
 pub async fn find(said: &str, now: Option<&Endpoint>) -> Result<Option<Endpoint>, String> {
-    let used = now.and_then(|m| PROVIDERS.iter().find(|p| p.url == m.url)).map(|p| (p, said));
-    // At OpenRouter "deepseek/…" is a name. It means DeepSeek itself only if there is a key for it.
+    let used = now.and_then(|m| PROVIDERS.iter().find(|p| p.url == m.url));
+    // At OpenRouter, Groq and in LM Studio "openai/…" is the name of a model.
+    match (used, now) {
+        (Some(p), _) if said.contains('/') => {
+            let offers = models(p, &key(p.key).unwrap_or_default()).await.unwrap_or_default();
+            if let Some(o) = offers.iter().find(|o| o.id == said) {
+                return Ok(Some(p.endpoint(o)));
+            }
+        }
+        (None, Some(m)) if crate::config::offered(&m.url).await.iter().any(|id| id == said) => return Ok(None),
+        _ => {}
+    }
     let named = split(said).filter(|(p, _)| used.is_none() || key(p.key).is_some());
-    let Some((p, name)) = named.or(used) else { return Ok(None) };
+    let Some((p, name)) = named.or(used.map(|p| (p, said))) else { return Ok(None) };
     let key = key(p.key).ok_or(format!("there is no key for {0}. Give it with: sahayak connect {0}", p.name))?;
     let known = models(p, &key).await?.into_iter().find(|o| o.id == name);
     // Some have short names that aren't in the list. The provider will say if this isn't one.
@@ -104,8 +114,8 @@ fn saved() -> BTreeMap<String, String> {
 
 /// A key by the name of its variable. One in the environment goes before a saved one.
 pub fn key(var: &str) -> Option<String> {
-    let set = std::env::var(var).ok().or_else(|| saved().remove(var));
-    set.map(|k| k.trim().to_string()).filter(|k| !k.is_empty())
+    let full = |k: String| Some(k.trim().to_string()).filter(|k| !k.is_empty());
+    std::env::var(var).ok().and_then(full).or_else(|| saved().remove(var).and_then(full))
 }
 
 pub fn any_key() -> bool {
@@ -166,6 +176,14 @@ fn offers(list: &Value) -> Vec<Offer> {
     all.into_iter().filter_map(one).collect()
 }
 
+/// How long to wait, as Google says it: "Please retry in 12.5s".
+pub fn wait(answer: &str) -> Option<u64> {
+    let rest = answer.split_once("retry in ")?.1;
+    let (n, unit) = rest.split_at(rest.find(|c: char| !c.is_ascii_digit() && c != '.')?);
+    let n: f64 = n.trim_end_matches('.').parse().ok()?;
+    unit.starts_with('s').then_some(n.ceil() as u64)
+}
+
 /// What a server says is wrong. Each has its own place for that.
 pub fn reason(answer: &str) -> String {
     let v: Value = serde_json::from_str(answer).unwrap_or_default();
@@ -209,9 +227,33 @@ fn echo<'a>(m: &'a Msg, by: &str) -> Option<&'a Value> {
     (echo["by"] == by && ids.iter().eq(calls.iter().map(|c| &c.id))).then_some(&echo["is"])
 }
 
+/// The id of a call as Mistral wants it: nine letters or digits. Others may have given it another.
+fn nine(id: &Value) -> Value {
+    let id = id.as_str().unwrap_or("");
+    if id.len() == 9 && id.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return id.into();
+    }
+    crate::receipts::hex(id.as_bytes())[..9].into()
+}
+
+/// The same for Anthropic, which takes no dots and colons.
+fn plain(id: &str) -> String {
+    id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect()
+}
+
 /// A message for OpenAI's older format, with what this model's provider has added to it.
 pub fn to_chat(m: &Msg, by: &str, url: &str) -> Value {
     let mut v = m.to_openai();
+    if url.contains("mistral.ai") {
+        v["tool_calls"].as_array_mut().into_iter().flatten().for_each(|c| c["id"] = nine(&c["id"]));
+        if v["tool_call_id"].is_string() {
+            v["tool_call_id"] = nine(&v["tool_call_id"]);
+        }
+    }
+    // Some refuse an empty one.
+    if v["role"] == "assistant" && v["tool_calls"].is_null() && v["content"].as_str().is_some_and(|t| t.trim().is_empty()) {
+        v["content"] = "(nothing)".into();
+    }
     let Some(Value::Object(extra)) = echo(m, by) else {
         // A call that Sahayak or another model has made. These two refuse one without their own sign.
         if v["tool_calls"].is_array() && url.contains("googleapis.com") {
@@ -253,15 +295,16 @@ pub fn to_anthropic(model: &str, effort: Option<&str>, ask: &Ask<'_>, think: boo
             Msg::User { text: t, .. } => add("user", vec![text(t)]),
             Msg::Tool { id, text, .. } => {
                 let text = if text.is_empty() { "(nothing)" } else { text };
-                add("user", vec![json!({"type": "tool_result", "tool_use_id": id, "content": text})]);
+                add("user", vec![json!({"type": "tool_result", "tool_use_id": plain(id), "content": text})]);
             }
             Msg::Assistant { text: t, calls, .. } => add(
                 "assistant",
                 match echo(m, model) {
                     Some(Value::Array(parts)) if !parts.is_empty() => parts.clone(),
                     _ => {
-                        let calls =
-                            calls.iter().map(|c| json!({"type": "tool_use", "id": c.id, "name": c.name, "input": c.args}));
+                        let calls = calls
+                            .iter()
+                            .map(|c| json!({"type": "tool_use", "id": plain(&c.id), "name": c.name, "input": c.args}));
                         let said = (!t.trim().is_empty() || calls.len() == 0).then(|| text(t));
                         said.into_iter().chain(calls).collect()
                     }
@@ -378,7 +421,10 @@ impl Parts {
                         return vec![Piece::Think(s("thinking"))];
                     }
                     "signature_delta" => grow(&mut part["signature"], &s("signature")),
-                    "input_json_delta" => self.args.push_str(&s("partial_json")),
+                    "input_json_delta" => {
+                        self.args.push_str(&s("partial_json"));
+                        return vec![Piece::Call(self.args.clone())];
+                    }
                     _ => {}
                 }
             }
@@ -417,7 +463,12 @@ impl Parts {
             }
             "response.reasoning_summary_text.delta" => return vec![Piece::Think(delta())],
             "response.reasoning_summary_text.done" => return vec![Piece::Think("\n".into())],
+            "response.function_call_arguments.delta" => {
+                self.args.push_str(&delta());
+                return vec![Piece::Call(self.args.clone())];
+            }
             "response.output_item.done" => {
+                self.args.clear();
                 let item = &v["item"];
                 if item["type"] == "function_call" {
                     let s = |k: &str| item[k].as_str().unwrap_or("").to_string();
@@ -441,7 +492,9 @@ impl Parts {
     pub fn finish(mut self, model: &str, r: &mut Reply) {
         // An empty text is refused when it comes back.
         self.parts.retain(|p| p["type"] != "text" || p["text"].as_str().is_some_and(|t| !t.trim().is_empty()));
-        if !self.parts.is_empty() && !r.cut {
+        // A thought without what follows from it is refused too.
+        let whole = self.parts.iter().any(|p| !["thinking", "redacted_thinking", "reasoning"].iter().any(|t| p["type"] == *t));
+        if whole && !r.cut {
             r.echo = json!({"by": model, "is": self.parts});
         }
     }
@@ -510,10 +563,22 @@ mod tests {
         assert_eq!([parts(signed), parts(other.clone()), parts(changed)], [2, 1, 1]);
         assert_eq!(ask(std::slice::from_ref(&other)).1["input"][0]["type"], "function_call");
 
+        let mistral = to_chat(&other, "a", "https://api.mistral.ai/v1");
+        let id = mistral["tool_calls"][0]["id"].as_str().unwrap();
+        let result = Msg::Tool { id: "c1".into(), name: "read".into(), text: "x".into(), receipt: 1 };
+        assert!(id.len() == 9 && to_chat(&result, "a", "https://api.mistral.ai/v1")["tool_call_id"] == id);
+
         let google = to_chat(&other, "a", "https://generativelanguage.googleapis.com/v1beta/openai");
         assert!(google["tool_calls"][0]["extra_content"]["google"]["thought_signature"].is_string());
         assert_eq!(to_chat(&other, "a", "https://api.deepseek.com/v1")["reasoning_content"], "");
         assert!(to_chat(&other, "a", "https://openrouter.ai/api/v1")["reasoning_content"].is_null());
+    }
+
+    #[test]
+    fn waits_as_long_as_the_server_says() {
+        assert_eq!(wait("Please check your plan and billing details. Please retry in 12.345s."), Some(13));
+        assert_eq!(wait("retry in 2h3m"), None);
+        assert_eq!(wait("busy"), None);
     }
 
     #[test]

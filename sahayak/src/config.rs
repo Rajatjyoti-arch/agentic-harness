@@ -273,10 +273,20 @@ pub async fn detect() -> Result<Endpoint, String> {
     Err("No model is set. Link an API key with: sahayak connect".into())
 }
 
+/// The models that a server nearby has, by their names.
+pub async fn offered(url: &str) -> Vec<String> {
+    let v = get(&format!("{}/v1/models", url.trim_end_matches('/').trim_end_matches("/v1"))).await.unwrap_or_default();
+    v["data"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str().map(str::to_string)).collect()
+}
+
 /// The model to use. What was asked for goes before the settings, and those before what is installed.
 pub async fn endpoint(cfg: &Config, url: Option<&str>, model: Option<&str>, ctx: Option<usize>) -> Result<Endpoint, String> {
     let cloud = match (url, model) {
-        (None, Some(m)) => crate::cloud::find(m, cfg.model.as_ref()).await?,
+        (None, Some(m)) => {
+            // Without settings, the server on this computer may have it.
+            let here = if cfg.model.is_none() && m.contains('/') { detect().await.ok() } else { None };
+            crate::cloud::find(m, cfg.model.as_ref().or(here.as_ref())).await?
+        }
         _ => None,
     };
     let (model, chosen) = (model.filter(|_| cloud.is_none()), cloud.as_ref().or(cfg.model.as_ref()));
@@ -311,6 +321,7 @@ pub async fn endpoint(cfg: &Config, url: Option<&str>, model: Option<&str>, ctx:
     if let Some(m) = model {
         ep.model = m.to_string();
     }
+    ep.effort = ep.effort.or(cfg.model.as_ref().and_then(|m| m.effort.clone()));
     if let Some(c) = ctx {
         ep.ctx = c;
     }

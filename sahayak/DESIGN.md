@@ -239,10 +239,14 @@ that is where their newest models take tools and keep their thoughts. All others
   (`echo`). Some providers refuse a request without them. They only go to the model they came from, and only
   while the calls in the message are still the same ones.
 - **A server with a key is never "local"**, also at a nearby address: a proxy passes everything on to a big model.
-  Then the limits made for small models are wider: more steps, more calls in a reply, more of a result, no
-  temperature, and the provider's own limit for an answer.
-- **The window** comes from the provider's list, but at most 200,000 tokens are used, because each step sends all of
-  it again. `ctx` in the settings changes that.
+  Then the guards made for small models are off: no temperature, no limit on steps, no starting over after failed
+  tests, no tests after every single change. What a task costs is the limit (`task_tokens`), and helpers
+  count towards it.
+- **The window** comes from the provider's list. When five sixths are used, the model writes a handover. The
+  conversation starts again with that, the earlier requests and the plan. What tools have shown until
+  then still counts as proof. Small models can't do this well, so theirs is shortened by rule (see Memory).
+- **Trouble on the way** doesn't end a task: a busy server, a limit per minute or a broken connection is tried
+  again, and what the lost reply cost is counted.
 - **Keys** come from the environment or from `keys.json` in Sahayak's folder, which counts as private like
   `~/.ssh`. `connect` saves a key only after the provider has accepted it.
 
