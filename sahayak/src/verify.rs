@@ -638,9 +638,16 @@ fn changing(words: &[&str]) -> bool {
 /// "Can you look into it?" may want one.
 pub fn only_asks(request: &str) -> bool {
     let low = request.trim().to_lowercase().replace('’', "'");
-    let orders =
-        ["can you", "could you", "would you", "will you", "do you mind", "what about", "how about", "why not", "why don't"];
-    low.ends_with('?') && !changing(&words(&low)) && !orders.iter().any(|o| low.contains(o))
+    let orders = [
+        "can you", "could you", "would you", "will you", "do you mind", "what about", "how about", "why not", "why don't",
+        "can we", "could we", "shall we",
+    ];
+    // "Sort the names, ok?" is no question.
+    let last = sentences(&low).pop().unwrap_or_default();
+    let begins =
+        ["can", "could", "should", "would", "any", "anything", "am", "if", "whose", "isn't", "aren't", "doesn't", "don't"];
+    let asks = words(last).iter().take(3).any(|w| QUESTION.contains(w) || begins.contains(w));
+    low.ends_with('?') && asks && !changing(&words(&low)) && !orders.iter().any(|o| low.contains(o))
 }
 
 /// Whether the answer announces a change that nobody has ordered. Who asks what is wrong with a file
@@ -1766,9 +1773,16 @@ mod tests {
         for q in ["Is there anything wrong with config.yaml?", "The server doesn't start. Why?", "What does a.py do?"] {
             assert!(only_asks(q), "{q}");
         }
-        for q in
-            ["Can you look into it?", "Could a.py be faster? Change it", "Why don't you sort it?", "Fix a.py, ok?", "Sort it"]
-        {
+        for q in [
+            "Can you look into it?",
+            "Could a.py be faster? Change it",
+            "Why don't you sort it?",
+            "Fix a.py, ok?",
+            "Sort it",
+            "Sort the names in a.txt, ok?",
+            "Can we sort the names in a.txt?",
+            "Increase the timeout in a.txt to 60, please?",
+        ] {
             assert!(!only_asks(q), "{q}");
         }
         assert_eq!(check("Translate to English: Ich werde morgen kommen", "I will come tomorrow.", &[], ""), vec![]);
