@@ -135,6 +135,15 @@ fn parse() -> Result<Option<Args>, String> {
 }
 
 fn main() -> ExitCode {
+    // On Windows the first thread has a stack of only 1 MB.
+    match std::thread::Builder::new().stack_size(8 << 20).spawn(start).map(|t| t.join()) {
+        Ok(Ok(code)) => code,
+        Ok(Err(_)) => ExitCode::FAILURE, // it has already said why
+        Err(e) => fail(&e.to_string()),
+    }
+}
+
+fn start() -> ExitCode {
     let args = match parse() {
         Ok(Some(a)) => a,
         Ok(None) => return ExitCode::SUCCESS,
