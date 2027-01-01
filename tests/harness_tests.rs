@@ -4364,3 +4364,67 @@ async fn test_11e_a_link_in_src_leads_nowhere_else() {
     }
     let _ = fs::remove_dir_all(&workspace);
 }
+
+#[tokio::test]
+async fn test_11e_every_repair_that_passes_all_tests_can_end() {
+    let doc = "/// ```\n/// assert_eq!(adder::add(2, 3), 5);\n/// ```\n";
+    let mine = "#[test]\nfn mine() {\n    assert_eq!(super::add(1, 1), 2);\n}\n";
+    let gone = "#[cfg(any())]\n";
+    let unit = "#[cfg(test)]\nmod tests {\n    #[test]\n    fn zero() {\n        assert_eq!(super::add(0, 0), 0);\n    }\n}\n";
+    let panics = "#[test]\n#[should_panic]\nfn overflows() {\n    adder::add(i64::MAX, 1);\n}\n";
+    for (name, before, after, more, fine) in [
+        ("panic", WRONG_ADD.into(), RIGHT_ADD.into(), panics, true),
+        (
+            "doc",
+            format!("{doc}{WRONG_ADD}"),
+            format!("//! Adds.\n\n{doc}{RIGHT_ADD}"),
+            "",
+            true,
+        ),
+        (
+            "more",
+            WRONG_ADD.into(),
+            format!("{RIGHT_ADD}\n#[cfg(test)]\nmod tests {{\n{mine}}}\n"),
+            "",
+            true,
+        ),
+        // But not if one is missing.
+        (
+            "gone",
+            format!("{WRONG_ADD}{unit}"),
+            format!("{RIGHT_ADD}{gone}{unit}"),
+            "",
+            false,
+        ),
+    ] {
+        let (workspace, policy, tools) = broken_crate(&format!("11e_ends_{name}"));
+        fs::write(workspace.join("src/lib.rs"), before).unwrap();
+        let test = workspace.join("tests/add.rs");
+        fs::write(&test, fs::read_to_string(&test).unwrap() + more).unwrap();
+        let output = run_agent_with_verification(
+            &MockModel::with_responses(vec![
+                write("src/lib.rs", &after),
+                Message::assistant_text("Fixed."),
+            ]),
+            &tools,
+            "Fix it",
+            policy.as_ref(),
+            Some(VerificationConfig::default()),
+            9,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let said = format!("{:?}", output.history);
+        assert_eq!(
+            output.stop_reason == StopReason::Stop,
+            fine,
+            "{name}: {said}"
+        );
+        assert_eq!(
+            said.contains("[These tests did not run: tests::zero]"),
+            !fine
+        );
+        let _ = fs::remove_dir_all(&workspace);
+    }
+}

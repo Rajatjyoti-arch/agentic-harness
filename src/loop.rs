@@ -1009,7 +1009,21 @@ async fn verify(
             let time = start.elapsed();
             Verification::Passed(format!("in {time:?}]\n{}", shorten(out, context_window)))
         }
-        Ok(out) => Verification::Failed("REPAIR REQUIRED", shorten(out, context_window)),
+        Ok(out) => {
+            // If all that ran has passed, nothing else in the report says what is wrong.
+            let missing = match out.contains("Exit Code: 0") {
+                true => missing_tests(baseline, &passed_tests(&out)),
+                false => Vec::new(),
+            };
+            let mut report = shorten(out, context_window);
+            if !missing.is_empty() {
+                report.push_str(&format!(
+                    "\n[These tests did not run: {}]",
+                    missing.join(", ")
+                ));
+            }
+            Verification::Failed("REPAIR REQUIRED", report)
+        }
         Err(err) => Verification::Failed("EXECUTION ERROR", err),
     }
 }
@@ -1051,6 +1065,17 @@ pub fn extract_test_names(output: &str) -> std::collections::HashSet<String> {
     names
 }
 
+/// The names of all tests that have passed.
+fn passed_tests(output: &str) -> std::collections::HashSet<String> {
+    let passed = |l: &str| {
+        l.trim()
+            .strip_prefix("test ")?
+            .strip_suffix(" ... ok")
+            .map(str::to_string)
+    };
+    output.lines().filter_map(passed).collect()
+}
+
 /// Extracts all test names from `cargo test -- --list` output.
 ///
 /// Parses lines ending with `: test` (e.g. `test_foo: test` or `tests::test_foo: test`).
@@ -1077,8 +1102,7 @@ pub fn extract_test_names_from_list(output: &str) -> std::collections::HashSet<S
 ///    - Requires exactly 0 failed, 0 ignored, and 0 filtered out.
 ///    - Validates that each individual test `test <name> ... ok` appears exactly once with unique names.
 /// 3. If a pristine baseline test suite was captured:
-///    - Every baseline test name must be present in the passed test names set exactly once.
-///    - Total passed must equal the baseline test count.
+///    - Every baseline test must be among the passed ones. More tests may pass than that.
 ///    - Any deleted test or #[ignore] test causes verification to FAIL.
 pub fn verify_libtest_summary(
     output: &str,
@@ -1161,20 +1185,40 @@ pub fn verify_libtest_summary(
         return false;
     }
 
-    // 6. If baseline test suite was captured, require EVERY baseline test name present exactly once
-    if let Some(expected_baseline) = baseline
-        && !expected_baseline.is_empty()
-    {
-        if total_passed != expected_baseline.len() || passed_names.len() != expected_baseline.len()
-        {
-            return false;
-        }
-        for base_name in expected_baseline {
-            if !passed_names.contains(base_name) {
-                return false;
-            }
-        }
-    }
+    // 6. If baseline test suite was captured, require EVERY baseline test. The model may add more.
+    baseline.is_none_or(|expected| missing_tests(expected, &passed_names).is_empty())
+}
 
-    true
+/// The tests of `expected` that are not in `passed`.
+fn missing_tests(
+    expected: &std::collections::HashSet<String>,
+    passed: &std::collections::HashSet<String>,
+) -> Vec<String> {
+    // A run adds "should panic" to a name that `--list` has without it, and the name of a documentation
+    // test contains its line, which changes with every line that is added above it.
+    let plain = |name: &String| {
+        let name = [" - should panic", " - compile fail", " - compile"]
+            .iter()
+            .find_map(|end| name.strip_suffix(end))
+            .unwrap_or(name);
+        match name.rsplit_once(" (line ") {
+            Some((item, line)) if line.ends_with(')') => item.to_string(),
+            _ => name.to_string(),
+        }
+    };
+    let mut there: Vec<String> = passed.iter().map(plain).collect();
+    let mut missing: Vec<String> = expected
+        .iter()
+        .filter(|name| match there.iter().position(|p| *p == plain(name)) {
+            // Each one stands for one test only.
+            Some(i) => {
+                there.swap_remove(i);
+                false
+            }
+            None => true,
+        })
+        .cloned()
+        .collect();
+    missing.sort();
+    missing
 }
