@@ -676,14 +676,24 @@ pub fn needs_action(request: &str) -> bool {
     let asks = |i: usize| words.get(i).is_some_and(|w| QUESTION.contains(w));
     let question = asks(0) || low.starts_with("tell me ") && asks(2);
     let target = scan::facts(request).iter().any(|f| matches!(f.kind, Kind::Ip | Kind::Url | Kind::Path | Kind::Host));
-    if !target && ONLY_HERE.iter().any(|p| low.contains(p)) {
+    // "Which command shows who is logged in?", "What is the fastest way to ...", "Is a USB stick in use ...?"
+    let pair = |a: &[&str], b: &[&str]| words.windows(2).any(|w| a.contains(&w[0]) && b.contains(&w[1]));
+    let asks_how = pair(&["command", "way", "shortcut"], &["to", "for", "that", "shows", "lists", "prints", "displays"]);
+    let mine = has(&["my", "this", "here", "these", "our", "me"]);
+    let general = has(&["a", "an", "mean", "means"]) && !mine && (question || first(&["describe", "explain"]));
+    if !target && question && asks_how {
+        return false;
+    }
+    if !target && !general && ONLY_HERE.iter().any(|p| low.contains(p)) {
         return true;
     }
     // "Explain this code: ..." has all that it takes in it.
     let brings = |sep: &str| low.split_once(sep).is_some_and(|(_, text)| text.split_whitespace().count() > 1);
-    let itself =
-        first(&["explain", "summarize", "summarise", "review", "translate", "improve", "describe", "analyze", "analyse"])
-            && (brings(": ") || brings("\n"));
+    let itself = first(&["describe", "explain"]) && general
+        || first(&[
+            "explain", "summarize", "summarise", "review", "translate", "improve", "describe", "analyze", "analyse", "shorten",
+            "proofread", "format", "rephrase",
+        ]) && [": ", "\n", " '", " \"", " \u{201c}"].into_iter().any(brings);
     if !target
         && (itself
             || has(&["poem", "story", "joke", "essay", "haiku", "song"])
@@ -2292,6 +2302,13 @@ mod tests {
             "Explain this code: for i in range(3): print(i)",
             "Summarize this document:\nThe numbers went up by five percent.",
             "What is the command to list files?",
+            "What is the git command to undo the last commit?",
+            "Which command shows who is logged in on Linux?",
+            "What does the error 'address already in use' mean?",
+            "Describe what a Docker container is.",
+            "Translate 'The server is down' into German.",
+            "Shorten this sentence: The database server was not reachable for one hour.",
+            "What is a good commit message for a typo in the readme?",
             "What is the volume of a sphere?",
             "How many stars are in space?",
             "Is running healthy?",
