@@ -1331,13 +1331,16 @@ fn let_nothing_through(before: &str, pipeline: &str, got: &str) -> Option<String
         format!(", such as: {}", some.join(" | "))
     };
     let long = |w: &Vec<String>| w.iter().any(|w| w == "ls") && w.iter().any(|w| w.starts_with('-') && w.contains('l'));
-    let why = match filter.contains("grep") && filter.contains('^') {
+    // In [^/] it means "anything but".
+    let start = filter.match_indices('^').map(|(i, _)| i).find(|i| !filter[..*i].ends_with('['));
+    let why = match filter.contains("grep") && start.is_some() {
         true if policy::parts(before).last().is_some_and(long) => {
             ". Lines of ls -l begin with the rights, not with the size or the name"
         }
-        true if lines.iter().all(|l| l.starts_with(['/', '.'])) => {
-            &format!(". These lines begin with a folder. This looks at the names: {}", filter.replacen('^', "/", 1))
-        }
+        true if lines.iter().all(|l| l.starts_with(['/', '.'])) => &format!(
+            ". These lines begin with a folder. This looks at the names: {}",
+            start.map_or(String::new(), |i| format!("{}/{}", &filter[..i], &filter[i + 1..]))
+        ),
         _ => "",
     };
     Some(format!("[`{filter}` let nothing through. It got {} line(s){such}{why}]", lines.len()))

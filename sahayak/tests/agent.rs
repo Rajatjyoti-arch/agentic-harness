@@ -932,6 +932,7 @@ fn explains_what_a_result_does_not_show() {
             ("seq 20 | grep '^x'", "It got 20 line(s), such as: 2 | 11 | 20]"),
             ("cat a.log none | grep '^x'", "[`grep '^x'` let nothing through. It got "),
             ("ls | grep blank | xargs cat", "[\"a blank\" has a blank in its name"),
+            ("find . -name a.log | grep '/[^/]*[.]zip'", "let nothing through. It got 1 line(s): ./a.log]"),
             ("find . -name '*.log' -exec ls -l {} \\; | grep '^[0-9]'", "[`grep '^[0-9]'` let nothing through. It got 2 line(s)"),
             ("cat a.log | grep '^x' | xargs -I {} sh -c 'echo {}'", "[`grep '^x'` let nothing through. It got 2 line(s)"),
             ("for f in *.log; do echo \"$(wc -l < $f)\"; done", "[*.log leaves out 1 more with such a name: sub/b.log]"),
