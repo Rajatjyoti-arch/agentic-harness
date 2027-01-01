@@ -189,10 +189,17 @@ pub fn in_brackets(cmd: &str) -> Option<String> {
     let end = last + first(&cmd[last..], &actions)?;
     // "-type f" in front counts for all of them, but not if each has its own.
     let own = if cmd[one..].contains(" -type ") { "-type " } else { "-name " };
-    let start = first(&cmd[..one], &[own, "-name ", "-iname ", "-path "])?;
-    let fine = cmd[..last].contains(['(', '|']) || first(&cmd[..last], &actions).is_some();
-    (cmd.trim_start().starts_with("find ") && !fine)
-        .then(|| format!("{} \\({} \\){}", &cmd[..start], &cmd[start..end], &cmd[end..]))
+    let start = first(&cmd[..one], &[own, "-name ", "-iname "])?;
+    // What leaves out a folder or a name has its `-o` on purpose.
+    let meant = first(&cmd[..end], &["-prune", "-not ", "! ", "-path "]).is_some();
+    let fine = cmd[..last].contains(['(', '|']) || first(&cmd[..last], &actions).is_some() || meant;
+    // An age or a size behind the last name is meant for all of them.
+    let name = last + cmd[last..end].rfind("name ")? + 5;
+    let names = name + cmd[name..end].find(" -").unwrap_or(end - name);
+    let whole = |s: &str| s.matches('\'').count() % 2 == 0 && s.matches('"').count() % 2 == 0;
+    let clear = names == end || !cmd[names..end].contains(" -type ");
+    (cmd.trim_start().starts_with("find ") && !fine && clear && whole(&cmd[start..names]))
+        .then(|| format!("{} \\({} \\){}", &cmd[..start], &cmd[start..names], &cmd[names..]))
 }
 
 /// Whether a command divides whole numbers and drops the rest: 40 / 11 gives 3.
@@ -1182,6 +1189,10 @@ mod tests {
             ),
             ("find . -name a -o -name b -print0 | xargs -0 wc", "find . \\( -name a -o -name b \\) -print0 | xargs -0 wc"),
             ("find . -type f -name a -o -type d -name b -delete", "find . \\( -type f -name a -o -type d -name b \\) -delete"),
+            (
+                "find . -name '*.log' -o -name '*.tmp' -mtime +30 -delete",
+                "find . \\( -name '*.log' -o -name '*.tmp' \\) -mtime +30 -delete",
+            ),
         ] {
             assert_eq!(in_brackets(cmd).as_deref(), Some(all));
         }
@@ -1192,6 +1203,11 @@ mod tests {
             "find . -name a | grep -o x",
             "find . -name a -exec grep -o x {} \\;",
             "ls -o -l",
+            "find . -path ./keep -prune -o -name '*.tmp' -exec rm -rf {} +",
+            "find . -name keep -prune -o -name '*.js' -print",
+            "find . ! -name '*.txt' -o -name '*.bak' -delete",
+            "find . -name a -o -name b -type d -delete",
+            "find . -name 'a -b' -o -name 'c -d' -delete",
         ] {
             assert_eq!(in_brackets(fine), None, "{fine}");
         }
