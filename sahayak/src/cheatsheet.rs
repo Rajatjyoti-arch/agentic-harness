@@ -276,8 +276,11 @@ pub fn fit(request: &str, folder: Option<&str>, git: bool) -> String {
 
     // "All files in x, but not in its subfolders"
     let but = ["not", "don't", "no", "without", "except", "excluding", "ignore", "ignoring", "skip"];
-    let without = |i: usize| low[..i].iter().rev().take(4).any(|w| but.contains(w));
-    let flat = low.iter().enumerate().any(|(i, w)| SUBFOLDERS.contains(w) && without(i));
+    // "Don't forget the subfolders", "not only here", "no matter in which subfolder"
+    let too = ["forget", "skip", "ignore", "leave", "miss", "omit", "exclude", "only", "just", "matter"];
+    let all = low.windows(2).any(|w| but.contains(&w[0]) && too.contains(&w[1]));
+    let without = |i: usize| !all && low[..i].iter().rev().take(4).any(|w| but.contains(w));
+    let flat = low.iter().enumerate().any(|(i, w)| SUBFOLDERS.contains(w) && low[i.max(1) - 1] != "all" && without(i));
 
     // Puts in what the request says. A line that needs something else is left out.
     let fill = |line: &str, phrase: &str| {
@@ -447,6 +450,14 @@ mod tests {
             "all files here and in its subfolders",
         ] {
             assert_eq!(fit(other, Some("."), false), "", "{other}");
+        }
+        for too in [
+            "and don't forget the subfolders",
+            "no matter in which subfolder they are",
+            "not only in this folder but also in subfolders",
+            "without asking in all subfolders",
+        ] {
+            assert!(!fit(&format!("find all .log files here, {too}"), Some("."), false).contains("maxdepth"), "{too}");
         }
         let flat = fit("which *.md files contain 'foo'? Don't look into subfolders", Some("."), false);
         assert!(flat.contains(":\nfind . -maxdepth 1 -type f -name '*.md'   (only "), "{flat}");
