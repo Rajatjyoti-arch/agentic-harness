@@ -212,6 +212,22 @@ pub fn new_id() -> String {
     format!("{}-{:x}{:02x}", unix_ms(), std::process::id() & 0xffff, n & 0xff)
 }
 
+/// How many letters fit in a row of the terminal.
+pub fn columns() -> usize {
+    #[cfg(unix)]
+    {
+        // SAFETY: the call only fills in this plain struct.
+        let (ok, size) = unsafe {
+            let mut w: libc::winsize = std::mem::zeroed();
+            (libc::ioctl(libc::STDERR_FILENO, libc::TIOCGWINSZ, &mut w) == 0, w)
+        };
+        if ok && size.ws_col > 0 {
+            return size.ws_col.into();
+        }
+    }
+    80 // shortcut: on Windows always, until somebody misses it there
+}
+
 /// Lets old Windows consoles show colours. Nothing to do elsewhere.
 pub fn enable_colors() {
     #[cfg(windows)]

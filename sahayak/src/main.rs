@@ -312,7 +312,18 @@ async fn ended() {
 
 async fn talk(mut agent: Agent, shared: &Rc<Shared>, llm: &Rc<Llm>, ui: &Ui, first: String) {
     let home = shared.home.clone();
-    ui.line(&format!("{}  {}", llm.ep.model, agent.cwd().display()));
+    let speed = State::load(&home).speed.get(&llm.ep.model).copied().unwrap_or_default();
+    let fast = if speed.read > 0.0 {
+        format!(", reads {:.0} and writes {:.1} a second", speed.read, speed.write)
+    } else {
+        String::new()
+    };
+    ui.hello(&[
+        ("model", format!("{}, {} tokens{fast}", llm.ep.model, text::count(llm.ep.ctx))),
+        ("folder", agent.cwd().display().to_string()),
+        ("memory", format!("{} free, this program uses {} MB", gb(sys::ram().1), sys::own_peak() / 1_048_576)),
+        ("help", "/help, and Ctrl-C to stop a task".into()),
+    ]);
     if exec::Shell::here() == exec::Shell::Sh && !exec::sandbox_available() {
         ui.warn("commands are not sandboxed. Install bubblewrap: sudo pacman -S bubblewrap");
     }

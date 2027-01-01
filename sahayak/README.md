@@ -7,13 +7,10 @@ agents. It is one 5 MB program that needs about 8 MB of RAM, so your memory goes
 Every answer is checked against what really ran. If the model claims something that no tool showed,
 Sahayak tells you.
 
-```
-ask › use the kali mcp and scan all open ports on 127.0.0.1
-▸ kali_port_scan 127.0.0.1 1-65535
-  ✓ r1  3.1s  Host 127.0.0.1 is up. 65535 ports scanned.
-Two ports are open on 127.0.0.1: 18088 and 19099.
-checked against r1 · 35.3s · read 1.4k tokens (1.0k reused) · wrote 74
-```
+![Sahayak fixes a failing test and adds up a column of a CSV file](docs/demo.gif)
+
+That is a real session with `qwen3:4b-instruct` on a processor without a graphics card. Waiting is played
+twelve times faster; the times under the answers are the real ones.
 
 ## Install on Arch Linux
 

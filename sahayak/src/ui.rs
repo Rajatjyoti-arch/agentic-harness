@@ -3,6 +3,8 @@
 
 use crate::acp::App;
 use crate::llm::Live;
+use crate::look::{self, Markdown, OWN, Wrap};
+use crate::sys::columns;
 use crate::text::{count, one_line, printable, secs};
 use rustyline::config::Behavior;
 use rustyline::{DefaultEditor, error::ReadlineError};
@@ -38,12 +40,18 @@ pub struct Ui {
     /// A half-written line is on the screen: a status that can be wiped, or streamed text.
     open: Rc<Cell<Open>>,
     keyboard: Option<Rc<Mutex<Option<DefaultEditor>>>>,
-    /// The program that shows it all instead of the terminal, and the id of the tool call that runs.
+    /// The program that shows it all instead of the terminal, and the id of the tool call that runs. On
+    /// the terminal: what of that call is on the screen.
     app: Option<Rc<App>>,
     call: Rc<RefCell<String>>,
     /// The reply so far, to hide tool calls that a model writes as text.
     reply: Rc<RefCell<String>>,
     thinking: Rc<Cell<Option<(Instant, usize)>>>,
+    /// What of the reply is on the screen, if that has colours.
+    markdown: Rc<RefCell<(Markdown, Wrap)>>,
+    /// The user has seen the change that runs, because it needed a yes.
+    seen: Rc<Cell<bool>>,
+    pretty: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -74,9 +82,13 @@ impl Ui {
                 Some(Rc::new(Mutex::new(Some(e))))
             })
             .flatten();
+        let color = std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none();
         Self {
             show,
-            color: std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none(),
+            color,
+            pretty: color && std::io::stdout().is_terminal(),
+            markdown: Rc::default(),
+            seen: Rc::default(),
             tag: String::new(),
             open: Rc::new(Cell::new(Open::No)),
             keyboard,
@@ -106,16 +118,31 @@ impl Ui {
     }
 
     fn paint(&self, code: &str, s: &str) -> String {
-        if self.color { format!("\x1b[{code}m{s}\x1b[0m") } else { s.to_string() }
+        if self.color { look::paint(code, s) } else { s.to_string() }
     }
 
     fn close(&self) {
         match (self.open.replace(Open::No), &self.app) {
             (Open::Text, Some(app)) => app.say("\n\n"),
+            (Open::Text, None) if self.pretty => out(&(self.rest() + "\n\n")),
             (Open::Text, None) => out("\n"),
             (Open::Status, None) => eprint!("\r\x1b[2K"),
             _ => {}
         }
+    }
+
+    /// The next part of an answer, as it is shown.
+    fn styled(&self, s: &str) -> String {
+        let mut both = self.markdown.borrow_mut();
+        let s = both.0.add(s);
+        both.1.add(&s, columns())
+    }
+
+    /// What of an answer was held back.
+    fn rest(&self) -> String {
+        let mut both = self.markdown.borrow_mut();
+        let s = both.0.end();
+        both.1.add(&s, columns()) + &both.1.end(columns())
     }
 
     pub fn line(&self, s: &str) {
@@ -135,6 +162,7 @@ impl Ui {
     fn raw(&self, s: &str) {
         if self.show {
             self.close();
+            let s = if self.color { look::wrap(s, columns()) } else { s.to_string() };
             let _ = writeln!(std::io::stderr(), "{}{s}", self.tag);
         }
     }
@@ -146,9 +174,24 @@ impl Ui {
 
     /// The line under an answer.
     pub fn footer(&self, s: &str) {
-        match &self.app {
-            Some(app) => app.say(&format!("\n\n*{}*", printable(s))),
-            None => self.quiet(s),
+        match (&self.app, s.strip_prefix("checked ")) {
+            (Some(app), _) => app.say(&format!("\n\n*{}*", printable(s))),
+            (None, Some(rest)) if self.color => {
+                let (by, cost) = rest.split_once(" · ").unwrap_or((rest, ""));
+                let by = self.paint("1;38;5;114", &format!("✓ checked {}", printable(by)));
+                self.raw(&format!("{by}{}", self.paint("2", &format!(" · {}", printable(cost)))));
+            }
+            (None, _) => self.quiet(s),
+        }
+    }
+
+    /// What is seen at the start: the name, and a few facts with their titles.
+    pub fn hello(&self, facts: &[(&str, String)]) {
+        if self.color {
+            self.raw(&format!("\n{}\n", look::sign(columns())));
+        }
+        for (title, fact) in facts {
+            self.raw(&format!("  {} {}", self.paint("2", &format!("{title:<8}")), printable(fact)));
         }
     }
 
@@ -157,17 +200,23 @@ impl Ui {
             self.close();
             app.say(&format!("\n\n**!** {}\n\n", printable(s)));
         }
-        self.raw(&format!("{} {}", self.paint("33", "!"), printable(s)));
+        self.raw(&format!("{} {}", self.paint("1;33", "!"), printable(s)));
     }
 
     /// Announces a tool call before it runs.
     pub fn step(&self, tool: &str, detail: &str, args: &Value) {
-        let detail = one_line(detail, 110);
+        // What goes into a file is shown when it is done, or when the user is asked.
+        let first = detail.lines().next().unwrap_or("");
+        let room = if self.color { columns().saturating_sub(tool.len() + 6) } else { 110 };
+        let detail = one_line(if matches!(tool, "write" | "edit") { first } else { detail }, room.min(110));
         if let Some(app) = &self.app {
             self.close();
             *self.call.borrow_mut() = app.step(tool, &format!("{}{tool} {}", self.tag, printable(&detail)), args);
         }
-        self.raw(&format!("{} {} {}", self.paint("36", "▸"), self.paint("1", &printable(tool)), printable(&detail)));
+        if self.app.is_none() {
+            self.call.borrow_mut().clone_from(&detail);
+        }
+        self.raw(&format!("{} {}  {}", self.paint(OWN, "●"), self.paint("1", &printable(tool)), printable(&detail)));
     }
 
     /// `change` is a file that was changed, with what was in it before and what is now.
@@ -175,16 +224,29 @@ impl Ui {
         if let Some(app) = &self.app {
             app.done(&self.call.borrow(), ok, receipt, output, change);
         }
+        self.call.borrow_mut().clear();
+        let seen = self.seen.replace(false);
         let note = one_line(output.lines().find(|l| !l.trim().is_empty()).unwrap_or(""), 90);
         let mark = if ok { self.paint("32", "✓") } else { self.paint("31", "✗") };
-        self.raw(&format!("  {mark} {}", self.paint("2", &format!("r{receipt}  {}  {}", secs(ms), printable(&note)))));
+        let more = self.paint("2", &format!("r{receipt}  {}  {}", secs(ms), printable(&note)));
+        self.raw(&format!("{} {mark} {more}", self.paint("2", "╰")));
+        if let Some((_, old, new)) = change.filter(|_| ok && self.color && !seen) {
+            let lines = look::change(&printable(old.unwrap_or("")), &printable(new), columns());
+            if !lines.is_empty() {
+                self.raw(&lines);
+            }
+        }
     }
 
     /// A line that the next output replaces.
     pub fn status(&self, s: &str) {
+        self.status_raw(&printable(s));
+    }
+
+    fn status_raw(&self, s: &str) {
         if self.show && self.color && self.open.get() != Open::Text {
             // Without line breaks, because only one row can be wiped again.
-            eprint!("\r\x1b[2K\x1b[?7l{}{}\x1b[?7h", self.tag, self.paint("2", &printable(s)));
+            eprint!("\r\x1b[2K\x1b[?7l{}{}\x1b[?7h", self.tag, self.paint("2", s));
             let _ = std::io::stderr().flush();
             self.open.set(Open::Status);
         }
@@ -211,7 +273,9 @@ impl Ui {
                 let guess = tokens as f64 / rate * 1000.0;
                 let about =
                     if rate > 0.0 && guess > 3000.0 { format!(" of about {}", secs(guess as u64)) } else { String::new() };
-                self.status(&format!("reading {left}… {}{about}", secs(ms)));
+                let part = if total > 0 { done as f64 / total as f64 } else { ms as f64 / guess };
+                let bar = if rate > 0.0 || total > 0 { look::bar(part.min(0.99)) + " " } else { String::new() };
+                self.status_raw(&format!("{bar}{}", self.paint("2", &format!("reading {left}… {}{about}", secs(ms)))));
                 // A program can't replace a line, so it gets one if this takes long.
                 if let Some(app) = self.app.as_ref().filter(|_| ms > 3000 && self.open.get() == Open::No) {
                     app.think(&format!("{}reading {left}{about}\n", self.tag));
@@ -254,6 +318,8 @@ impl Ui {
                 let new = printable(if first { so_far } else { s });
                 match &self.app {
                     Some(app) => app.say(&new),
+                    // A little room between what was done and what is said.
+                    None if self.pretty => out(&(if first { "\n" } else { "" }.to_string() + &self.styled(&new))),
                     None => out(&new),
                 }
                 self.open.set(Open::Text);
@@ -277,7 +343,10 @@ impl Ui {
             return;
         }
         // A script gets it unchanged.
-        let safe = std::io::stdout().is_terminal().then(|| printable(s));
+        let safe = std::io::stdout().is_terminal().then(|| match self.pretty {
+            true => format!("\n{}{}\n", self.styled(&printable(s)), self.rest()),
+            false => printable(s),
+        });
         out(&format!("{}\n", safe.as_deref().unwrap_or(s)));
     }
 
@@ -301,7 +370,16 @@ impl Ui {
     }
 
     pub async fn request(&self, mode: &str, history: &Path) -> Input {
-        let got = self.read(format!("\n{mode} › ")).await;
+        let prompt = match self.color {
+            true => {
+                format!("\n{} {} ", self.paint(&format!("7;{OWN}"), &format!(" {mode} ")), self.paint(&format!("1;{OWN}"), "›"))
+            }
+            false => format!("\n{mode} › "),
+        };
+        let got = self.read(prompt).await;
+        if self.color {
+            self.raw("");
+        }
         if let (Input::Line(l), Some(k)) = (&got, &self.keyboard)
             && let Some(e) = k.lock().await.as_mut()
             && !l.trim().is_empty()
@@ -322,15 +400,24 @@ impl Ui {
         if !self.has_person() {
             return Answer::No("nobody is here to approve this".into());
         }
-        // The short line above may have cut something off.
-        if what.contains('\n') || what.chars().count() > 110 {
-            self.line(what);
+        // The line above may have cut something off, or there is none.
+        let shown = self.call.borrow().clone();
+        self.seen.set(true);
+        if shown != what {
+            let color = |l: &str| match l.trim_start().chars().next() {
+                Some('+') => self.paint("38;5;114", l),
+                Some('-') => self.paint("38;5;203", l),
+                _ => l.to_string(),
+            };
+            let rest = what.strip_prefix(&format!("{shown}\n")).unwrap_or(what);
+            self.raw(&printable(rest).lines().map(color).collect::<Vec<_>>().join("\n"));
         }
         if !why.is_empty() {
             self.warn(why);
         }
-        let more = always.map_or(String::new(), |a| format!(", a = always allow {a}"));
-        let prompt = format!("{}  allow? y = yes{more}, n = no, or say what to do instead: ", self.tag);
+        let more = always.map_or(String::new(), |a| format!(" · a always allow {a}"));
+        self.raw(&self.paint("2", &format!("  y yes{more} · n no · or say what to do instead")));
+        let prompt = format!("{}  {} ", self.tag, self.paint("1;33", "allow?"));
         match self.read(prompt).await {
             Input::Line(l) => match l.trim().to_lowercase().as_str() {
                 "y" | "yes" => Answer::Yes,

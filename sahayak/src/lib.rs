@@ -13,6 +13,7 @@ pub mod files;
 pub mod keep;
 pub mod learn;
 pub mod llm;
+pub mod look;
 pub mod mcp;
 pub mod msg;
 pub mod policy;
