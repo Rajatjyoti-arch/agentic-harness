@@ -148,7 +148,8 @@ impl DefaultPolicy {
         }
 
         // 5. Canonicalization and symlink escape verification
-        if normalized.exists() {
+        // A link to a file that doesn't exist yet counts as well: writing to it would create the file.
+        if normalized.symlink_metadata().is_ok() {
             match normalized.canonicalize() {
                 Ok(canonical) => {
                     if !canonical.starts_with(&self.canonical_workspace_root) {
@@ -169,9 +170,10 @@ impl DefaultPolicy {
             // Path does not exist yet (e.g. for write_file): verify closest existing parent
             let mut curr = normalized.as_path();
             while let Some(parent) = curr.parent() {
-                if parent.exists() {
-                    if let Ok(canonical_parent) = parent.canonicalize()
-                        && !canonical_parent.starts_with(&self.canonical_workspace_root)
+                if parent.symlink_metadata().is_ok() {
+                    if !parent
+                        .canonicalize()
+                        .is_ok_and(|p| p.starts_with(&self.canonical_workspace_root))
                     {
                         return Err(format!(
                             "Parent symlink escape denied for target '{}'",
@@ -258,8 +260,16 @@ impl Policy for DefaultPolicy {
                                 let allowed_src = self.workspace_root.join("src");
                                 let allowed_src_canonical =
                                     self.canonical_workspace_root.join("src");
-                                if !normalized.starts_with(&allowed_src)
-                                    && !normalized.starts_with(&allowed_src_canonical)
+                                // A command may have put a link into src/ that leads to the tests.
+                                let real =
+                                    normalized.ancestors().find_map(|p| p.canonicalize().ok());
+                                let src = allowed_src.canonicalize().ok();
+                                let led_away = src.is_some_and(|src| {
+                                    !real.is_some_and(|real| real.starts_with(src))
+                                });
+                                if led_away
+                                    || !normalized.starts_with(&allowed_src)
+                                        && !normalized.starts_with(&allowed_src_canonical)
                                 {
                                     PolicyDecision::Deny(
                                         "Write access denied: agent is restricted to writing only within the 'src/' directory to preserve verifier and workspace integrity".to_string(),

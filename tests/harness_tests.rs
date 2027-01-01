@@ -4328,3 +4328,39 @@ async fn test_11e_code_broken_after_the_verification_is_noticed() {
     );
     let _ = fs::remove_dir_all(&workspace);
 }
+
+#[tokio::test]
+async fn test_11e_a_link_in_src_leads_nowhere_else() {
+    let (workspace, policy, tools) = broken_crate("11e_link");
+    let outside = workspace.with_extension("outside");
+    let _ = fs::remove_file(&outside);
+    let link = |to: &str, name: &str| {
+        std::os::unix::fs::symlink(to, workspace.join("src").join(name)).unwrap()
+    };
+    link("../tests", "tests");
+    link("../tests/new.rs", "new.rs");
+    link(outside.to_str().unwrap(), "outside.rs");
+    link("lib.rs", "same.rs");
+    let write = tools.iter().find(|t| t.name() == "write_file").unwrap();
+    for (path, fine) in [
+        ("src/tests/add.rs", false),
+        ("src/tests/more/add.rs", false),
+        ("src/new.rs", false),
+        ("src/outside.rs", false),
+        ("src/same.rs", true),
+        ("src/more/deep.rs", true),
+    ] {
+        let call = ToolCall {
+            id: "1".to_string(),
+            name: "write_file".to_string(),
+            arguments: json!({ "path": path, "content": "" }),
+        };
+        let decision = policy.evaluate(&call, write.as_ref());
+        assert_eq!(
+            decision == PolicyDecision::Allow,
+            fine,
+            "{path}: {decision:?}"
+        );
+    }
+    let _ = fs::remove_dir_all(&workspace);
+}
