@@ -487,6 +487,9 @@ for _ in range(4):
     line, which = lines[n - 1], re.findall("'(.)'", msg)
     end = len(line.rstrip().rstrip(':'))
     if msg.startswith('unmatched'):
+        # In "a + b) / 2" the other one is missing.
+        if re.match(r'\s*([-+*/%@&|^<>=!]|(and|or|if|else|in|is|not)\b)', line[at + 1:]):
+            sys.exit()
         lines[n - 1] = line[:at] + line[at + 1:]
         did.append(f'line {n} had one {which[0]} too many')
     elif 'does not match' in msg:
@@ -1013,7 +1016,9 @@ mod tests {
             let (now, how) = mended(wrong);
             assert!(now == right && how.contains(said), "{now} {how}");
         }
-        for text in ["a = 1 +\n", "a = 'b\n", "a = ((((((((1\n", "print \"Python 2\"\n", "a = 1)  # \u{e9}\nb = = 2\n"] {
+        for text in [
+            "a = 1 +\n", "a = 'b\n", "a = ((((((((1\n", "print \"Python 2\"\n", "a = 1)  # \u{e9}\nb = = 2\n", "a = b + c) / 2\n",
+        ] {
             assert_eq!(mended(text), (text.to_string(), String::new()));
         }
         std::fs::remove_dir_all(d).unwrap();

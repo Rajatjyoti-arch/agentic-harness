@@ -917,7 +917,9 @@ pub fn wants_mistakes(request: &str) -> bool {
     let low = request.to_lowercase();
     let words = words(&low);
     let has = |these: &[&str]| these.iter().any(|w| words.contains(w));
-    has(&["error", "errors", "mistake", "mistakes", "bug", "bugs", "broken", "invalid", "wrong"])
+    let brackets = ["bracket", "brackets", "parenthesis", "brace", "braces", "colon", "comma", "quote", "semicolon"];
+    (has(&["error", "errors", "mistake", "mistakes", "bug", "bugs", "broken", "invalid", "wrong", "incomplete", "malformed"])
+        || has(&["missing", "unclosed"]) && has(&brackets))
         && !has(&["fix", "repair", "correct", "debug", "solve", "without", "no"])
 }
 
@@ -1753,6 +1755,14 @@ mod tests {
         assert_eq!(of("Is there anything wrong with config.yaml?"), vec![]);
         assert!(only_offers("Is there anything wrong with config.yaml?", a) && !only_offers("Can you fix config.yaml?", a));
         assert!(matches!(of("Can you fix config.yaml?")[..], [Problem::OnlyAnnounced(_)]));
+        for wanted in
+            ["Write bad.py with a syntax error", "Write bad.py, in which a closing bracket is missing", "an incomplete a.json"]
+        {
+            assert!(wants_mistakes(wanted), "{wanted}");
+        }
+        assert!(
+            !wants_mistakes("Add the missing bracket and fix a.py") && !wants_mistakes("Write a.py, which lists missing files")
+        );
         for q in ["Is there anything wrong with config.yaml?", "The server doesn't start. Why?", "What does a.py do?"] {
             assert!(only_asks(q), "{q}");
         }
