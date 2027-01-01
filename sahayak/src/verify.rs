@@ -1035,11 +1035,17 @@ impl Evidence {
             let fitting: Vec<&String> = lines.iter().filter(meant).collect();
             if !fitting.is_empty() {
                 // All of them, those below each folder, and those right in it.
-                let below = |p: &&str| fitting.iter().filter(|l| l.starts_with(&format!("{p}/"))).count();
-                let right_in = |p: &&str| fitting.iter().filter(|l| l.rsplit_once('/').is_some_and(|(f, _)| f == *p)).count();
+                let (mut below, mut right_in) = (HashMap::new(), HashMap::new());
+                for l in &fitting {
+                    l.match_indices('/').for_each(|(i, _)| *below.entry(&l[..i]).or_default() += 1);
+                    if let Some((folder, _)) = l.rsplit_once('/') {
+                        *right_in.entry(folder).or_default() += 1;
+                    }
+                }
+                let of = |all: &HashMap<&str, usize>, p: &&str| all.get(*p).copied().unwrap_or(0);
                 many.insert(fitting.len());
-                many.extend(parents.iter().map(below));
-                many.extend(parents.iter().filter(|_| !whole_tree(request)).map(right_in));
+                many.extend(parents.iter().map(|p| of(&below, p)));
+                many.extend(parents.iter().filter(|_| !whole_tree(request)).map(|p| of(&right_in, p)));
             }
             match fitting.len() {
                 0 if folders > 0 => counts.extend([lines.len() - folders, folders, folders - 1]),
