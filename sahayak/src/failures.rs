@@ -80,7 +80,12 @@ pub fn passing(out: &str) -> usize {
 /// thing, that only blanks differ, that the test calls it in another way.
 fn remark(error: &str, test: &str) -> Option<String> {
     if error.contains("positional argument") || error.contains("got multiple values for") {
-        if test.contains("(*") {
+        // "TypeError: Garden.__init__() missing ..." is about Garden(...). The program may have called it, too.
+        let called = error.split_once(": ")?.1.split_once("()")?.0.trim_end_matches(".__init__").rsplit('.').next()?;
+        if !test.contains(&format!("{called}(")) {
+            return None;
+        }
+        if test.contains(&format!("{called}(*")) {
             return Some(" (the * passes each item by itself, so it has to take any number of them, as in def f(*items))".into());
         }
         let name = error.split_once("missing 1 ")?.1.split('\'').nth(1)?;
@@ -213,6 +218,7 @@ mod tests {
         let missing = "TypeError: Garden.__init__() missing 1 required positional argument: 'students'";
         says(missing, "    garden = Garden(\"RC\")\n", "needs a default value, such as students=None");
         says(missing, "    garden = Garden(*rows)\n", "any number of them");
+        says("TypeError: tax() missing 1 required positional argument: 'rate'", "    self.assertEqual(total(100), 119)\n", "");
         says("TypeError: f() takes 1 positional argument but 2 were given", "    f(1, 2)\n", "");
         says("TypeError: f() got multiple values for argument 'q'", "    f(*a, q=1)\n", "any number of them");
         says(
