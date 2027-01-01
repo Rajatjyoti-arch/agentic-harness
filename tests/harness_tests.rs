@@ -4112,12 +4112,14 @@ async fn test_11e_the_lock_file_is_made_under_the_same_rules() {
     let manifest = workspace.join("Cargo.toml");
     let text = fs::read_to_string(&manifest).unwrap() + "\n[dependencies]\nserde = \"1\"\n";
     fs::write(&manifest, text).unwrap();
-    let test = cargo(&["test", "--offline", "--locked"]);
-    let out = runner().execute(&test, &go).await.unwrap();
-    assert!(
-        out.exit_code == Some(101) && out.stderr.contains("`serde`"),
-        "{out:?}"
-    );
+    // The second command would work without a lock file, but doesn't run without one.
+    for args in [&["test", "--offline", "--locked"][..], &["--version"]] {
+        let out = runner().execute(&cargo(args), &go).await.unwrap();
+        assert!(
+            out.exit_code == Some(101) && out.stderr.contains("`serde`"),
+            "{out:?}"
+        );
+    }
     assert!(!lock.exists());
     let _ = fs::remove_dir_all(&workspace);
 }
@@ -4491,5 +4493,48 @@ async fn test_11e_a_cancel_is_told_as_one() {
             matches!(last, Some(AgentEvent::AgentCancelled { .. })),
             "{last:?}"
         );
+    }
+}
+
+/// Says no to every command, or wants somebody to approve it.
+struct NoCommands(DefaultPolicy, PolicyDecision);
+
+impl Policy for NoCommands {
+    fn evaluate(&self, call: &ToolCall, tool: &dyn Tool) -> PolicyDecision {
+        match call.name.as_str() {
+            "run_command" => self.1.clone(),
+            _ => self.0.evaluate(call, tool),
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_11e_a_verification_that_cannot_run_is_no_success() {
+    let no = || "not now".to_string();
+    for (name, decision, has_runner) in [
+        ("ask", PolicyDecision::RequireApproval(no()), true),
+        ("deny", PolicyDecision::Deny(no()), true),
+        ("none", PolicyDecision::Deny(no()), false),
+    ] {
+        let (workspace, policy, mut tools) = broken_crate(&format!("11e_blocked_{name}"));
+        if !has_runner {
+            tools.pop();
+        }
+        let output = run_agent_with_verification(
+            &MockModel::with_responses(vec![
+                write("src/lib.rs", WRONG_ADD),
+                Message::assistant_text("Fixed."),
+            ]),
+            &tools,
+            "Fix it",
+            &NoCommands((*policy).clone(), decision),
+            Some(VerificationConfig::default()),
+            9,
+            CancellationToken::new(),
+        )
+        .await;
+        let stop = output.map(|o| o.stop_reason);
+        assert!(!matches!(stop, Ok(StopReason::Stop)), "{name}: {stop:?}");
+        let _ = fs::remove_dir_all(&workspace);
     }
 }
