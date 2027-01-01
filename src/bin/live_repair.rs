@@ -223,9 +223,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         // 2. The verdict: the same tests once more, now that the agent is gone. What the model or the
         // loop says about them doesn't count.
-        let last_out = cargo_test(&runner, &policy, &["--locked"]).await?;
-        let repaired = last_out.exit_code == Some(0)
-            && verify_libtest_summary(&last_out.stdout, Some(&baseline_tests));
+        // If they can't end, because the new code runs for ever, it is not repaired either.
+        let last_out = cargo_test(&runner, &policy, &["--locked"]).await;
+        let repaired = last_out.as_ref().is_ok_and(|out| {
+            out.exit_code == Some(0) && verify_libtest_summary(&out.stdout, Some(&baseline_tests))
+        });
         repaired_runs += usize::from(repaired);
         let verdict = format!(
             "{} (all {} baseline tests, run once more after the agent had ended)",
