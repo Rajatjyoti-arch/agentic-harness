@@ -9,7 +9,7 @@ use sahayak::policy::Mode;
 use sahayak::session::{self, Session};
 use sahayak::shelf::Source;
 use sahayak::ui::{self, Input, Ui};
-use sahayak::{browser, exec, receipts, swarm, sys, text};
+use sahayak::{browser, cloud, connect, exec, receipts, swarm, sys, text};
 use serde_json::json;
 #[cfg(unix)]
 use std::io::IsTerminal;
@@ -26,6 +26,7 @@ sahayak \"do something\"         do that first, then keep talking
 sahayak -p \"do something\"      do it, print the answer and stop (for scripts)
 sahayak -c                     go on with the last conversation in this folder
 
+sahayak connect                link your API key: Claude, GPT, Gemini, DeepSeek, OpenRouter and others
 sahayak swarm \"summarise {}\" *.md   one agent for each item
 sahayak undo                   take back the last change to files, also what a command deleted
 sahayak receipts               what the last conversation ran, and whether the record is intact
@@ -37,9 +38,11 @@ sahayak acp                    for T3 Code and other programs that show it in a 
 
 options
   --mode read|ask|auto|full    how much it may do without asking (now: ask)
-  --model NAME  --url URL      which model to use, on which server
+  --model NAME                 another model this time, also \"openai/NAME\" from another provider
+  --effort low|medium|high     how much a big model thinks
+  --url URL                    a server that speaks like OpenAI or Ollama
   --ctx N                      context window in tokens
-  --think                      let the model reason before it acts: slower, sometimes better
+  --think                      let a local model reason before it acts: slower, sometimes better
   --offline                    no web, no browser, and no network for commands
   --json                       with -p or swarm: answers, checks, receipts and cost as JSON
   --with NAME='COMMAND'        bench: another harness; it gets $PROMPT, $MODEL, $URL and $CTX
@@ -72,6 +75,7 @@ struct Args {
     model: Option<String>,
     url: Option<String>,
     ctx: Option<usize>,
+    effort: Option<String>,
     think: bool,
     offline: bool,
     with: Vec<(String, String)>,
@@ -108,6 +112,7 @@ fn parse() -> Result<Option<Args>, String> {
             "--think" => a.think = true,
             "--offline" => a.offline = true,
             "--model" => a.model = Some(value()?),
+            "--effort" => a.effort = Some(value()?),
             "--url" => {
                 let v = value()?;
                 a.url = Some(if v.contains("://") { v } else { format!("http://{v}") });
@@ -181,6 +186,10 @@ async fn run(a: Args) -> Result<ExitCode, String> {
             say!("{}", Undo::new(s.dir.join("undo")).pop().as_deref().unwrap_or(agent::NOTHING_TO_UNDO));
             return Ok(ExitCode::SUCCESS);
         }
+        "connect" => {
+            connect::connect(&Ui::new(true, true, None), &home, word(1), word(2)).await?;
+            return Ok(ExitCode::SUCCESS);
+        }
         "meter" => return measure(&a, &cfg).await,
         "acp" if a.words.len() == 1 => {
             let (mode, think, offline) = (a.mode, a.think, a.offline);
@@ -195,7 +204,16 @@ async fn run(a: Args) -> Result<ExitCode, String> {
     }
     cfg.think |= a.think;
     cfg.offline |= a.offline;
-    let ep = config::endpoint(&cfg, a.url.as_deref(), a.model.as_deref(), a.ctx).await?;
+    // The first time there is nothing to go by. With a key at hand, a local model isn't taken for granted.
+    let new = cfg.model.is_none() && a.url.is_none() && a.model.is_none();
+    if new && !a.print && !["status", "swarm", "bench"].contains(&word(0)) {
+        let ui = Ui::new(true, true, None);
+        if ui.has_person() && (cloud::any_key() || config::detect().await.is_err()) {
+            cfg.model = Some(connect::connect(&ui, &home, "", "").await?);
+        }
+    }
+    let mut ep = config::endpoint(&cfg, a.url.as_deref(), a.model.as_deref(), a.ctx).await?;
+    ep.effort = a.effort.clone().or(ep.effort);
     if word(0) == "bench" {
         return compare(&a, &ep).await;
     }

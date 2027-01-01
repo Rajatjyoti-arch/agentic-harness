@@ -6,9 +6,14 @@ use crate::llm::Live;
 use crate::look::{self, Markdown, OWN, Wrap};
 use crate::sys::columns;
 use crate::text::{count, one_line, printable, secs};
-use rustyline::config::Behavior;
-use rustyline::{DefaultEditor, error::ReadlineError};
+use rustyline::completion::Completer;
+use rustyline::config::{Behavior, ColorMode, Config};
+use rustyline::highlight::{CmdKind, Highlighter};
+use rustyline::hint::Hinter;
+use rustyline::validate::Validator;
+use rustyline::{DefaultEditor, Editor, Helper, error::ReadlineError};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::io::{IsTerminal, Write};
 use std::path::Path;
@@ -67,6 +72,26 @@ pub fn out(s: &str) {
     let _ = o.write_all(s.as_bytes()).and_then(|()| o.flush());
 }
 
+/// Hides what is typed.
+struct Stars;
+
+impl Highlighter for Stars {
+    fn highlight<'l>(&self, line: &'l str, _: usize) -> Cow<'l, str> {
+        "*".repeat(line.chars().count()).into()
+    }
+    fn highlight_char(&self, _: &str, _: usize, kind: CmdKind) -> bool {
+        kind != CmdKind::MoveCursor
+    }
+}
+impl Completer for Stars {
+    type Candidate = String;
+}
+impl Hinter for Stars {
+    type Hint = String;
+}
+impl Validator for Stars {}
+impl Helper for Stars {}
+
 impl Ui {
     /// With `person`, someone is at the keyboard and can be asked.
     pub fn new(show: bool, person: bool, history: Option<&Path>) -> Self {
@@ -74,7 +99,7 @@ impl Ui {
         let keyboard = (person && std::io::stdin().is_terminal())
             .then(|| {
                 // The question must reach the person also if the output goes into a file.
-                let on_screen = rustyline::Config::builder().behavior(Behavior::PreferTerm).build();
+                let on_screen = Config::builder().behavior(Behavior::PreferTerm).build();
                 let mut e = DefaultEditor::with_config(on_screen).ok()?;
                 if let Some(h) = history {
                     let _ = e.load_history(h);
@@ -372,6 +397,33 @@ impl Ui {
             Err(ReadlineError::Interrupted) => Input::Interrupted,
             Err(_) => Input::End,
         }
+    }
+
+    /// One line from the person or, in a script, from what is piped in.
+    pub async fn word(&self, prompt: &str) -> Option<String> {
+        let said = match self.has_keyboard() {
+            true => match self.read(prompt.into()).await {
+                Input::Line(l) => l,
+                _ => return None,
+            },
+            false => std::io::stdin().lines().next()?.ok()?,
+        };
+        Some(said.trim().to_string()).filter(|s| !s.is_empty())
+    }
+
+    /// The same, but stars are shown for what is typed, and it isn't remembered.
+    pub async fn secret(&self, prompt: &str) -> Option<String> {
+        if !self.has_keyboard() {
+            return self.word(prompt).await;
+        }
+        let prompt = prompt.to_string();
+        let typed = tokio::task::spawn_blocking(move || {
+            let on_screen = Config::builder().behavior(Behavior::PreferTerm).color_mode(ColorMode::Forced).build();
+            let mut e = Editor::<Stars, _>::with_config(on_screen).ok()?;
+            e.set_helper(Some(Stars));
+            e.readline(&prompt).ok()
+        });
+        typed.await.ok()?.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
     }
 
     pub async fn request(&self, mode: &str, history: &Path) -> Input {

@@ -168,9 +168,12 @@ impl Agent {
     }
 
     /// Runs the calls of one reply in order. False if one of them failed.
-    pub(super) async fn calls(&mut self, text: String, mut calls: Vec<Call>, run: &mut Run) -> bool {
-        let left_out = calls.len().saturating_sub(8);
-        calls.truncate(8);
+    pub(super) async fn calls(&mut self, r: Reply, run: &mut Run) -> bool {
+        let Reply { text, mut calls, echo, .. } = r;
+        // Small models repeat themselves. Big ones read many files at once.
+        let most = if self.llm.ep.is_local() { 8 } else { 40 };
+        let left_out = calls.len().saturating_sub(most);
+        calls.truncate(most);
         let meant: Vec<_> = calls.iter().map(|c| self.resolve(&c.name, c.args.clone())).collect();
         for (i, (c, m)) in calls.iter_mut().zip(&meant).enumerate() {
             if c.id.is_empty() {
@@ -198,7 +201,7 @@ impl Agent {
             undo: self.undo.steps(),
             done,
         });
-        self.push(Msg::Assistant { text, calls: calls.clone() });
+        self.push(Msg::Assistant { text, calls: calls.clone(), echo });
         let budget = if calls.len() > 1 { self.budget() * 2 / calls.len() } else { self.budget() };
         let mut all_ok = true;
         let last = calls.len() - 1;

@@ -28,6 +28,9 @@ pub enum Msg {
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         calls: Vec<Call>,
+        /// What a provider wants back as it was, see cloud.rs.
+        #[serde(default, skip_serializing_if = "Value::is_null")]
+        echo: Value,
     },
     Tool {
         id: String,
@@ -63,10 +66,10 @@ impl Msg {
         match self {
             Msg::System { text } => json!({"role": "system", "content": text}),
             Msg::User { text, .. } => json!({"role": "user", "content": text}),
-            Msg::Assistant { text, calls } if calls.is_empty() => {
+            Msg::Assistant { text, calls, .. } if calls.is_empty() => {
                 json!({"role": "assistant", "content": text})
             }
-            Msg::Assistant { text, calls } => json!({
+            Msg::Assistant { text, calls, .. } => json!({
                 "role": "assistant",
                 "content": text,
                 "tool_calls": calls
@@ -82,7 +85,7 @@ impl Msg {
 
     pub fn to_openai(&self) -> Value {
         match self {
-            Msg::Assistant { text, calls } if !calls.is_empty() => json!({
+            Msg::Assistant { text, calls, .. } if !calls.is_empty() => json!({
                 "role": "assistant",
                 "content": text,
                 "tool_calls": calls
@@ -104,7 +107,7 @@ impl Msg {
     /// Calls and results as plain text, the way Qwen and Hermes models learned it.
     pub fn to_plain(&self) -> Value {
         match self {
-            Msg::Assistant { text, calls } if !calls.is_empty() => {
+            Msg::Assistant { text, calls, .. } if !calls.is_empty() => {
                 let mut out = text.clone();
                 for c in calls {
                     let call = spaced(&json!({"name": c.name, "arguments": c.args}));

@@ -376,6 +376,10 @@ impl Agent {
         let (llm, cancel, warmed) = (self.llm.clone(), self.shared.cancel.clone(), self.warmed.clone());
         let (msgs, tools) = (vec![self.msgs[0].clone()], self.tools.clone());
         async move {
+            // There it takes no time, but money.
+            if !llm.ep.is_local() {
+                return;
+            }
             warmed.set(llm.warm(&msgs, &tools, &cancel).await.is_some());
         }
     }
@@ -486,14 +490,14 @@ impl Agent {
             t.replayed = true;
             for s in known {
                 let call = Call { id: String::new(), name: s.tool, args: s.args };
-                if !self.calls(String::new(), vec![call], &mut run).await {
+                if !self.calls(Reply { calls: vec![call], ..Reply::default() }, &mut run).await {
                     break;
                 }
             }
         }
         if let Some(step) = first.filter(|_| !t.replayed) {
             let begin = Instant::now();
-            self.calls(String::new(), vec![step], &mut run).await;
+            self.calls(Reply { calls: vec![step], ..Reply::default() }, &mut run).await;
             run.slow = begin.elapsed() > hands::SLOW;
             run.proofs.iter_mut().for_each(|p| p.given = p.looks);
         }
@@ -533,7 +537,10 @@ impl Agent {
     }
 
     async fn work(&mut self, run: &mut Run, t: &mut Turn) -> Result<(), LlmError> {
-        let max_steps = self.shared.cfg.borrow().max_steps;
+        let mut max_steps = self.shared.cfg.borrow().max_steps;
+        if !self.llm.ep.is_local() {
+            max_steps = max_steps.max(200);
+        }
         let (mut closing, mut nudged, mut cut, mut unreadable, mut again) = (false, false, 0, 0, 0);
         // The answers that were sent back, their problems, and how much had been changed and done by then.
         let mut sent: Vec<(String, Vec<Problem>, usize, usize)> = vec![];
@@ -572,7 +579,7 @@ impl Agent {
                 if r.cut {
                     // Half a file is worse than none.
                     cut += 1;
-                    self.push(Msg::Assistant { text: r.text, calls: vec![] });
+                    self.push(Msg::Assistant { text: r.text, calls: vec![], echo: Value::Null });
                     self.push(Msg::automatic(
                         "[automatic] That call was cut off because it was too long, so it was not run. Do it in smaller parts."
                             .into(),
@@ -586,7 +593,7 @@ impl Agent {
                         continue;
                     }
                     again = if repeats { again } else { 0 };
-                    self.calls(r.text, r.calls, run).await;
+                    self.calls(r, run).await;
                 }
                 continue;
             }
@@ -610,7 +617,8 @@ impl Agent {
                 && let Some((path, content, rest)) = shown(&r.text)
             {
                 let args = json!({"path": path, "content": content});
-                self.calls(rest, vec![Call { id: String::new(), name: "write".into(), args }], run).await;
+                let calls = vec![Call { id: String::new(), name: "write".into(), args }];
+                self.calls(Reply { text: rest, calls, ..Reply::default() }, run).await;
                 continue;
             }
             let mut problems = verify::check(&request, &r.text, &run.proofs, &run.background);
@@ -640,15 +648,18 @@ impl Agent {
                 sent.len() < 5 && (done || !problems.iter().all(told))
             });
             if problems.is_empty() || closing || !more {
+                let said = r.text.clone();
                 // The next try can be worse than the one before.
                 let (mut text, problems) = match sent.pop() {
                     Some((text, p, ..)) if p.len() < problems.len() && !unfinished => (text, p),
                     _ => (r.text, problems),
                 };
+                let kept = text == said && !r.cut;
                 if r.cut {
                     text.push_str("\n[cut off at the output limit]");
                 }
-                self.push(Msg::Assistant { text: text.clone(), calls: vec![] });
+                let echo = if kept { r.echo } else { Value::Null };
+                self.push(Msg::Assistant { text: text.clone(), calls: vec![], echo });
                 if text.is_empty() {
                     // Whatever was found out should not be lost.
                     text = run.proofs.last().map_or_else(String::new, |p| {
@@ -664,7 +675,7 @@ impl Agent {
             if unfinished && r.text.contains("```") {
                 fix.push("What you only show in an answer is not saved. Call write or edit.".into());
             }
-            self.push(Msg::Assistant { text: r.text.clone(), calls: vec![] });
+            self.push(Msg::Assistant { text: r.text.clone(), calls: vec![], echo: r.echo });
             self.push(Msg::automatic(format!("[automatic check] {}", fix.join(" "))));
             sent.push((r.text, problems, run.changes, run.proofs.len()));
         }
@@ -692,7 +703,13 @@ impl Agent {
         };
         think |= self.llm.thoughts().await == Thoughts::Long;
         let ctx = self.llm.ep.ctx;
-        let max_tokens = if think { max_tokens.max(4000).min(ctx / 2) } else { max_tokens.min(ctx / 3) };
+        let max_tokens = if !self.llm.ep.is_local() {
+            max_tokens.max(32_000).min(ctx / 3)
+        } else if think {
+            max_tokens.max(4000).min(ctx / 2)
+        } else {
+            max_tokens.min(ctx / 3)
+        };
         let room = ctx - max_tokens;
         if self.size() > room * 5 / 6 {
             self.compact(room * 2 / 5);

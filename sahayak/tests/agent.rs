@@ -124,7 +124,7 @@ impl World {
                 }
             }
         });
-        let ep = Endpoint { url, model: "scripted".into(), api: Api::Ollama, key_env: None, ctx, parallel: 1 };
+        let ep = Endpoint { url, model: "scripted".into(), api: Api::Ollama, key_env: None, ctx, parallel: 1, effort: None };
         let llm = Rc::new(Llm::new(ep));
         let cfg = Config { mode, ..Config::default() };
         let shared = Rc::new(Shared {
@@ -1476,6 +1476,7 @@ fn a_conversation_goes_on_after_a_crash() {
         let s = Session::last(&w.home, &w.dir).unwrap();
         s.save(&Msg::User { text: "and now list".into(), skip: 0 });
         s.save(&Msg::Assistant {
+            echo: serde_json::Value::Null,
             text: String::new(),
             calls: vec![Call { id: "x".into(), name: "run".into(), args: json!({"command": "ls"}) }],
         });

@@ -247,7 +247,15 @@ pub async fn detect() -> Result<Endpoint, String> {
     if let Some(models) = ollama_models(&ollama).await {
         let pick = choose(&models, crate::sys::ram().0)
             .ok_or("Ollama is running but has no model that can use tools. Get one with: ollama pull qwen3:4b-instruct")?;
-        return Ok(Endpoint { url: ollama, model: pick.name.clone(), api: Api::Ollama, key_env: None, ctx: 8192, parallel: 1 });
+        return Ok(Endpoint {
+            url: ollama,
+            model: pick.name.clone(),
+            api: Api::Ollama,
+            key_env: None,
+            ctx: 8192,
+            parallel: 1,
+            effort: None,
+        });
     }
     for port in [8080, 1234, 8000] {
         let url = format!("http://127.0.0.1:{port}");
@@ -257,14 +265,19 @@ pub async fn detect() -> Result<Endpoint, String> {
             .await
             .and_then(|p| p["default_generation_settings"]["n_ctx"].as_u64())
             .map_or(8192, |n| n as usize);
-        return Ok(Endpoint { url, model: id.to_string(), api: Api::OpenAi, key_env: None, ctx, parallel: 1 });
+        return Ok(Endpoint { url, model: id.to_string(), api: Api::OpenAi, key_env: None, ctx, parallel: 1, effort: None });
     }
-    Err("No model server found on this computer. Start Ollama (ollama serve), or give one with --url and --model.".into())
+    Err("No model is set. Link an API key with: sahayak connect".into())
 }
 
 /// The model to use. What was asked for goes before the settings, and those before what is installed.
 pub async fn endpoint(cfg: &Config, url: Option<&str>, model: Option<&str>, ctx: Option<usize>) -> Result<Endpoint, String> {
-    let mut ep = match (url, &cfg.model) {
+    let cloud = match (url, model) {
+        (None, Some(m)) => crate::cloud::find(m, cfg.model.as_ref()).await?,
+        _ => None,
+    };
+    let (model, chosen) = (model.filter(|_| cloud.is_none()), cloud.as_ref().or(cfg.model.as_ref()));
+    let mut ep = match (url, chosen) {
         (Some(url), _) => {
             let url = url.trim_end_matches('/').to_string();
             let models = ollama_models(&url).await;
@@ -286,6 +299,7 @@ pub async fn endpoint(cfg: &Config, url: Option<&str>, model: Option<&str>, ctx:
                 key_env: known.and_then(|m| m.key_env.clone()),
                 ctx: known.map_or(8192, |m| m.ctx),
                 parallel: 1,
+                effort: None,
             }
         }
         (None, Some(m)) => m.clone(),

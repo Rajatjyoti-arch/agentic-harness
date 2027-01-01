@@ -139,6 +139,8 @@ pub fn check_chain(dir: &Path) -> Result<usize, String> {
 
 const KEY_STARTS: &[(&str, usize)] = &[
     ("sk-", 20),
+    ("gsk_", 30),
+    ("xai-", 30),
     ("sk_live_", 16),
     ("rk_live_", 16),
     ("ghp_", 30),

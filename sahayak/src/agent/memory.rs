@@ -107,7 +107,7 @@ impl Agent {
 
     /// Longest tool result that goes into the conversation, in characters.
     pub(super) fn budget(&self) -> usize {
-        self.llm.ep.ctx * 3 / 8
+        (self.llm.ep.ctx * 3 / 8).min(30_000)
     }
 
     /// Estimated size of the next prompt in tokens.
@@ -135,7 +135,7 @@ impl Agent {
         let (mut asked, mut answer, mut receipt) = ("", "", String::new());
         for m in &self.msgs[1..] {
             match m {
-                Msg::Assistant { text, calls } if calls.is_empty() => answer = text,
+                Msg::Assistant { text, calls, .. } if calls.is_empty() => answer = text,
                 Msg::Tool { receipt: n @ 1.., .. } => receipt = format!(" (r{n})"),
                 m => {
                     let Some(q) = m.request() else { continue };
@@ -222,7 +222,7 @@ mod tests {
         let step = |name: &str, args: Value| {
             let call = Call { id: "1".into(), name: name.into(), args };
             let result = Msg::Tool { id: "1".into(), name: name.into(), text: "done".into(), receipt: 1 };
-            [Msg::Assistant { text: String::new(), calls: vec![call] }, result]
+            [Msg::Assistant { text: String::new(), calls: vec![call], echo: Value::Null }, result]
         };
         let write = |path: &str, text: &str| step("write", json!({"path": path, "content": text}));
         let mut steps = Vec::new();
@@ -230,7 +230,10 @@ mod tests {
         steps.extend(step("read", json!({"path": "a.py"})));
         steps.extend(write("a.py", "1"));
         steps.extend(step("run", json!({"command": "make"})));
-        steps.extend([Msg::Assistant { text: "It works.".into(), calls: vec![] }, Msg::automatic("No.".into())]);
+        steps.extend([
+            Msg::Assistant { text: "It works.".into(), calls: vec![], echo: Value::Null },
+            Msg::automatic("No.".into()),
+        ]);
         steps.extend(write("/x/a.py", "2"));
         steps.extend(step("edit", json!({"path": "b.py", "old": "1", "new": "2"})));
         steps.extend(step("run", json!({"command": "make"})));

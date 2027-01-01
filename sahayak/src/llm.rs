@@ -3,7 +3,7 @@
 
 use crate::cancel::Cancel;
 use crate::msg::{Call, Msg, ToolDef, spaced};
-use crate::{repair, web};
+use crate::{cloud, repair, web};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fmt;
@@ -15,6 +15,9 @@ use std::time::{Duration, Instant};
 pub enum Api {
     Ollama,
     OpenAi,
+    /// OpenAI's own newer one.
+    Responses,
+    Anthropic,
 }
 
 /// One model on one server. A swarm can use several.
@@ -23,7 +26,7 @@ pub struct Endpoint {
     pub url: String,
     pub model: String,
     pub api: Api,
-    /// Name of the environment variable that holds the key. Keys are never stored.
+    /// Name of the key: an environment variable, or one that `sahayak connect` has saved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_env: Option<String>,
     /// Context window in tokens.
@@ -32,6 +35,9 @@ pub struct Endpoint {
     /// How many agents may use this server at once. 1 keeps a single cache slot warm.
     #[serde(default = "one")]
     pub parallel: usize,
+    /// How much a big model thinks: low, medium, high, or what else its provider knows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 fn default_ctx() -> usize {
@@ -43,7 +49,8 @@ fn one() -> usize {
 
 impl Endpoint {
     pub fn is_local(&self) -> bool {
-        web::is_nearby(&self.url)
+        // A proxy on this computer that wants a key passes it all on to a big model.
+        self.key_env.is_none() && web::is_nearby(&self.url)
     }
 }
 
@@ -108,6 +115,8 @@ pub struct Reply {
     pub stats: Stats,
     /// The reply hit the output limit, so a tool call may be incomplete.
     pub cut: bool,
+    /// What the provider wants back with the next request, see cloud.rs.
+    pub echo: Value,
 }
 
 #[derive(Debug, PartialEq)]
@@ -199,7 +208,7 @@ impl Llm {
     pub fn new(ep: Endpoint) -> Self {
         let http = web::client(&ep.url)
             .connect_timeout(Duration::from_secs(8))
-            .read_timeout(SILENCE)
+            .read_timeout(if ep.is_local() { SILENCE } else { SILENCE / 3 })
             .user_agent(concat!("sahayak/", env!("CARGO_PKG_VERSION")))
             .build()
             .unwrap_or_default();
@@ -257,15 +266,16 @@ impl Llm {
                     change(&mut w);
                 }
                 // Safe to repeat only while the user has seen nothing of this reply.
-                Err(Fail::Retry(_)) if attempt < RETRIES && !started.get() => {
+                Err(Fail::Retry(_, pause)) if attempt < RETRIES && !started.get() => {
                     attempt += 1;
-                    let pause = Duration::from_millis(400 * 3u64.pow(attempt - 1));
+                    let usual = if self.ep.is_local() { 400 } else { 2000 };
+                    let pause = pause.unwrap_or(Duration::from_millis(usual * 3u64.pow(attempt - 1)));
                     tokio::select! {
                         () = tokio::time::sleep(pause) => {}
                         () = cancel.wait() => return Err(LlmError::Cancelled),
                     }
                 }
-                Err(Fail::Retry(why)) => return Err(why),
+                Err(Fail::Retry(why, _)) => return Err(why),
                 Err(Fail::Final(why)) => return Err(why),
                 Ok(reply) => return Ok(reply),
             }
@@ -273,6 +283,12 @@ impl Llm {
     }
 
     fn body(&self, ask: &Ask<'_>, part: &Part<'_>, without: Without) -> Value {
+        let effort = self.ep.effort.as_deref();
+        match self.ep.api {
+            Api::Anthropic => return cloud::to_anthropic(&self.ep.model, effort, ask, !without.think),
+            Api::Responses => return cloud::to_responses(&self.ep.model, effort, ask, !without.think),
+            _ => {}
+        }
         let plain = without.tools;
         let mut msgs: Vec<Value> = ask
             .msgs
@@ -280,7 +296,7 @@ impl Llm {
             .map(|m| match self.ep.api {
                 _ if plain => m.to_plain(),
                 Api::Ollama => m.to_ollama(),
-                Api::OpenAi => m.to_openai(),
+                _ => cloud::to_chat(m, &self.ep.model),
             })
             .collect();
         if plain && !ask.tools.is_empty() {
@@ -317,15 +333,15 @@ impl Llm {
                     body["think"] = json!(ask.think || !matches!(part, Part::All));
                 }
             }
-            Api::OpenAi => {
+            _ => {
                 body["stream_options"] = json!({"include_usage": true});
-                let limit = if self.ep.url.contains("api.openai.com") {
-                    "max_completion_tokens"
-                } else {
+                if self.ep.is_local() {
+                    body["max_tokens"] = json!(ask.max_tokens);
                     body["temperature"] = json!(ask.temperature);
-                    "max_tokens"
-                };
-                body[limit] = json!(ask.max_tokens);
+                // Each provider has its own limit, and refuses more than that.
+                } else if let Some(e) = effort.filter(|_| !without.think) {
+                    body["reasoning_effort"] = json!(e);
+                }
                 if self.ep.is_local() && !without.extras {
                     body["cache_prompt"] = json!(true);
                     body["return_progress"] = json!(true);
@@ -348,6 +364,8 @@ impl Llm {
         let base = self.ep.url.trim_end_matches('/');
         let url = match self.ep.api {
             Api::Ollama => format!("{base}/api/chat"),
+            Api::Anthropic => format!("{base}/messages"),
+            Api::Responses => format!("{base}/responses"),
             Api::OpenAi if base.ends_with("/v1") || base.contains("/v1") || base.contains("/openai") => {
                 format!("{base}/chat/completions")
             }
@@ -356,12 +374,11 @@ impl Llm {
         let mut req =
             self.http.post(&url).header("content-type", "application/json").body(self.body(ask, part, without).to_string());
         if let Some(var) = &self.ep.key_env {
-            match std::env::var(var) {
-                Ok(key) => req = req.bearer_auth(key.trim()),
-                Err(_) => {
-                    return Err(Fail::Final(LlmError::Auth(format!("set the environment variable {var} to your key"))));
-                }
-            }
+            let Some(key) = cloud::key(var) else {
+                let how = format!("there is none. Give it with \"sahayak connect\", or set {var}");
+                return Err(Fail::Final(LlmError::Auth(how)));
+            };
+            req = cloud::sign(self.ep.api, req, &key);
         }
 
         let (mut done, mut total) = (0usize, 0usize);
@@ -372,8 +389,16 @@ impl Llm {
         let mut resp = sent.map_err(|e| self.transport(&e))?;
         let status = resp.status().as_u16();
         if status >= 400 {
+            let pause = resp.headers().get("retry-after").and_then(|v| v.to_str().ok()?.parse().ok());
             let text = resp.text().await.unwrap_or_default();
-            return Err(self.refused(status, &text, without, ask));
+            return Err(match self.refused(status, &text, without, ask) {
+                // Too many requests for now, or too busy. What is paid for by the month comes back later than this.
+                Fail::Retry(why, _) if [429, 503, 529].contains(&status) && !self.ep.is_local() => match pause {
+                    Some(s) if s > 120 => Fail::Final(why),
+                    s => Fail::Retry(why, s.map(Duration::from_secs)),
+                },
+                other => other,
+            });
         }
 
         let mut parse = Parser::new(self.ep.api);
@@ -441,7 +466,7 @@ impl Llm {
             let line = String::from_utf8_lossy(&buf).to_string();
             parse.line(line.trim(), &mut reply).map_err(Fail::Final)?;
         }
-        parse.finish(&mut reply);
+        parse.finish(&self.ep.model, &mut reply);
         // Or it notices by itself that it was still thinking.
         if let (Part::Rest { .. }, Some((thought, answer))) = (part, reply.text.rsplit_once("\n</think>")) {
             (reply.thought, reply.text) = (thought.to_string(), answer.trim_start().to_string());
@@ -474,17 +499,14 @@ impl Llm {
 
     fn transport(&self, e: &reqwest::Error) -> Fail {
         if e.is_connect() {
-            Fail::Retry(LlmError::Unreachable(self.ep.url.clone()))
+            Fail::Retry(LlmError::Unreachable(self.ep.url.clone()), None)
         } else {
-            Fail::Retry(LlmError::Other(format!("the model server stopped answering: {e}")))
+            Fail::Retry(LlmError::Other(format!("the model server stopped answering: {e}")), None)
         }
     }
 
     fn refused(&self, status: u16, text: &str, without: Without, ask: &Ask<'_>) -> Fail {
-        let why = serde_json::from_str::<Value>(text)
-            .ok()
-            .and_then(|v| v["error"]["message"].as_str().or(v["error"].as_str()).or(v["message"].as_str()).map(str::to_string))
-            .unwrap_or_else(|| crate::text::one_line(text, 300));
+        let why = cloud::reason(text);
         let low = why.to_lowercase();
         if is_bad_call(&low) {
             return Fail::Final(LlmError::BadCall(why));
@@ -493,7 +515,7 @@ impl Llm {
             if !without.tools && !ask.tools.is_empty() && low.contains("support tools") {
                 return Fail::Unsupported(|w| w.tools = true);
             }
-            if !without.think && low.contains("think") {
+            if !without.think && ["think", "reasoning", "output_config"].iter().any(|w| low.contains(w)) {
                 return Fail::Unsupported(|w| w.think = true);
             }
             if !without.extras
@@ -508,9 +530,12 @@ impl Llm {
             404 if low.contains("model") || low.contains("not found") => {
                 Fail::Final(LlmError::MissingModel(self.ep.model.clone()))
             }
+            429 if ["billing", "credit", "insufficient_quota"].iter().any(|w| low.contains(w)) => {
+                Fail::Final(LlmError::Other(why))
+            }
             401 | 403 => Fail::Final(LlmError::Auth(why)),
             _ if is_too_long(&low) => Fail::Final(LlmError::TooLong(why)),
-            408 | 429 | 500..=599 => Fail::Retry(LlmError::Other(format!("the model server said: {why} ({status})"))),
+            408 | 429 | 500..=599 => Fail::Retry(LlmError::Other(format!("the model server said: {why} ({status})")), None),
             _ => Fail::Final(LlmError::Other(format!("the model server said: {why} ({status})"))),
         }
     }
@@ -564,7 +589,8 @@ fn is_too_long(error: &str) -> bool {
 
 enum Fail {
     Unsupported(fn(&mut Without)),
-    Retry(LlmError),
+    /// With how long the server wants to be left alone, if it said so.
+    Retry(LlmError, Option<Duration>),
     Final(LlmError),
 }
 
@@ -585,7 +611,7 @@ async fn ticking<F: Future>(fut: F, cancel: &Cancel, tick: impl Fn()) -> Option<
 }
 
 #[derive(Debug, PartialEq)]
-enum Piece {
+pub enum Piece {
     Progress(usize, usize),
     Think(String),
     Text(String),
@@ -596,17 +622,19 @@ struct Parser {
     tags: ThinkTags,
     /// OpenAI sends tool calls in fragments, keyed by index.
     partial: Vec<(String, String, String)>,
+    parts: cloud::Parts,
+    extras: cloud::Extras,
 }
 
 impl Parser {
     fn new(api: Api) -> Self {
-        Self { api, tags: ThinkTags::default(), partial: Vec::new() }
+        Self { api, tags: ThinkTags::default(), partial: vec![], parts: Default::default(), extras: Default::default() }
     }
 
     fn line(&mut self, line: &str, r: &mut Reply) -> Result<Vec<Piece>, LlmError> {
         let data = match self.api {
             Api::Ollama => line,
-            Api::OpenAi => match line.strip_prefix("data:") {
+            _ => match line.strip_prefix("data:") {
                 Some(d) => d.trim(),
                 // Some servers answer with one plain JSON object even when asked to stream.
                 None if line.starts_with('{') => line,
@@ -620,7 +648,8 @@ impl Parser {
             Ok(v) => v,
             Err(_) => return Ok(vec![]),
         };
-        if let Some(e) = v["error"].as_str().or(v["error"]["message"].as_str()) {
+        let failed = v["response"]["error"]["message"].as_str().or(v["message"].as_str().filter(|_| v["type"] == "error"));
+        if let Some(e) = v["error"].as_str().or(v["error"]["message"].as_str()).or(failed) {
             let low = e.to_lowercase();
             let kind = if is_bad_call(&low) {
                 LlmError::BadCall
@@ -634,6 +663,8 @@ impl Parser {
         Ok(match self.api {
             Api::Ollama => self.ollama(&v, r),
             Api::OpenAi => self.openai(&v, r),
+            Api::Responses => self.parts.responses(&v, r),
+            Api::Anthropic => self.parts.anthropic(&v, r),
         })
     }
 
@@ -685,6 +716,7 @@ impl Parser {
         }
         let choice = &v["choices"][0];
         let d = if choice["delta"].is_object() { &choice["delta"] } else { &choice["message"] };
+        self.extras.add(d);
         for k in ["reasoning_content", "reasoning"] {
             if let Some(s) = d[k].as_str().filter(|s| !s.is_empty()) {
                 out.push(Piece::Think(s.to_string()));
@@ -702,6 +734,7 @@ impl Parser {
             while self.partial.len() <= i {
                 self.partial.push(Default::default());
             }
+            self.extras.call(i, c);
             let slot = &mut self.partial[i];
             if let Some(s) = c["id"].as_str().filter(|s| !s.is_empty()) {
                 slot.0 = s.to_string();
@@ -738,7 +771,7 @@ impl Parser {
         out
     }
 
-    fn finish(&mut self, r: &mut Reply) {
+    fn finish(mut self, model: &str, r: &mut Reply) {
         if let Some((thinking, rest)) = self.tags.flush()
             && !thinking
         {
@@ -750,6 +783,11 @@ impl Parser {
             }
             let args = if args.trim().is_empty() { json!({}) } else { repair::json(&args).unwrap_or(Value::String(args)) };
             r.calls.push(Call { id, name, args });
+        }
+        match self.api {
+            Api::Ollama => {}
+            Api::OpenAi => self.extras.finish(model, r),
+            _ => self.parts.finish(model, r),
         }
     }
 }
@@ -803,7 +841,7 @@ mod tests {
                 }
             }
         }
-        p.finish(&mut r);
+        p.finish("m", &mut r);
         (r, thought)
     }
 
@@ -857,7 +895,8 @@ mod tests {
             }
             seen
         };
-        let llm = Llm::new(Endpoint { url, model: "m".into(), api: Api::Ollama, key_env: None, ctx: 8192, parallel: 1 });
+        let llm =
+            Llm::new(Endpoint { url, model: "m".into(), api: Api::Ollama, key_env: None, ctx: 8192, parallel: 1, effort: None });
         let msgs = [Msg::User { text: "How many?".into(), skip: 0 }];
         let ask =
             Ask { msgs: &msgs, tools: &[], names: &[], think: false, max_tokens: 900, temperature: 0.2, enough: &|_| false };
@@ -921,8 +960,15 @@ mod tests {
 
     #[test]
     fn knows_which_servers_are_local() {
-        let ep =
-            |url: &str| Endpoint { url: url.into(), model: "m".into(), api: Api::OpenAi, key_env: None, ctx: 8192, parallel: 1 };
+        let ep = |url: &str| Endpoint {
+            url: url.into(),
+            model: "m".into(),
+            api: Api::OpenAi,
+            key_env: None,
+            ctx: 8192,
+            parallel: 1,
+            effort: None,
+        };
         for u in ["http://localhost:11434", "http://127.0.0.1:8080/v1", "http://192.168.1.9:1234", "http://172.20.0.2"] {
             assert!(ep(u).is_local(), "{u}");
         }

@@ -64,7 +64,12 @@ pub fn is_nearby(address: &str) -> bool {
 
 /// Starts building a client for this address. A proxy can't reach computers nearby.
 pub fn client(url: &str) -> reqwest::ClientBuilder {
-    let c = reqwest::Client::builder();
+    let mut c = reqwest::Client::builder();
+    // Company networks sign with a certificate of their own, and name it here.
+    let own = std::env::var_os("SSL_CERT_FILE").and_then(|f| std::fs::read(f).ok());
+    for cert in own.and_then(|pem| reqwest::Certificate::from_pem_bundle(&pem).ok()).into_iter().flatten() {
+        c = c.add_root_certificate(cert);
+    }
     if is_nearby(url) { c.no_proxy() } else { c }
 }
 

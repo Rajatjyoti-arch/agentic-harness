@@ -1,0 +1,250 @@
+//! The whole program against servers that answer as the documentation of Anthropic, OpenAI and
+//! DeepSeek says, and that refuse what those refuse.
+
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
+
+const KEY: &str = "test-key-0123456789";
+
+/// What a request had in it.
+struct Asked {
+    path: String,
+    head: String,
+    body: Value,
+}
+
+fn read(s: &TcpStream) -> Option<Asked> {
+    let mut r = BufReader::new(s);
+    let mut first = String::new();
+    r.read_line(&mut first).ok()?;
+    let (mut head, mut len) = (String::new(), 0);
+    loop {
+        let mut line = String::new();
+        r.read_line(&mut line).ok()?;
+        if line.trim().is_empty() {
+            break;
+        }
+        let line = line.to_lowercase();
+        if let Some(n) = line.strip_prefix("content-length:") {
+            len = n.trim().parse().ok()?;
+        }
+        head += &line;
+    }
+    let mut body = vec![0; len];
+    r.read_exact(&mut body).ok()?;
+    Some(Asked { path: first.split(' ').nth(1)?.into(), head, body: serde_json::from_slice(&body).unwrap_or_default() })
+}
+
+/// A provider that answers each request with what `answer` makes of it: a status and a body.
+fn provider(answer: impl Fn(usize, &Asked) -> (u16, String) + Send + 'static) -> (String, Arc<Mutex<Vec<Asked>>>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", l.local_addr().unwrap());
+    let seen: Arc<Mutex<Vec<Asked>>> = Arc::default();
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { continue };
+            let Some(asked) = read(&s) else { continue };
+            let n = log.lock().unwrap().len();
+            let (status, body) = answer(n, &asked);
+            log.lock().unwrap().push(asked);
+            let _ = write!(s, "HTTP/1.1 {status} X\r\nretry-after: 0\r\ncontent-length: {}\r\n\r\n{body}", body.len());
+        }
+    });
+    (url, seen)
+}
+
+fn events(all: &[Value]) -> String {
+    all.iter().map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap_or("x"))).collect()
+}
+
+struct Place(PathBuf);
+
+impl Place {
+    fn new(config: &Value) -> Self {
+        let base = std::env::temp_dir().join(format!("sahayak-cloud-{}", sahayak::sys::new_id()));
+        std::fs::create_dir_all(base.join("home")).unwrap();
+        std::fs::create_dir_all(base.join("work")).unwrap();
+        std::fs::write(base.join("home/config.json"), config.to_string()).unwrap();
+        std::fs::write(base.join("work/note.txt"), "the kettle costs 42 euros\n").unwrap();
+        Self(base)
+    }
+
+    fn run(&self, args: &[&str], typed: &str) -> Output {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_sahayak"))
+            .args(args)
+            .current_dir(self.0.join("work"))
+            .env("SAHAYAK_HOME", self.0.join("home"))
+            .env("TEST_KEY", KEY)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        c.stdin.take().unwrap().write_all(typed.as_bytes()).unwrap();
+        c.wait_with_output().unwrap()
+    }
+
+    fn ask(&self) -> String {
+        let o = self.run(&["-p", "What does the kettle in note.txt cost?"], "");
+        let (out, err) = (String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        assert!(o.status.success(), "{out}\n{err}");
+        out.into_owned()
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn model(url: &str, api: &str) -> Value {
+    json!({"model": {"url": url, "model": "big", "api": api, "key_env": "TEST_KEY", "ctx": 100_000, "effort": "low"}})
+}
+
+#[test]
+fn claude_gets_its_thoughts_back_unchanged() {
+    let usage = json!({"input_tokens": 10, "cache_read_input_tokens": 90, "cache_creation_input_tokens": 0});
+    let start = json!({"type": "message_start", "message": {"usage": usage}});
+    let (s, d, e) = ("content_block_start", "content_block_delta", "content_block_stop");
+    let first = events(&[
+        start.clone(),
+        json!({"type": s, "index": 0, "content_block": {"type": "thinking", "thinking": "", "signature": ""}}),
+        json!({"type": "ping"}),
+        json!({"type": d, "index": 0, "delta": {"type": "thinking_delta", "thinking": "I have to "}}),
+        json!({"type": d, "index": 0, "delta": {"type": "thinking_delta", "thinking": "look."}}),
+        json!({"type": d, "index": 0, "delta": {"type": "signature_delta", "signature": "c2ln"}}),
+        json!({"type": e, "index": 0}),
+        json!({"type": s, "index": 1, "content_block": {"type": "tool_use", "id": "toolu_1", "name": "read", "input": {}}}),
+        json!({"type": d, "index": 1, "delta": {"type": "input_json_delta", "partial_json": "{\"path\": \"no"}}),
+        json!({"type": d, "index": 1, "delta": {"type": "input_json_delta", "partial_json": "te.txt\"}"}}),
+        json!({"type": e, "index": 1}),
+        json!({"type": s, "index": 2, "content_block": {"type": "tool_use", "id": "toolu_2", "name": "list", "input": {}}}),
+        json!({"type": e, "index": 2}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 20}}),
+        json!({"type": "message_stop"}),
+    ]);
+    let second = events(&[
+        start,
+        json!({"type": s, "index": 0, "content_block": {"type": "text", "text": ""}}),
+        json!({"type": d, "index": 0, "delta": {"type": "text_delta", "text": "The kettle costs 42 euros."}}),
+        json!({"type": e, "index": 0}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 8}}),
+        json!({"type": "message_stop"}),
+    ]);
+    // Busy at first, which is no reason to give up.
+    let (url, seen) = provider(move |n, _| match n {
+        0 => (529, json!({"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}).to_string()),
+        1 => (200, first.clone()),
+        _ => (200, second.clone()),
+    });
+    assert_eq!(Place::new(&model(&url, "anthropic")).ask().trim(), "The kettle costs 42 euros.");
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    let (one, two) = (&seen[1], &seen[2]);
+    assert!(one.path.ends_with("/v1/messages") && one.head.contains(&format!("x-api-key: {KEY}")), "{}", one.head);
+    assert!(one.head.contains("anthropic-version: 20") && !one.head.contains("authorization"));
+    // The newest models refuse a temperature.
+    assert!(one.body["temperature"].is_null() && one.body["max_tokens"].as_u64() > Some(8000));
+    assert_eq!(one.body["output_config"]["effort"], "low");
+    assert!(one.body["tools"][0]["input_schema"].is_object() && one.body["system"][0]["text"].is_string());
+    let msgs = two.body["messages"].as_array().unwrap();
+    let roles: Vec<&str> = msgs.iter().filter_map(|m| m["role"].as_str()).collect();
+    assert_eq!(roles, ["user", "assistant", "user"]);
+    assert_eq!(
+        msgs[1]["content"],
+        json!([
+            {"type": "thinking", "thinking": "I have to look.", "signature": "c2ln"},
+            {"type": "tool_use", "id": "toolu_1", "name": "read", "input": {"path": "note.txt"}},
+            {"type": "tool_use", "id": "toolu_2", "name": "list", "input": {}},
+        ])
+    );
+    // Both results are in one message, or Claude stops making several calls at once.
+    let ids: Vec<&Value> = msgs[2]["content"].as_array().unwrap().iter().map(|r| &r["tool_use_id"]).collect();
+    assert_eq!(ids, ["toolu_1", "toolu_2"]);
+    assert!(msgs[2]["content"][0]["content"].as_str().unwrap().contains("42 euros"));
+}
+
+#[test]
+fn openai_gets_its_reasoning_back_in_order() {
+    let thought = json!({"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "abc"});
+    let call = json!({"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "read", "arguments": "{\"path\":\"note.txt\"}"});
+    let usage = json!({"input_tokens": 100, "input_tokens_details": {"cached_tokens": 80}, "output_tokens": 9});
+    let done = json!({"type": "response.completed", "response": {"status": "completed", "usage": usage}});
+    let first = events(&[
+        json!({"type": "response.created", "response": {"error": null}}),
+        json!({"type": "response.output_item.done", "output_index": 0, "item": thought}),
+        json!({"type": "response.function_call_arguments.delta", "delta": "{\"path\""}),
+        json!({"type": "response.output_item.done", "output_index": 1, "item": call}),
+        done.clone(),
+    ]);
+    let answer =
+        json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "It costs 42 euros."}]});
+    let second = events(&[
+        json!({"type": "response.output_text.delta", "delta": "It costs "}),
+        json!({"type": "response.output_text.delta", "delta": "42 euros."}),
+        json!({"type": "response.output_item.done", "output_index": 0, "item": answer}),
+        done,
+    ]);
+    let (url, seen) = provider(move |n, _| (200, if n == 0 { first.clone() } else { second.clone() }));
+    assert_eq!(Place::new(&model(&url, "responses")).ask().trim(), "It costs 42 euros.");
+
+    let seen = seen.lock().unwrap();
+    assert!(seen[0].path.ends_with("/v1/responses") && seen[0].head.contains(&format!("authorization: bearer {KEY}")));
+    assert!(seen[0].body["store"] == false && seen[0].body["tools"][0]["name"].is_string());
+    let input = seen[1].body["input"].as_array().unwrap();
+    assert_eq!(input[1..3], [thought, call]);
+    assert!(input[3]["type"] == "function_call_output" && input[3]["call_id"] == "call_1");
+}
+
+/// DeepSeek refuses a conversation without the reasoning that belongs to a call, Google one without its
+/// signature, and OpenRouter loses the thread without its details.
+#[test]
+fn others_get_back_what_they_have_added() {
+    let chunk = |delta: Value, why: Value| format!("data: {}\n\n", json!({"choices": [{"delta": delta, "finish_reason": why}]}));
+    let signed = json!({"google": {"thought_signature": "sig"}});
+    let call = json!({"index": 0, "id": "c1", "extra_content": signed, "function": {"name": "read", "arguments": "{\"path\":"}});
+    let first = [
+        chunk(json!({"reasoning_content": "I have ", "reasoning_details": [{"text": "a"}]}), Value::Null),
+        chunk(json!({"reasoning_content": "to look.", "reasoning_details": [{"text": "b"}]}), Value::Null),
+        chunk(json!({"tool_calls": [call]}), Value::Null),
+        chunk(json!({"tool_calls": [{"index": 0, "function": {"arguments": "\"note.txt\"}"}}]}), json!("tool_calls")),
+        "data: [DONE]\n\n".into(),
+    ]
+    .concat();
+    let second = chunk(json!({"content": "It costs 42 euros."}), json!("stop")) + "data: [DONE]\n\n";
+    let list = json!({"data": [{"id": "old", "created": 1}, {"id": "text-embed", "created": 3}, {"id": "new", "created": 2, "context_length": 64_000}]});
+    let (url, seen) = provider(move |n, asked| match asked.path.ends_with("/models") {
+        true if asked.head.contains(KEY) => (200, list.to_string()),
+        true => (401, json!({"error": {"message": "Wrong key"}}).to_string()),
+        false => (200, if n == 2 { first.clone() } else { second.clone() }),
+    });
+    let place = Place::new(&json!({}));
+    let wrong = place.run(&["connect", &url, "new"], "not-the-key\n");
+    assert!(!wrong.status.success() && !place.0.join("home/keys.json").exists());
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("Wrong key"));
+    let o = place.run(&["connect", &url, "new"], &format!("{KEY}\n"));
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let cfg = std::fs::read_to_string(place.0.join("home/config.json")).unwrap();
+    assert!(cfg.contains("64000") && !cfg.contains(KEY), "{cfg}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(place.0.join("home/keys.json")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "others may read the key");
+    }
+
+    assert_eq!(place.ask().trim(), "It costs 42 euros.");
+    let seen = seen.lock().unwrap();
+    assert!(seen[2].head.contains(&format!("bearer {KEY}")) && seen[2].body["temperature"].is_null());
+    let m = &seen[3].body["messages"][2];
+    assert_eq!(m["reasoning_content"], "I have to look.");
+    assert_eq!(m["reasoning_details"], json!([{"text": "a"}, {"text": "b"}]));
+    assert_eq!(m["tool_calls"][0]["extra_content"], signed);
+}
