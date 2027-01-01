@@ -183,7 +183,11 @@ impl Table {
             "average" => (sum / found.len() as f64, String::new()),
             "min" => (found[0].0, format!(" in: {}", self.pairs(found[0].1))),
             "max" => (found[found.len() - 1].0, format!(" in: {}", self.pairs(found[found.len() - 1].1))),
-            _ => return Err(format!("can't {what}. Choose look, sum, average, count, min, max or list")),
+            _ => {
+                return Err(format!(
+                    "can't {what}. This only reads: choose look, sum, average, count, min, max or list. To change a file, use edit or write"
+                ));
+            }
         };
         let left = if found.len() < n { format!(", {} rows without a number left out", n - found.len()) } else { String::new() };
         Ok((v, format!("{what} of {name} = {}{more} ({} rows{left})", plain(v), found.len())))
