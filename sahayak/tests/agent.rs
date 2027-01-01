@@ -855,6 +855,10 @@ fn says_why_there_is_nothing_and_what_was_left_out() {
 #[test]
 #[cfg(unix)] // for its commands
 fn a_name_with_a_blank_is_shown_as_one() {
+    if !exec::sandbox_available() {
+        eprintln!("skipped: no sandbox here");
+        return;
+    }
     on(async {
         let names = [("a b.txt", "1\n"), ("sub/c d.txt", "2\n")];
         for (command, told) in [
@@ -910,6 +914,10 @@ fn says_when_cd_has_put_a_file_elsewhere() {
 #[cfg(unix)]
 #[test]
 fn explains_what_a_result_does_not_show() {
+    if !exec::sandbox_available() {
+        eprintln!("skipped: no sandbox here");
+        return;
+    }
     on(async {
         let files = [("a.txt", "Foo"), ("b.log", "x"), ("c.tmp", "x")];
         let one = World::new(Mode::Auto, 8192, vec![run("find . -name '*.log' -o -name '*.tmp' -delete"), say("?")]);
@@ -988,6 +996,10 @@ fn steps_that_were_only_announced_get_done() {
 #[test]
 #[cfg(unix)] // for its commands
 fn each_kind_of_problem_gets_its_chance() {
+    if !exec::sandbox_available() {
+        eprintln!("skipped: no sandbox here");
+        return;
+    }
     on(async {
         let script = vec![
             run("ls *.sh | grep '^ new'"),
@@ -1097,6 +1109,10 @@ fn a_list_says_how_long_it_is_if_the_user_wants_to_know() {
 #[cfg(unix)] // for its commands
 #[test]
 fn a_pattern_too_many_is_no_failure() {
+    if !exec::sandbox_available() {
+        eprintln!("skipped: no sandbox here");
+        return;
+    }
     on(async {
         let files = [("a.jpg", "a"), ("b.jpg", "b"), ("pics/c.jpg", "c")];
         let script = vec![run("mv *.jpg *.jpeg pics/"), say("The two .jpg files are in pics now.")];
@@ -1144,6 +1160,10 @@ fn a_broken_file_is_not_finished() {
 #[cfg(unix)]
 #[test]
 fn a_script_from_echo_gets_a_look_too() {
+    if !exec::sandbox_available() {
+        eprintln!("skipped: no sandbox here");
+        return;
+    }
     if sys::which("python3").is_none() {
         eprintln!("skipped: no python3 here");
         return;
