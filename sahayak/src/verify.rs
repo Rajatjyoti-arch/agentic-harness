@@ -296,8 +296,15 @@ pub fn failing_command(request: &str, exists: impl Fn(&str) -> bool) -> Option<S
         let all: Vec<&str> = line.split_whitespace().map(|w| w.trim_start_matches('(')).collect();
         (0..all.len()).find_map(|i| {
             let mut command: Vec<&str> = Vec::new();
-            if let Some(quote) = all[i].chars().next().filter(|c| "`\"'".contains(*c)) {
-                command = line[all[i].as_ptr() as usize - line.as_ptr() as usize..].split(quote).nth(1)?.split(' ').collect();
+            let joins = |w: &&str| matches!(*w, "&&" | "||" | "|" | ";");
+            let from = all[i].as_ptr() as usize - line.as_ptr() as usize;
+            let quote = all[i].chars().next().filter(|c| "`\"'".contains(*c));
+            // Half of a command is another command.
+            if quote.is_none() && (line[..from].matches('`').count() % 2 == 1 || i > 0 && joins(&all[i - 1])) {
+                return None;
+            }
+            if let Some(quote) = quote {
+                command = line[from..].split(quote).nth(1)?.split(' ').collect();
             } else {
                 for w in &all[i..] {
                     let arg = w.trim_end_matches(['.', ',', ';', ':', '!', '?', ')']);
@@ -314,15 +321,18 @@ pub fn failing_command(request: &str, exists: impl Fn(&str) -> bool) -> Option<S
             if all.get(i + command.len()).is_some_and(|w| w.starts_with("work")) {
                 return None;
             }
-            let (program, next) = (*command.first()?, command.get(1).copied().unwrap_or(""));
             let before = if i > 0 { bare(all[i - 1]).to_lowercase() } else { String::new() };
             let runs = before.starts_with("run");
             // "The README says `make install`."
             let quoted = ["say", "says", "reads", "called", "mentions"].contains(&before.as_str());
-            let fits = program.starts_with("./") && exists(program)
-                || SCRIPTS.contains(&program) && command[1..].iter().any(|w| *w == "-m" || exists(w))
-                || BUILDERS.contains(&program) && TARGETS.contains(&next)
-                || program == "make" && command.len() == 1 && (runs || all.get(i + 1).is_some_and(|w| goes_wrong(w)));
+            let fits = |part: &[&str]| {
+                let Some((program, rest)) = part.split_first() else { return false };
+                program.starts_with("./") && exists(program)
+                    || SCRIPTS.contains(program) && rest.iter().any(|w| *w == "-m" || exists(w))
+                    || BUILDERS.contains(program) && rest.first().is_some_and(|w| TARGETS.contains(w))
+                    || *program == "make" && command.len() == 1 && (runs || all.get(i + 1).is_some_and(|w| goes_wrong(w)))
+            };
+            let fits = if quote.is_some() { command.split(joins).any(fits) } else { fits(&command) };
             Some(command.join(" ")).filter(|c| fits && !quoted && fails(c))
         })
     })
@@ -1701,6 +1711,7 @@ mod tests {
             ("cargo build fails. Can you fix it?", "cargo build"),
             ("npm run build throws an error, get it to work", "npm run build"),
             ("make fails. Fix it", "make"),
+            ("`cat a.txt && python3 sum.py | tail -1` fails. Fix it.", "cat a.txt && python3 sum.py | tail -1"),
             ("node server.js works, but python3 sum.py 2 3 should print 5. Fix that.", "python3 sum.py 2 3"),
         ] {
             assert_eq!(failing_command(request, there).as_deref(), Some(command), "{request}");
@@ -1709,6 +1720,9 @@ mod tests {
             "python3 sum.py a.txt gives an error. Why?",
             "python3 other.py gives an error. Fix it.",
             "Fix the python3 script",
+            // Only a part of what fails.
+            "`echo x; python3 other.py sum.py` and `cat python3 sum.py` fail. Fix it.",
+            "cat a.txt && python3 sum.py fails. Fix it.",
             "Make it work",
             "Go through the code and fix it",
             "python3 is too old for sum.py. Fix the script.",
