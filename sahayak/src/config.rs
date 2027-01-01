@@ -262,6 +262,47 @@ pub async fn detect() -> Result<Endpoint, String> {
     Err("No model server found on this computer. Start Ollama (ollama serve), or give one with --url and --model.".into())
 }
 
+/// The model to use. What was asked for goes before the settings, and those before what is installed.
+pub async fn endpoint(cfg: &Config, url: Option<&str>, model: Option<&str>, ctx: Option<usize>) -> Result<Endpoint, String> {
+    let mut ep = match (url, &cfg.model) {
+        (Some(url), _) => {
+            let url = url.trim_end_matches('/').to_string();
+            let models = ollama_models(&url).await;
+            let api = if models.is_some() { Api::Ollama } else { Api::OpenAi };
+            let model = match (model, &models) {
+                (Some(m), _) => m.to_string(),
+                (None, Some(m)) => {
+                    choose(m, crate::sys::ram().0).ok_or("that server has no model that can use tools")?.name.clone()
+                }
+                (None, None) => {
+                    cfg.model.as_ref().filter(|m| m.url == url).map(|m| m.model.clone()).ok_or("say which model: --model NAME")?
+                }
+            };
+            let known = cfg.model.as_ref().filter(|m| m.url == url);
+            Endpoint {
+                url,
+                model,
+                api,
+                key_env: known.and_then(|m| m.key_env.clone()),
+                ctx: known.map_or(8192, |m| m.ctx),
+                parallel: 1,
+            }
+        }
+        (None, Some(m)) => m.clone(),
+        (None, None) => detect().await?,
+    };
+    if let Some(m) = model {
+        ep.model = m.to_string();
+    }
+    if let Some(c) = ctx {
+        ep.ctx = c;
+    }
+    if ep.ctx < 3000 {
+        return Err("the context window has to be at least 3000 tokens".into());
+    }
+    Ok(ep)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

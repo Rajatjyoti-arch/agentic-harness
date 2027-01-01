@@ -126,6 +126,8 @@ pub fn extras(shared: &Shared, cwd: &Path) -> Vec<Item> {
     all
 }
 
+pub const NOTHING_TO_UNDO: &str = "no file change to undo";
+
 /// What all agents of a run have in common.
 pub struct Shared {
     pub home: PathBuf,
@@ -138,6 +140,20 @@ pub struct Shared {
     /// Which swarm agent wrote a file, so that no other overwrites it. Files written by
     /// commands are not covered.
     pub written: RefCell<HashMap<PathBuf, PathBuf>>,
+}
+
+impl Shared {
+    pub fn new(home: &Path, cfg: Config, llm: &Rc<Llm>) -> Result<Self, String> {
+        Ok(Self {
+            slots: RefCell::new(crate::swarm::slots(llm, &cfg.workers)),
+            mcp: Mcp::new(home, &cfg.mcp),
+            cancel: Cancel::default(),
+            http: crate::web::reader()?,
+            written: RefCell::default(),
+            cfg: RefCell::new(cfg),
+            home: home.to_path_buf(),
+        })
+    }
 }
 
 pub struct Agent {
@@ -367,6 +383,18 @@ impl Agent {
             if self.helper {
                 let _ = std::fs::remove_dir_all(self.session.dir.join("browser"));
             }
+        }
+    }
+
+    /// What needs no model: `/undo`, and something to remember. None if this is a real request.
+    pub fn chore(&mut self, request: &str) -> Option<Result<String, String>> {
+        match request.split_once(' ').unwrap_or((request, "")) {
+            ("/undo", _) => Some(Ok(self.undo.pop().unwrap_or_else(|| NOTHING_TO_UNDO.into()))),
+            ("remember" | "Remember", note) if !note.is_empty() && !note.ends_with('?') => {
+                let noted = self.remember(note.strip_prefix("that ").unwrap_or(note));
+                Some(noted.map(|p| format!("noted in {}", p.display())).map_err(|e| e.to_string()))
+            }
+            _ => None,
         }
     }
 
@@ -708,6 +736,19 @@ impl Agent {
         parts.push(format!("read {} tokens ({} reused)", count(t.stats.prompt), count(t.stats.cached)));
         parts.push(format!("wrote {}", count(t.stats.output)));
         parts.join(" · ")
+    }
+
+    /// Shows the answer and what came of the check. `undo` is what to type to undo it.
+    pub fn show(&self, t: &Turn, undo: &str) {
+        self.ui.answer(&t.answer);
+        for p in &t.problems {
+            self.ui.warn(&p.to_user());
+        }
+        if t.unapproved {
+            self.ui.warn("Something was left out, because it needed a yes and nobody was here. See --mode.");
+        }
+        let changed = if t.changed { format!(" · {undo} takes the last change back") } else { String::new() };
+        self.ui.quiet(&(self.summary(t) + &changed));
     }
 
     pub fn cwd(&self) -> &Path {

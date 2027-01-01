@@ -1,18 +1,15 @@
 use sahayak::agent::{self, Agent, Shared, Turn};
 use sahayak::bench::{self, Harness, Options};
-use sahayak::cancel::Cancel;
 use sahayak::config::{self, Config, State};
 use sahayak::files::Undo;
 use sahayak::learn::Learned;
-use sahayak::llm::{Api, Endpoint, Llm, Thoughts};
-use sahayak::mcp::Mcp;
+use sahayak::llm::{Endpoint, Llm, Thoughts};
 use sahayak::policy::Mode;
 use sahayak::session::{self, Session};
 use sahayak::shelf::Source;
 use sahayak::ui::{self, Input, Ui};
-use sahayak::{browser, exec, receipts, swarm, sys, text, web};
+use sahayak::{browser, exec, receipts, swarm, sys, text};
 use serde_json::json;
-use std::cell::RefCell;
 #[cfg(unix)]
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
@@ -57,8 +54,6 @@ something was left undone because it needed a yes.
 While talking: /undo  /mode ask  /new  /help  /quit, and Ctrl-C to stop a task.
 Start a message with \"remember\" to have something noted for all later conversations.
 Settings, MCP servers (\"mcpServers\") and more models (\"workers\") are in ~/.sahayak/config.json";
-
-const NOTHING_TO_UNDO: &str = "no file change to undo";
 
 /// Like println, but a reader that has gone away, as in `sahayak status | head -1`, is no crash.
 macro_rules! say {
@@ -172,7 +167,7 @@ async fn run(a: Args) -> Result<ExitCode, String> {
         "learned" => return Ok(show_learned(&home, word(1) == "forget")),
         "undo" if a.words.len() == 1 => {
             let s = Session::last(&home, &cwd).ok_or("there is no conversation in this folder yet")?;
-            say!("{}", Undo::new(s.dir.join("undo")).pop().as_deref().unwrap_or(NOTHING_TO_UNDO));
+            say!("{}", Undo::new(s.dir.join("undo")).pop().as_deref().unwrap_or(agent::NOTHING_TO_UNDO));
             return Ok(ExitCode::SUCCESS);
         }
         "meter" => return measure(&a, &cfg).await,
@@ -184,7 +179,7 @@ async fn run(a: Args) -> Result<ExitCode, String> {
     }
     cfg.think |= a.think;
     cfg.offline |= a.offline;
-    let ep = endpoint(&a, &cfg).await?;
+    let ep = config::endpoint(&cfg, a.url.as_deref(), a.model.as_deref(), a.ctx).await?;
     if word(0) == "bench" {
         return compare(&a, &ep).await;
     }
@@ -193,15 +188,7 @@ async fn run(a: Args) -> Result<ExitCode, String> {
     // Without the lines that say what is about to happen, nobody can be asked about it.
     let ui = Ui::new(!a.json, !a.print && !a.json, Some(&home.join("history")));
     let llm = Rc::new(Llm::new(ep));
-    let shared = Rc::new(Shared {
-        slots: RefCell::new(swarm::slots(&llm, &cfg.workers)),
-        mcp: Mcp::new(&home, &cfg.mcp),
-        cancel: Cancel::default(),
-        http: web::reader()?,
-        written: RefCell::default(),
-        cfg: RefCell::new(cfg),
-        home: home.clone(),
-    });
+    let shared = Rc::new(Shared::new(&home, cfg, &llm)?);
     // A closed window or a plain `kill`: what was started here ends too. A hang-up without a
     // keyboard is `nohup`, which means to go on.
     #[cfg(unix)]
@@ -279,7 +266,7 @@ async fn run(a: Args) -> Result<ExitCode, String> {
         if a.json {
             say!("{}", as_json(&agent, &t));
         } else {
-            show(&agent, &t, "sahayak undo");
+            agent.show(&t, "sahayak undo");
         }
         return Ok(match t.problems.is_empty() {
             false => ExitCode::from(3),
@@ -292,59 +279,6 @@ async fn run(a: Args) -> Result<ExitCode, String> {
     }
     talk(agent, &shared, &llm, &ui, first).await;
     Ok(ExitCode::SUCCESS)
-}
-
-async fn endpoint(a: &Args, cfg: &Config) -> Result<Endpoint, String> {
-    let mut ep = match (&a.url, &cfg.model) {
-        (Some(url), _) => {
-            let url = url.trim_end_matches('/').to_string();
-            let models = config::ollama_models(&url).await;
-            let api = if models.is_some() { Api::Ollama } else { Api::OpenAi };
-            let model = match (&a.model, &models) {
-                (Some(m), _) => m.clone(),
-                (None, Some(m)) => {
-                    config::choose(m, sys::ram().0).ok_or("that server has no model that can use tools")?.name.clone()
-                }
-                (None, None) => {
-                    cfg.model.as_ref().filter(|m| m.url == url).map(|m| m.model.clone()).ok_or("say which model: --model NAME")?
-                }
-            };
-            let known = cfg.model.as_ref().filter(|m| m.url == url);
-            Endpoint {
-                url,
-                model,
-                api,
-                key_env: known.and_then(|m| m.key_env.clone()),
-                ctx: known.map_or(8192, |m| m.ctx),
-                parallel: 1,
-            }
-        }
-        (None, Some(m)) => m.clone(),
-        (None, None) => config::detect().await?,
-    };
-    if let Some(m) = &a.model {
-        ep.model.clone_from(m);
-    }
-    if let Some(c) = a.ctx {
-        ep.ctx = c;
-    }
-    if ep.ctx < 3000 {
-        return Err("the context window has to be at least 3000 tokens".into());
-    }
-    Ok(ep)
-}
-
-/// `undo` is what to type to undo it.
-fn show(agent: &Agent, t: &Turn, undo: &str) {
-    agent.ui.answer(&t.answer);
-    for p in &t.problems {
-        agent.ui.warn(&p.to_user());
-    }
-    if t.unapproved {
-        agent.ui.warn("Something was left out, because it needed a yes and nobody was here. See --mode.");
-    }
-    let changed = if t.changed { format!(" · {undo} takes the last change back") } else { String::new() };
-    agent.ui.quiet(&(agent.summary(t) + &changed));
 }
 
 async fn talk(mut agent: Agent, shared: &Rc<Shared>, llm: &Rc<Llm>, ui: &Ui, first: String) {
@@ -385,11 +319,17 @@ async fn talk(mut agent: Agent, shared: &Rc<Shared>, llm: &Rc<Llm>, ui: &Ui, fir
         };
         let request = request.trim();
         let (cmd, rest) = request.split_once(' ').unwrap_or((request, ""));
+        if let Some(done) = agent.chore(request) {
+            match done {
+                Ok(s) => ui.line(&s),
+                Err(e) => ui.warn(&e),
+            }
+            continue;
+        }
         match cmd {
             "" => continue,
             "/quit" | "/exit" | "exit" | "quit" if rest.is_empty() => break,
             "/help" => ui.line(HELP),
-            "/undo" => ui.line(&agent.undo.pop().unwrap_or_else(|| NOTHING_TO_UNDO.into())),
             "/mode" => match Mode::parse(rest.trim()) {
                 Some(m) => shared.cfg.borrow_mut().mode = m,
                 None => ui.warn("use /mode read, ask, auto or full"),
@@ -401,17 +341,11 @@ async fn talk(mut agent: Agent, shared: &Rc<Shared>, llm: &Rc<Llm>, ui: &Ui, fir
                     Err(e) => ui.warn(&e),
                 }
             }
-            "remember" | "Remember" if !rest.is_empty() && !rest.ends_with('?') => {
-                match agent.remember(rest.strip_prefix("that ").unwrap_or(rest)) {
-                    Ok(path) => ui.line(&format!("noted in {}", path.display())),
-                    Err(e) => ui.warn(&e.to_string()),
-                }
-            }
             c if c.starts_with('/') && !c[1..].contains('/') => ui.warn("no such command. See /help"),
             _ => {
                 shared.cancel.reset();
                 match agent.turn(request).await {
-                    Ok(t) => show(&agent, &t, "/undo"),
+                    Ok(t) => agent.show(&t, "/undo"),
                     Err(e) => ui.warn(&e.to_string()),
                 }
                 shared.cancel.reset();
