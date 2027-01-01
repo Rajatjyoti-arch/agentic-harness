@@ -1842,3 +1842,22 @@ fn a_yes_for_every_run_says_why_it_is_needed_and_counts() {
         assert!(said.contains("checked against"), "{said}");
     });
 }
+
+#[test]
+fn says_what_is_missing_on_a_page_that_was_opened_instead_of_a_search() {
+    on(async {
+        let open = |w: &World| call("web", json!({"target": format!("{}/search?q=Kettle", w.llm.ep.url)}));
+        for (request, missing) in [
+            ("Search the web: which kettle is zyzzyva?", true),
+            ("Search the web: which kettle 2?", false),
+            ("Which kettle is zyzzyva?", false),
+        ] {
+            let w = World::new(Mode::Auto, 8192, vec![say("I don't know.")]).await;
+            let page = open(&w);
+            let w = World::new(Mode::Auto, 8192, vec![page, say("I don't know.")]).await;
+            w.agent().turn(request).await.unwrap();
+            let told = w.msgs(1).last().unwrap()["content"].as_str().unwrap().to_string();
+            assert_eq!(told.contains("Nowhere on this page: \"zyzzyva\""), missing, "{told}");
+        }
+    });
+}
