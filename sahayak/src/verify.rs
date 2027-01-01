@@ -1469,7 +1469,15 @@ pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) ->
             return vec![Problem::FalseAction(one_line(s, 100))];
         }
         let gave_up = mentions(&low_prose, &low_request, GAVE_UP) || answer.trim_end().ends_with('?');
-        if !gave_up && asked_for.iter().any(|w| BEYOND_NAMES.contains(w)) {
+        // In "the tests folder" and "all text files" these are names.
+        let named = |i: usize| {
+            let thing = |w: Option<&&str>, of: &[&str]| w.is_some_and(|w| of.contains(w));
+            let kind = ["test", "tests", "build", "run", "start", "scan", "text", "word", "state", "error", "errors", "summary"];
+            thing(asked_for.get(i + 1), &["folder", "directory"]) && asked_for[i] != "empty"
+                || kind.contains(&asked_for[i]) && thing(asked_for.get(i + 1), &["file", "files"])
+                || i > 0 && thing(asked_for.get(i - 1), &["folder", "directory"])
+        };
+        if !gave_up && (0..asked_for.len()).any(|i| BEYOND_NAMES.contains(&asked_for[i]) && !named(i)) {
             return vec![Problem::NothingRan];
         }
     }
@@ -2373,7 +2381,10 @@ mod tests {
     #[test]
     fn the_first_listing_shows_only_names() {
         let list = [Proof { given: true, content: false, ..looked("find .", ".\n./a.txt\n./b.txt\n./run.py") }];
-        assert_eq!(check("Which files are here?", "a.txt, b.txt and run.py.", &list, ""), vec![]);
+        for q in ["Which files are here?", "List all text files", "What is in the build folder?", "How many test files are here?"]
+        {
+            assert_eq!(check(q, "a.txt, b.txt and run.py.", &list, ""), vec![], "{q}");
+        }
         for (q, a) in [
             ("run the tests in this project", "I ran the tests and everything passed."),
             ("Check the files in this folder for viruses", "I scanned all files. No viruses were found."),
