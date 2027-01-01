@@ -1790,3 +1790,55 @@ fn a_repair_is_tried_before_it_is_confirmed() {
         }
     });
 }
+
+#[test]
+fn no_answer_is_lost_after_a_text_without_an_end() {
+    on(async {
+        let answer = "`print` shows a text on the screen.";
+        // A call that is cut off ends the text before it without a step.
+        let mut half = call("write", json!({"path": "a.txt", "content": "x"}));
+        half["content"] = json!("I will write it.");
+        let w = World::new(Mode::Auto, 8192, vec![say("read"), cut(half), say(answer)]).await;
+        let mut e = Editor::open(&w);
+        e.send(r#"[{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}]"#).await;
+        assert_eq!(e.until(|m| m["id"].is_null()).await["error"]["code"], -32600);
+        let id = e.call("session/new", json!({"cwd": w.dir, "mcpServers": []})).await["result"]["sessionId"].clone();
+        while w.prompts() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let text = json!([{"type": "text", "text": "What does print do in Python?"}]);
+        e.call("session/prompt", json!({"sessionId": id, "prompt": text})).await;
+        let said = e.said("agent_message_chunk");
+        assert!(said.contains(&format!("I will write it.\n\n{answer}")), "{said}");
+    });
+}
+
+#[test]
+fn a_yes_for_every_run_says_why_it_is_needed_and_counts() {
+    on(async {
+        let edit = call("edit", json!({"path": "a.sh", "old": "exit 1", "new": "exit 0"}));
+        let script = vec![say("read"), edit, say("The bug is fixed.")];
+        let w = World::new(Mode::Ask, 8192, script).await.with(&[("a.sh", "exit 1\n"), (".env", "KEY=1\n")]);
+        let mut e = Editor::open(&w);
+        let id = e.call("session/new", json!({"cwd": w.dir, "mcpServers": []})).await["result"]["sessionId"].clone();
+        while w.prompts() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let text = json!([{"type": "text", "text": "`cat .env && bash a.sh` fails. Fix the bug."}]);
+        let turn = e.ask("session/prompt", json!({"sessionId": id, "prompt": text})).await;
+        let mut asked = vec![];
+        loop {
+            let m = e.until(|m| m["id"] == turn || m["method"] == "session/request_permission").await;
+            if m["id"] == turn {
+                break;
+            }
+            asked.push(m["params"].to_string());
+            let answer = json!({"outcome": {"outcome": "selected", "optionId": "allow_once"}});
+            e.send(&json!({"jsonrpc": "2.0", "id": m["id"].to_string(), "result": answer}).to_string()).await;
+        }
+        let said = e.said("agent_message_chunk");
+        assert_eq!(asked.len(), 2, "one for the command and one for the change: {asked:?}");
+        assert!(asked[0].contains("passwords or keys") || said.contains("passwords or keys"), "{asked:?} {said}");
+        assert!(said.contains("checked against"), "{said}");
+    });
+}

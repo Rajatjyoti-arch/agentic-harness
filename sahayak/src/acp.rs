@@ -215,9 +215,13 @@ impl Server {
     /// Takes care of one message. What needs time goes on in a task of its own, so that a cancel gets
     /// through.
     fn take(self: Rc<Self>, mut m: Value) {
+        if !m.is_object() {
+            return respond(&Value::Null, Err((-32600, "a message is one object".into())));
+        }
         let (id, mut params) = (m.get("id").cloned(), m["params"].take());
         let Some(method) = m["method"].as_str() else {
-            let asked = id.and_then(|i| i.as_u64()).and_then(|i| self.link.waiting.borrow_mut().remove(&i));
+            let number = |i: Value| i.as_u64().or_else(|| i.as_str()?.parse().ok());
+            let asked = id.and_then(number).and_then(|i| self.link.waiting.borrow_mut().remove(&i));
             if let Some(asked) = asked {
                 let _ = asked.send(m["result"].take());
             }

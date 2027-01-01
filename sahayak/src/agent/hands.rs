@@ -314,10 +314,14 @@ impl Agent {
     /// model would work in the dark. Returns what the model has to know if the user says no.
     pub(super) async fn agree(&mut self, tests: Option<&str>) -> String {
         self.agreed = None;
-        let Some(command) = tests.filter(|c| self.ui.has_person() && !self.may_run_alone(c)) else { return String::new() };
+        // After text by strangers every run is asked about, so a yes for all of them would be worth nothing.
+        let Some(command) = tests.filter(|c| self.ui.has_person() && !self.tainted && !self.may_run_alone(c)) else {
+            return String::new();
+        };
         let boxed = self.shared.cfg.borrow().sandbox && exec::sandbox_available();
-        let Verdict::Ask { keys, .. } = self.verdict(command, boxed, false) else { return String::new() };
-        let why = "Run it now, and again after every change until this is done?".to_string();
+        let Verdict::Ask { why, keys } = self.verdict(command, boxed, false) else { return String::new() };
+        let reason = if why.is_empty() { why } else { format!("Careful: {why}. ") };
+        let why = format!("{reason}Run it now, and again after every change until this is done?");
         match self.allowed(Verdict::Ask { why, keys }, command).await {
             Ok(_) => {
                 self.agreed = Some(command.to_string());
@@ -796,13 +800,13 @@ impl Agent {
         let open = self.shared.cfg.borrow().offline && !boxed && policy::risk(command) != Risk::Reads;
         // Not after text by strangers, because that may have led to what the command does now.
         let agreed = self.agreed.as_deref() == Some(command.strip_prefix(LIMIT).unwrap_or(command).trim());
-        match self.rule(boxed, |r| Setting { undoable, ..*r }.command(command)) {
-            Verdict::Ask { .. } if agreed && !self.tainted => Verdict::Allow,
+        let v = match self.rule(boxed, |r| Setting { undoable, ..*r }.command(command)) {
             Verdict::Allow if open => {
                 Verdict::Ask { why: "it could use the network, because it can't run in the sandbox".into(), keys: vec![] }
             }
             v => v,
-        }
+        };
+        if matches!(v, Verdict::Ask { .. }) && agreed && !self.tainted { Verdict::Allow } else { v }
     }
 
     async fn run(&mut self, command: &str) -> Did {
