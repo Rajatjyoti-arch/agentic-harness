@@ -1019,9 +1019,11 @@ fn all_ports_are_more_than_the_first_thousand() {
         let t = w.agent().turn("scan all open ports on 127.0.0.1").await.unwrap();
         assert!(clean(&t) && t.calls == 4 && t.corrected, "{} {:?}", t.calls, t.problems);
         // Who asks for these gets these.
-        let w = World::new(Mode::Ask, 8192, vec![scan("1-9"), say("There are no open ports.")]).await;
-        let t = w.agent().turn("which of the ports 1 to 9 are open on 127.0.0.1?").await.unwrap();
-        assert!(clean(&t) && t.calls == 2, "{} {:?}", t.calls, t.problems);
+        for request in ["which of the ports 1 to 9 are open on 127.0.0.1?", "scan all ports below 10 on 127.0.0.1"] {
+            let w = World::new(Mode::Ask, 8192, vec![scan("1-9"), say("There are no open ports.")]).await;
+            let t = w.agent().turn(request).await.unwrap();
+            assert!(clean(&t) && t.calls == 2, "{request} {} {:?}", t.calls, t.problems);
+        }
     });
 }
 

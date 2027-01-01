@@ -1108,7 +1108,10 @@ impl Agent {
     fn how_many(&self, command: &str, out: &str) -> Option<String> {
         let at = policy::works_in(&self.cwd, command);
         let all: Vec<&str> = out.lines().map(|l| l.trim_matches('\'')).filter(|l| !l.is_empty()).collect();
-        let whole = |l: &&&str| all.len() > 1 && all.iter().all(|other| other.starts_with(**l));
+        // The folder that `find` was given stands in front of everything in it, log is not in front of log.1.
+        let whole = |l: &&&str| {
+            all.len() > 1 && all.iter().all(|o| o.strip_prefix(**l).is_some_and(|r| r.is_empty() || r.starts_with('/')))
+        };
         let is = |l: &&&str| files::resolve(&at, l).symlink_metadata().is_ok_and(|m| m.is_dir());
         let (folders, rest): (Vec<&str>, Vec<&str>) = all.iter().filter(|l| !whole(l)).partition(|l| is(l));
         if folders.len() + rest.len() < 2 || rest.first().is_some_and(|l| files::resolve(&at, l).symlink_metadata().is_err()) {
@@ -1362,12 +1365,18 @@ pub(super) fn flat(v: &Value) -> String {
     }
 }
 
-/// Whether this looked at some ports although the user wants all of them. Nmap takes the 1000 most common
+/// Whether this scanned some ports although the user wants all of them. Nmap takes the 1000 most common
 /// ones unless it is told otherwise, and small models write "1-1000".
 fn misses_ports(request: &str, name: &str, args: &Value, out: &str) -> bool {
     let low = request.to_lowercase();
     let all = ["all ports", "all open ports", "all the ports", "all the open ports", "every port", "every open port"];
-    let some = name == "scan_ports" && args["ports"].as_str().is_some_and(|p| !p.is_empty()) || out.contains("Nmap scan report");
+    // "All ports below 1024" are not that many.
+    let range = ["below", "under", "up to", "between", "from ", "range"].iter().any(|w| low.contains(w));
+    // The report of an earlier scan says how that was done.
+    let command = args["command"].as_str().unwrap_or("nmap");
+    let nmap = out.contains("Nmap scan report") && policy::parts(command).iter().any(|p| p[0] == "nmap" || p[0] == "sudo");
+    let some =
+        !range && (name == "scan_ports" && args["ports"].as_str().is_some_and(|p| !p.is_empty()) || nmap && name != "read");
     let whole = args["ports"] == "all" || ["65535", "-p-"].iter().any(|w| flat(args).contains(w));
     all.iter().any(|w| low.contains(w)) && some && !whole
 }
