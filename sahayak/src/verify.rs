@@ -1543,11 +1543,14 @@ pub fn check(request: &str, answer: &str, proofs: &[Proof], background: &str) ->
         || ["already", "needed", "necessary"].iter().any(|w| low_prose.contains(w))
         // "Delete it if it is empty." "It isn't."
         || asked_for.contains(&"if") && (low_prose.contains(" not ") || low_prose.contains("n't"));
-    // These end well even if they find nothing. What lies outside of the folder isn't compared.
+    // These end well even if they find nothing. What lies outside of the folder isn't compared, nor is
+    // what other programs keep for themselves.
     let idle = |p: &Proof| {
         p.out.contains(NO_CHANGE)
             && ["sed ", "perl ", "find ", "xargs ", "rename ", "awk "].iter().any(|c| p.args.contains(c))
-            && ![" /", " ~", "..", "$HOME"].iter().any(|s| p.args.contains(s))
+            && ![" /", " ~", "..", "$HOME", "crontab", "kill", "docker", "git ", "systemctl", "passwd"]
+                .iter()
+                .any(|s| p.args.contains(s))
     };
     let did = |p: &Proof| !p.looks && (p.ok || partly(p)) && !idle(p);
     let wanted = wants_change(request).filter(|_| problems.is_empty() && !proofs.iter().any(did));
@@ -2220,6 +2223,9 @@ mod tests {
         let p =
             check("Set the port in a.ini to 80", "I changed the port in a.ini.", &[sed("sed -i 's/port=8/port=80/' a.ini")], "");
         assert!(matches!(p[..], [Problem::FalseAction(_)]), "{p:?}");
+        for other in ["crontab -l | sed 's/^0 5/0 6/' | crontab -", "pgrep chrome | xargs kill"] {
+            assert_eq!(check("Change what runs here", "I changed it.", &[sed(other)], ""), vec![], "{other}");
+        }
         let q = "Change the port in a.ini to 80";
         let p = check(q, "The port in a.ini is 80 now.", &[sed("sed -i 's/port=8/port=80/' a.ini")], "");
         assert_eq!(p, vec![Problem::Unchanged(q.into())]);
