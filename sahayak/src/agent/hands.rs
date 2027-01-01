@@ -244,6 +244,7 @@ impl Agent {
             let said = self.undo.pop().unwrap_or_default();
             said.lines().filter(|l| l.contains(files::ASIDE)).for_each(|l| self.ui.quiet(l));
         }
+        run.wrote.iter_mut().for_each(|(path, w)| w.left = std::fs::read_to_string(path).ok());
         self.known = self.msgs.iter().zip(&start.msgs).take_while(|(a, b)| a == b).count().min(self.known);
         (self.msgs, self.earlier, self.steps) = (start.msgs, start.earlier, start.steps);
         let last = || run.proofs.last().map_or(String::new(), |p| clip(&p.out, 1500, p.n, ""));
@@ -264,8 +265,10 @@ impl Agent {
     pub(super) async fn keep_best(&mut self, run: &mut Run, t: &mut Turn) {
         let fails = t.problems.iter_mut().find(|p| matches!(p, Problem::TestsFail(_)));
         let (Some(problem), Some(command)) = (fails, run.tests.clone().map(limited)) else { return };
-        // The user may have worked on them since. And without the tests, nobody knows that it is the best.
-        let same = |(path, text): (&PathBuf, &String)| std::fs::read_to_string(path).is_ok_and(|t| t == *text);
+        // The user may have worked on them. And without the tests, nobody knows that it is the best.
+        let same = |(path, text): (&PathBuf, &String)| {
+            run.wrote[path].left.as_ref() == Some(text) && std::fs::read_to_string(path).is_ok_and(|t| t == *text)
+        };
         let able = !run.slow && !self.shared.cancel.is_set() && self.may_run_alone(&command);
         if run.best.0 <= run.last.0 || !able || !run.last.1.iter().all(same) {
             return;
@@ -335,11 +338,16 @@ impl Agent {
             // This is no result, or the address would count as found the next time.
             return (why, 0);
         }
-        if let ("write" | "edit", Some(path)) = (name, args["path"].as_str()) {
-            run.wrote.entry(files::resolve(&self.cwd, path)).or_insert_with_key(|p| files::broken(p).is_some());
-        }
+        let text = |p: &Path| std::fs::read_to_string(p).ok();
+        let target = args["path"].as_str().filter(|_| matches!(name, "write" | "edit")).map(|p| files::resolve(&self.cwd, p));
+        let before = target.as_deref().map(|p| (files::broken(p).is_some(), text(p)));
         let (begin, tainted) = (Instant::now(), self.tainted);
         let mut did = self.perform(name, &args, &detail).await;
+        if let (Some(path), Some((broken, was)), true) = (target, before, did.ok) {
+            let ours = run.wrote.get(&path).is_none_or(|w| w.left.is_some() && w.left == was);
+            let left = text(&path).filter(|_| ours);
+            run.wrote.entry(path).or_insert(Wrote { broken, left: None }).left = left;
+        }
         if misses_ports(&self.last_request, name, &args, &did.out) {
             did.out.push_str(&format!("\n[{SOME_PORTS}. Scan again with ports 1-65535]"));
         }

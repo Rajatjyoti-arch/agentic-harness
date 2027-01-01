@@ -1318,6 +1318,28 @@ fn starts_over_when_the_tests_keep_failing() {
         a.turn("Thanks!").await.unwrap();
         let heard = json!(w.msgs(w.prompts() - 1)).to_string();
         assert!(heard.contains("so the files are as in the best one"), "{heard}");
+        // But not if the user has worked on the file too. And what was refused is not for writing either.
+        let notes = call("write", json!({"path": "notes.md", "content": "x"}));
+        let worse = call("edit", json!({"path": "three.py", "old": "return 2", "new": "return 8"}));
+        let script = vec![notes, write(1, 2, 9), run("sleep 1; ls"), worse, say("Some tests still fail.")];
+        let w = World::new(Mode::Auto, 8192, script).await.with(&files).with(&[("notes.md", "one")]);
+        let (seen, dir) = (w.seen.clone(), w.dir.clone());
+        tokio::task::spawn_local(async move {
+            while seen.borrow().len() < 3 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            for name in ["three.py", "notes.md"] {
+                let text = std::fs::read_to_string(dir.join(name)).unwrap();
+                std::fs::write(dir.join(name), text + "\n# by the user\n").unwrap();
+            }
+        });
+        let t = w.agent().turn(&format!("Don't touch notes.md. {ask}")).await.unwrap();
+        assert!(!clean(&t) && !format!("{:?}", t.problems).contains("best one"), "{:?}", t.problems);
+        for name in ["three.py", "notes.md"] {
+            let text = std::fs::read_to_string(w.dir.join(name)).unwrap();
+            assert!(text.ends_with("# by the user\n"), "{text}");
+        }
         // The first of two steps alone makes no difference to the tests.
         let test = "import unittest\nfrom shop import total\nclass T(unittest.TestCase):\n    def test_total(self):\n        self.assertEqual(total(['1,5', '2']), 3.5)\n";
         let shop = "from num import number\ndef total(rows):\n    return sum(float(r) for r in rows)\n";

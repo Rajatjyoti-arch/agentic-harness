@@ -218,8 +218,8 @@ struct Run {
     /// too long to run by itself.
     tests: Option<String>,
     slow: bool,
-    /// Files that were written, and whether they were broken before.
-    wrote: BTreeMap<PathBuf, bool>,
+    /// Files that `write` and `edit` have changed.
+    wrote: BTreeMap<PathBuf, Wrote>,
     /// What failed when tests last ran.
     failures: Option<String>,
     /// The last of these that shows what the tests expect.
@@ -266,11 +266,18 @@ impl Run {
     fn broken(&self, request: &str) -> Option<Problem> {
         let low = request.to_lowercase();
         let mend = ["repair", "fix", "correct", "valid", "syntax", "broken"].iter().any(|w| low.contains(w));
-        self.wrote.iter().filter(|(_, before)| mend || !**before).find_map(|(path, _)| {
+        self.wrote.iter().filter(|(_, was)| mend || !was.broken).find_map(|(path, _)| {
             let why = crate::files::broken(path)?;
             Some(Problem::Broken(format!("{}: {}", path.file_name()?.display(), crate::text::one_line(&why, 300))))
         })
     }
+}
+
+struct Wrote {
+    /// It had a syntax error before.
+    broken: bool,
+    /// What the last change left there. None if somebody else has worked on it in between.
+    left: Option<String>,
 }
 
 /// An earlier run of the same call.
