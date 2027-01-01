@@ -374,14 +374,15 @@ async fn run_turns(
                     .map(|c| c.to_string())
                     .unwrap_or_else(|| "unknown".to_string());
 
-                // Local estimate: serialized bytes / 3 over messages + tool schemas
-                let messages_bytes = serde_json::to_string(&history)
-                    .map(|s| s.len())
-                    .unwrap_or(0);
-                let tools_bytes = serde_json::to_string(&tool_definitions)
-                    .map(|s| s.len())
-                    .unwrap_or(0);
-                let local_estimate = (messages_bytes + tools_bytes) / 3;
+                // Local estimate over messages + tool schemas
+                let messages_json = serde_json::to_string(&history).unwrap_or_default();
+                let tools_json = serde_json::to_string(&tool_definitions).unwrap_or_default();
+                let thirds: usize = [messages_json, tools_json]
+                    .iter()
+                    .flat_map(|s| s.bytes())
+                    .map(thirds_of_a_token)
+                    .sum();
+                let local_estimate = thirds / 3;
 
                 let reported_total = match (prompt_eval_count, eval_count) {
                     (Some(p), Some(e)) => Some(p + e),
@@ -400,7 +401,7 @@ async fn run_turns(
                     turn, p_str, e_str, local_estimate, effective_tokens
                 );
 
-                if effective_tokens > context_window * 9 / 10 {
+                if effective_tokens > context_window / 10 * 9 {
                     println!(
                         "[Agent Trace] Turn {turn}: ABORT: effective_tokens ({effective_tokens}) exceeded 90% of the context window ({context_window}). Stopping with ContextNearLimit."
                     );
@@ -1028,18 +1029,35 @@ async fn verify(
     }
 }
 
+/// Models read every digit as a token of its own. Of everything else, three bytes count as one: that is
+/// more than they really take, for code about 4.3.
+fn thirds_of_a_token(byte: u8) -> usize {
+    if byte.is_ascii_digit() { 3 } else { 1 }
+}
+
 /// Leaves out the middle of a long report, or a few of them would fill the context window. Compilers say
 /// the most important thing first, tests say it last.
 // shortcut: one cut for the whole report. If many warnings push out how the tests went, stdout and
 // stderr need a cut each.
 fn shorten(report: String, context_window: usize) -> String {
-    // Up to a quarter of the window. As for the whole conversation, three bytes count as a token.
-    let half = context_window * 3 / 8;
-    if report.len() <= 2 * half {
+    // Up to a quarter of the window, half of it from each end.
+    let half = context_window / 8 * 3;
+    let fits = |bytes: &mut dyn Iterator<Item = u8>| {
+        let mut used = 0;
+        bytes
+            .take_while(|b| {
+                used += thirds_of_a_token(*b);
+                used <= half
+            })
+            .count()
+    };
+    let (first, last) = (
+        report.floor_char_boundary(fits(&mut report.bytes())),
+        report.ceil_char_boundary(report.len() - fits(&mut report.bytes().rev())),
+    );
+    if first >= last {
         return report;
     }
-    let first = report.floor_char_boundary(half);
-    let last = report.ceil_char_boundary(report.len() - half);
     format!(
         "{}\n[... {} bytes left out ...]\n{}",
         &report[..first],

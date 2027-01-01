@@ -4250,7 +4250,7 @@ async fn test_11e_a_command_that_prints_too_much_may_finish() {
 #[tokio::test]
 async fn test_11e_a_long_report_leaves_room_for_the_repair() {
     let (workspace, policy, tools) = broken_crate("11e_long_report");
-    let chatty = "#[test]\nfn adds() {\n    (0..9_999).for_each(|i| println!(\"line {i}\"));\n    assert_eq!(adder::add(2, 3), 5);\n}\n";
+    let chatty = "#[test]\nfn adds() {\n    (0..9_999).for_each(|i| println!(\"{i} {}\", i * i));\n    assert_eq!(adder::add(2, 3), 5);\n}\n";
     fs::write(workspace.join("tests/add.rs"), chatty).unwrap();
     let model = MockModel::with_responses(vec![
         calls(&[(
@@ -4273,6 +4273,7 @@ async fn test_11e_a_long_report_leaves_room_for_the_repair() {
     .await
     .unwrap();
     assert_eq!(output.stop_reason, StopReason::Stop);
+    let digits = |text: &str| text.bytes().filter(u8::is_ascii_digit).count();
     // The model has asked for it once, and got it once more when it said that it is done.
     for message in &output.history[3..=5] {
         let text = match message {
@@ -4280,7 +4281,9 @@ async fn test_11e_a_long_report_leaves_room_for_the_repair() {
             _ => continue,
         };
         assert!(text.contains("Exit Code: 101") && text.contains("bytes left out"));
-        assert!(text.contains("left: ") && text.len() < 6500, "{text}");
+        // A quarter of 8192 tokens, and every digit is one.
+        let tokens = digits(text) + (text.len() - digits(text)) / 3;
+        assert!(text.contains("left: ") && tokens < 2100, "{tokens}: {text}");
     }
     let _ = fs::remove_dir_all(&workspace);
 }
