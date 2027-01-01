@@ -3,7 +3,7 @@ use crate::policy::{Policy, PolicyDecision};
 use crate::tool::Tool;
 use crate::types::{AgentEvent, Message, StopReason, ToolCall, ToolDefinition};
 use serde_json::json;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::Sender;
 use tokio_util::sync::CancellationToken;
 
@@ -61,7 +61,8 @@ pub struct AgentOutput {
 /// Where the events go, and what doesn't wait for them.
 type Events = Option<(Sender<AgentEvent>, CancellationToken)>;
 
-/// A reader that has fallen behind holds up the run, but not a cancel: then it misses events.
+/// A reader that has fallen behind holds up the run, but not a cancel: then it misses events. Only for the
+/// last one it gets a little time.
 async fn emit_event(events: &Events, event: AgentEvent) {
     let Some((sender, cancel_token)) = events else {
         return;
@@ -183,7 +184,9 @@ pub async fn run_with_verification_and_events(
             error: err.to_string(),
         },
     };
-    emit_event(&event_tx, last).await;
+    if let Some((sender, _)) = &event_tx {
+        let _ = tokio::time::timeout(Duration::from_secs(1), sender.send(last)).await;
+    }
     result
 }
 
@@ -949,6 +952,14 @@ async fn run_turns(
         }
     }
 
+    // A tool may have noticed a cancel before the loop did.
+    if cancel_token.is_cancelled() {
+        return Ok(AgentOutput {
+            history,
+            stop_reason: StopReason::Cancelled,
+            turns_executed: max_turns,
+        });
+    }
     println!(
         "[Agent Trace] Reached maximum allowed turns ({}) without final completion.",
         max_turns

@@ -4431,3 +4431,65 @@ async fn test_11e_every_repair_that_passes_all_tests_can_end() {
         let _ = fs::remove_dir_all(&workspace);
     }
 }
+
+/// Ends with an error of its own when it is cancelled.
+struct Polite(CancellationToken);
+
+impl Tool for Polite {
+    fn name(&self) -> &str {
+        "polite"
+    }
+    fn description(&self) -> &str {
+        ""
+    }
+    fn parameters_schema(&self) -> serde_json::Value {
+        json!({ "type": "object" })
+    }
+    fn run<'a>(&'a self, _: serde_json::Value) -> BoxFuture<'a, Result<String, String>> {
+        Box::pin(async {
+            self.0.cancelled().await;
+            Err("cancelled".to_string())
+        })
+    }
+}
+
+#[tokio::test]
+async fn test_11e_a_cancel_is_told_as_one() {
+    // The loop and the tool notice it at the same time, so one try would prove nothing.
+    for _ in 0..50 {
+        let cancel = CancellationToken::new();
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(Polite(cancel.clone()))];
+        let model = MockModel::with_responses(vec![calls(&[("polite", json!({}))])]);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let stop = cancel.clone();
+        // A reader that takes its time, and cancels when the tool starts.
+        let reader = tokio::spawn(async move {
+            let mut last = None;
+            while let Some(event) = rx.recv().await {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                if matches!(event, AgentEvent::ToolCallStarted { .. }) {
+                    stop.cancel();
+                }
+                last = Some(event);
+            }
+            last
+        });
+        let policy = DefaultPolicy::new(".");
+        let run = agentic_harness::run_agent_with_events(
+            &model,
+            &tools,
+            "x",
+            &policy,
+            1,
+            cancel,
+            Some(tx),
+        );
+        let output = run.await.unwrap();
+        assert_eq!(output.stop_reason, StopReason::Cancelled);
+        let last = reader.await.unwrap();
+        assert!(
+            matches!(last, Some(AgentEvent::AgentCancelled { .. })),
+            "{last:?}"
+        );
+    }
+}
