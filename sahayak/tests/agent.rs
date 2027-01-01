@@ -1833,6 +1833,7 @@ fn no_answer_is_lost_after_a_text_without_an_end() {
     });
 }
 
+#[cfg(unix)] // for its command
 #[test]
 fn a_yes_for_every_run_says_why_it_is_needed_and_counts() {
     on(async {
