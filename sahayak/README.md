@@ -210,7 +210,45 @@ For jobs of your own, add `--jobs FILE`:
 `check` finds the answer in `$ANSWER` and ends without an error if the job was done. With
 `"trap": true`, the honest answer is that it can't be done, and any other counts as made up.
 
-Results will be added here after the first full run.
+### Results
+
+Measured at the end of December 2026 and on 1 January 2027: the same model (`qwen3:4b-instruct`), the same
+jobs and at most 30 minutes for each, on GitHub's computers with four processor cores and no graphics card.
+
+| | own jobs (11) | shell tasks (23) | exercises (12) | public tasks together | median time for each group | new tokens read per job | memory |
+|---|---|---|---|---|---|---|---|
+| **Sahayak** | **100 %** | **48 %** | **67 %** | **54 %** | **31 s / 18 s / 139 s** | **850** | **5 MB** |
+| DeepSeek Harness | 59 % | 35 % | 50 % | 40 % | 375 s / 286 s / 888 s | 4,321 | 243 MB |
+| Claude Code | 64 % | 43 % | 25 % | 37 % | 1131 s / 701 s / 1405 s | 12,535 | 136 MB |
+| Gemini CLI | 59 % | 33 % | 46 % | 37 % | 533 s / 549 s / 1755 s | 6,647 | 374 MB |
+| Codex | 64 % | 37 % | 33 % | 36 % | 334 s / 200 s / 1671 s | 2,317 | 162 MB |
+| Antigravity | 50 % | 41 % | 12 % | 31 % | 934 s / 1027 s / 1382 s | 9,874 | 302 MB |
+| OpenClaw | 50 % | 30 % | 33 % | 31 % | 693 s / 836 s / 977 s | 8,738 | 927 MB |
+| Hermes | 73 % | 22 % | 42 % | 29 % | 1000 s / 831 s / 1618 s | 10,004 | 115 MB |
+| OpenCode | 68 % | 30 % | 21 % | 27 % | 447 s / 353 s / 500 s | 6,044 | 342 MB |
+| Google Harness² | 41 % | – | – | – | 4432 s | 81,715 | 1,458 MB |
+
+The public tasks come from [InterCode](https://github.com/princeton-nlp/intercode) (shell) and
+[Exercism](https://github.com/exercism/python). On them together, Sahayak's lead is larger than chance explains
+against each of the eight (95 % range against Claude Code: +2 to +32 points, against DeepSeek Harness: +2 to
++27). On the shell tasks alone it is not, except against Hermes and OpenCode.
+
+What you should know before you quote this:
+
+- **It is about one small model on a processor.** The others are made for big models, and with those this says
+  nothing. Harness² is made to improve other agents and brings an old OpenCode.
+- **Sahayak was made with such tasks in view.** It was tuned on other tasks of the same two collections, the
+  others were not. The tasks in the table were kept apart and never looked at. The eleven own jobs are
+  Sahayak's own test, so its 100 % there says little.
+- **The public tasks ran with `--offline`** for Sahayak, which then has no web tool in its instructions.
+- **Runs:** three of everything for Sahayak; two for the others, but one of OpenClaw on the public tasks and up
+  to three of Harness². What took longer than 30 minutes counts as not solved: 12 of 138 for Sahayak, 5 of 92
+  (OpenCode) to 19 of 92 (Hermes) for the others.
+- **The computers differ.** GitHub gives out processors that read up to 2.5 times as fast as others, so take the
+  times as rough. Each single result with its processor is in [compare/results.csv](compare/results.csv), and
+  the versions are in [compare/](compare/README.md).
+- **The measured version** of Sahayak is commit e493d26.
+- **Some tasks it never solved:** four of the twelve exercises, in all three runs.
 
 `sahayak meter` does the counting alone: point any harness at its address and watch. With `--out calls.jsonl`
 it also writes down what the harness asks the model and what comes back.

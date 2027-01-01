@@ -4,6 +4,11 @@
 its own browser, agent swarm, MCP support and learning, made for small local models on ordinary
 laptops. The library described below is the first version of the idea.
 
+[![Sahayak fixes a failing test and adds up a column of a CSV file](sahayak/docs/demo.gif)](sahayak/README.md)
+
+With the same 4B model on the same kind of computer it solved 54 % of 35 public tasks. The next best of eight
+other harnesses solved 40 %. [The table, and what to know about it](sahayak/README.md#results)
+
 A Rust runtime for testing whether a local coding model can repair a failing implementation under a fixed verifier. Ollama supplies model responses. The harness handles tool calls, command authorization, sandboxed execution and bounded repair attempts.
 
 ## How a repair is verified
