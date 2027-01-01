@@ -125,7 +125,7 @@ impl Before {
             // `sed -i` writes a new file even if it finds nothing to replace.
             let same = |now: &State, kept: &Path| {
                 (now.0.0 != before.0.0 && (now.0.1, now.1) == (before.0.1, before.1) && now.0.1 <= SMALL)
-                    && fs::read(kept).ok() == fs::read(&path).ok()
+                    && same_content(kept, &path)
             };
             if let (Some(now), Some(Was::File(kept))) = (&now, &was)
                 && same(now, kept)
@@ -178,6 +178,16 @@ impl Before {
         undo.push(step);
         removed.append(&mut changed);
         Changes { said: said.join("\n"), touched: removed, new: own, moved, lost }
+    }
+}
+
+/// Two files with the same text, or two links to the same place. Reading a pipe would wait for ever.
+fn same_content(a: &Path, b: &Path) -> bool {
+    let kind = |p: &Path| fs::symlink_metadata(p).ok().map(|m| m.file_type());
+    match (kind(a), kind(b)) {
+        (Some(a_is), Some(b_is)) if a_is.is_file() && b_is.is_file() => fs::read(a).ok() == fs::read(b).ok(),
+        (Some(a_is), Some(b_is)) if a_is.is_symlink() && b_is.is_symlink() => fs::read_link(a).ok() == fs::read_link(b).ok(),
+        _ => false,
     }
 }
 
@@ -268,6 +278,28 @@ mod tests {
         // Only what was there before the undo is still kept, the two new files and the changed one,
         // and the list.
         assert_eq!(fs::read_dir(base.join("undo")).unwrap().count(), 4);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    /// The new link is as long as the old one, and nobody may read the pipe.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_another_place_and_a_new_pipe_are_changes() {
+        let base = std::env::temp_dir().join(format!("sahayak-keep-{}", crate::sys::new_id()));
+        let (dir, mut undo) = (base.join("work"), Undo::new(base.join("undo")));
+        let (link, pipe, new) = (dir.join("current"), dir.join("pipe"), dir.join("new"));
+        let fifo = |at: &Path| assert!(std::process::Command::new("mkfifo").arg(at).status().unwrap().success());
+        fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink("v1", &link).unwrap();
+        fifo(&pipe);
+        let before = Before::look(&dir, &undo, "").unwrap();
+        std::os::unix::fs::symlink("v2", &new).unwrap();
+        fs::rename(&new, &link).unwrap();
+        fifo(&new);
+        fs::rename(&new, &pipe).unwrap();
+        assert_eq!(before.after(&mut undo).said, "[changed 2: current, pipe]");
+        undo.pop().unwrap();
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("v1"));
         fs::remove_dir_all(base).unwrap();
     }
 
