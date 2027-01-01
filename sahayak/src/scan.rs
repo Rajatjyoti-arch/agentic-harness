@@ -203,6 +203,10 @@ pub fn facts(s: &str) -> Vec<Fact> {
             if let Some((kind, text)) = classify(piece) {
                 // Pointer arithmetic is safe here: `text` is always a slice of `raw`.
                 let start = at + (text.as_ptr() as usize - raw.as_ptr() as usize);
+                // "</div>" ends a tag and is no path.
+                if s[..start].ends_with('<') && text.starts_with('/') && s[start + text.len()..].starts_with('>') {
+                    continue;
+                }
                 out.push(Fact { kind, text: text.to_string(), start, end: start + text.len() });
             }
         }
@@ -300,6 +304,8 @@ mod tests {
         assert_eq!(kinds("10.0.0.0/24")[0].0, Kind::Ip);
         assert_eq!(kinds("scanme.nmap.org")[0].0, Kind::Host);
         assert_eq!(kinds("a Node.js project"), vec![]);
+        assert_eq!(kinds("why is there a </div> in <b>this</b>, and </p>?"), vec![]);
+        assert_eq!(kinds("sort </tmp/a.txt"), vec![(Kind::Path, "/tmp/a.txt".into())]);
     }
 
     #[test]
