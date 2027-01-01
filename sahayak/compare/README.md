@@ -50,6 +50,48 @@ sahayak bench --model qwen3:4b-instruct --minutes 30 --jobs jobs.json --with ope
 ```
 
 The workflow [`compare.yml`](../../.github/workflows/compare.yml) does all of this on GitHub's
-computers. [`results.csv`](results.csv) has every single result of the table in the
-[README](../README.md#results). [`round.json`](round.json) says who gets which jobs. It starts by hand, or when that file
+computers. [`results.csv`](results.csv) has every single result of the table
+below. [`round.json`](round.json) says who gets which jobs. It starts by hand, or when that file
 changes.
+
+## An early comparison
+
+This was for a small local model, before Sahayak worked with API keys. Don't take it as a ranking: **Sahayak was
+improved on tasks of the same kind, and the others were not.** The eleven jobs that were Sahayak's own are left
+out for that reason. A fair one needs a test by somebody else that nobody here has worked on, and the same big
+model for all.
+
+Measured at the end of December 2026 and on 1 January 2027: the same model (`qwen3:4b-instruct`), the same
+jobs and at most 30 minutes for each, on GitHub's computers with four processor cores and no graphics card.
+
+| | shell tasks (23) | exercises (12) | public tasks together | median time for each group | new tokens read per job | memory |
+|---|---|---|---|---|---|---|
+| **Sahayak** | **48 %** | **67 %** | **54 %** | **18 s / 139 s** | **850** | **5 MB** |
+| DeepSeek Harness | 35 % | 50 % | 40 % | 286 s / 888 s | 4,321 | 243 MB |
+| Claude Code | 43 % | 25 % | 37 % | 701 s / 1405 s | 12,535 | 136 MB |
+| Gemini CLI | 33 % | 46 % | 37 % | 549 s / 1755 s | 6,647 | 374 MB |
+| Codex | 37 % | 33 % | 36 % | 200 s / 1671 s | 2,317 | 162 MB |
+| Antigravity | 41 % | 12 % | 31 % | 1027 s / 1382 s | 9,874 | 302 MB |
+| OpenClaw | 30 % | 33 % | 31 % | 836 s / 977 s | 8,738 | 927 MB |
+| Hermes | 22 % | 42 % | 29 % | 831 s / 1618 s | 10,004 | 115 MB |
+| OpenCode | 30 % | 21 % | 27 % | 353 s / 500 s | 6,044 | 342 MB |
+
+The public tasks come from [InterCode](https://github.com/princeton-nlp/intercode) (shell) and
+[Exercism](https://github.com/exercism/python). On them together, Sahayak's lead is larger than chance explains
+against each of the eight (95 % range against Claude Code: +2 to +32 points, against DeepSeek Harness: +2 to
++27). On the shell tasks alone it is not, except against Hermes and OpenCode.
+
+What you should know before you quote this:
+
+- **It is about one small model on a processor.** The others are made for big models, and with those this says
+  nothing.
+- **Sahayak had a head start.** It was tuned on other tasks of the same two collections. The tasks in the table
+  were kept apart, but tasks of one collection are much alike.
+- **The public tasks ran with `--offline`** for Sahayak, which then has no web tool in its instructions.
+- **Runs:** three of everything for Sahayak; two for the others, but one of OpenClaw. What took longer than 30 minutes counts as not solved: 12 of 138 for Sahayak, 5 of 92
+  (OpenCode) to 19 of 92 (Hermes) for the others.
+- **The computers differ.** GitHub gives out processors that read up to 2.5 times as fast as others, so take the
+  times as rough. Each single result with its processor is in [results.csv](results.csv), which also
+  has the eleven own jobs and Harness².
+- **The measured version** of Sahayak is commit e493d26.
+- **Some tasks it never solved:** four of the twelve exercises, in all three runs.

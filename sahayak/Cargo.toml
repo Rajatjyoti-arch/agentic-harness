@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
-description = "A light agent harness for small local models that shows proof of what it did"
+description = "A light agent for your own API key or a local model that shows proof of what it did"
 repository = "https://github.com/Rajatjyoti-arch/agentic-harness"
 
 [dependencies]

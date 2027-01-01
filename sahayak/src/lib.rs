@@ -1,4 +1,4 @@
-//! Sahayak, a light agent for small local models. DESIGN.md explains how the parts fit together.
+//! Sahayak, a light agent for models behind an API key or on your own computer. DESIGN.md explains how the parts fit together.
 
 pub mod acp;
 pub mod agent;

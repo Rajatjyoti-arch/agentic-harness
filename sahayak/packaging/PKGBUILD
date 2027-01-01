@@ -3,7 +3,7 @@
 pkgname=sahayak-git
 pkgver=0.1.0.r1.g0000000
 pkgrel=1
-pkgdesc='Light agent harness for small local models that shows proof of what it did'
+pkgdesc='Light agent harness for your own API key or a local model that shows proof of what it did'
 arch=(x86_64 aarch64)
 url='https://github.com/Rajatjyoti-arch/agentic-harness'
 license=('MIT OR Apache-2.0')

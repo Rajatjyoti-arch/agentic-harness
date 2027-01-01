@@ -1,15 +1,16 @@
 # Sahayak
 
-An AI agent for your own computer that works with small local models. It runs commands, edits
-files, reads the web, drives a browser, talks to MCP servers, and splits big jobs between several
-agents. It is one 5 MB program that needs about 8 MB of RAM, so your memory goes to the model.
+An AI agent for your terminal that works with your own API key: Claude, GPT, Gemini, DeepSeek, Grok,
+Mistral, Groq, or hundreds of models through OpenRouter. It runs commands, edits files, reads the web,
+drives a browser, talks to MCP servers, and splits big jobs between several agents. It is one 5 MB program
+that needs about 8 MB of RAM, without Node or Python. Models on your own computer work too.
 
 Every answer is checked against what really ran. If the model claims something that no tool showed,
 Sahayak tells you.
 
 ![Sahayak fixes a failing test and adds up a column of a CSV file](docs/demo.gif)
 
-That is a real session with `qwen3:4b-instruct` on a processor without a graphics card. Waiting is played
+That is a real session with a small local model, `qwen3:4b-instruct`, on a processor without a graphics card. Waiting is played
 twelve times faster; the times under the answers are the real ones.
 
 ## Install on Arch Linux
@@ -24,11 +25,40 @@ makepkg -si
 `bubblewrap` is the sandbox and `chromium` is for the browser. Both are optional. On other Linux
 systems: `cargo install --path sahayak`.
 
-You also need a model server. With [Ollama](https://ollama.com):
+## Connect a model
+
+```bash
+sahayak connect
+```
+
+It asks which provider, takes your key, checks it, and shows the models that the key can use. The next
+`sahayak` works with the one you chose. In one line, or for a script:
+
+```bash
+sahayak connect openrouter deepseek          # shows what has that in its name
+echo "$KEY" | sahayak connect openai gpt-NAME
+sahayak connect https://api.example.com/v1   # any other server that speaks like OpenAI
+sahayak --model anthropic/claude-NAME        # another model, only this time
+sahayak --effort high                        # let it think more
+```
+
+A key that is already in `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `DEEPSEEK_API_KEY`,
+`OPENROUTER_API_KEY`, `XAI_API_KEY`, `MISTRAL_API_KEY` or `GROQ_API_KEY` is used from there. One that you type
+is saved in `~/.sahayak/keys.json`, which only you can read. Keys go to their provider and nowhere else: the
+model never sees them, and commands that it runs don't get them, except in the mode `full`.
+
+Each model is talked to in its maker's own way, so it keeps what it has thought between two steps, and the
+part of a conversation that was sent before is paid at the lower price for that where the provider has one.
+
+**New, so be careful:** this follows the providers' documentation and is tested against servers that answer the
+same way. It hasn't been tried with a real paid key yet.
+
+### A model on your own computer
+
+Choose `local` in `sahayak connect`. With [Ollama](https://ollama.com), get one first:
 
 ```bash
 ollama pull qwen3:4b-instruct
-sahayak
 ```
 
 Take the `-instruct` version. Ollama's plain `qwen3:4b` always reasons at length before it answers,
@@ -37,9 +67,9 @@ OpenAI-style API work too: `sahayak --url http://127.0.0.1:8080 --model NAME`.
 
 ## What is different
 
-**It starts quickly.** The fixed instructions are about 700 tokens and never change, so the model
-server reads them once and then reuses them. While you type your first question they are already
-being read. Extra tools (browser, swarm, MCP tools, skills) are described only when they fit what
+**It sends little.** The fixed instructions are about 700 tokens and never change. With an API you pay for
+them at every step; a local model has to read them, which it does while you type your first question.
+Extra tools (browser, swarm, MCP tools, skills) are described only when they fit what
 you asked.
 
 **It can't quietly make things up.** Each action gets a receipt (`r1`, `r2`, …) that the model can't
@@ -154,18 +184,18 @@ All of these are optional and go into the same file.
 | setting | meaning |
 |---|---|
 | `"mode": "auto"` | the mode to start in |
-| `"model": {"url": "http://127.0.0.1:11434", "model": "qwen3:4b-instruct", "api": "ollama", "ctx": 8192}` | which model. Without it, Sahayak looks for a local server and picks one that fits your RAM |
-| `"workers": [ … ]` | more model servers, in the same form. A swarm uses them all at once. `"key_env": "NAME"` names the variable that holds a key |
-| `"think": true` | let the model reason before each step |
+| `"model": {"url": …, "model": …, "api": …, "key_env": …, "ctx": …, "effort": …}` | which model. `sahayak connect` writes this. `"ctx"` is how many tokens of its window are used, at most 200,000 at first, because each step sends all of it again. `"api"` is `anthropic`, `responses` (OpenAI), `openai` (all that speak like its older interface) or `ollama` |
+| `"workers": [ … ]` | more model servers, in the same form. A swarm uses them all at once. `"key_env"` names the variable that holds a key |
+| `"think": true` | let a local model reason before each step |
 | `"browser": {"show": true}` | show the browser window |
 | `"search_url": "http://nas.local/search?q="` | your own search page |
 | `"offline": true` | the same as `--offline`: no web, no browser, and no network for commands. The model server and your MCP servers are still used |
-| `"command_minutes": 15`, `"max_steps": 25` | limits |
+| `"command_minutes": 15`, `"max_steps": 25` | limits. A model behind a key may take 200 steps |
 
 Skills in the usual `SKILL.md` layout are found in `.agents/skills`, `.claude/skills` and
 `~/.sahayak/skills`.
 
-## On a small laptop
+## With a local model on a small laptop
 
 - 8 GB RAM: a 4B model with the normal window of 8,192 tokens. 16 GB: the same, or an 8B model if
   you can wait.
@@ -210,46 +240,6 @@ For jobs of your own, add `--jobs FILE`:
 `check` finds the answer in `$ANSWER` and ends without an error if the job was done. With
 `"trap": true`, the honest answer is that it can't be done, and any other counts as made up.
 
-### Results
-
-Measured at the end of December 2026 and on 1 January 2027: the same model (`qwen3:4b-instruct`), the same
-jobs and at most 30 minutes for each, on GitHub's computers with four processor cores and no graphics card.
-
-| | own jobs (11) | shell tasks (23) | exercises (12) | public tasks together | median time for each group | new tokens read per job | memory |
-|---|---|---|---|---|---|---|---|
-| **Sahayak** | **100 %** | **48 %** | **67 %** | **54 %** | **31 s / 18 s / 139 s** | **850** | **5 MB** |
-| DeepSeek Harness | 59 % | 35 % | 50 % | 40 % | 375 s / 286 s / 888 s | 4,321 | 243 MB |
-| Claude Code | 64 % | 43 % | 25 % | 37 % | 1131 s / 701 s / 1405 s | 12,535 | 136 MB |
-| Gemini CLI | 59 % | 33 % | 46 % | 37 % | 533 s / 549 s / 1755 s | 6,647 | 374 MB |
-| Codex | 64 % | 37 % | 33 % | 36 % | 334 s / 200 s / 1671 s | 2,317 | 162 MB |
-| Antigravity | 50 % | 41 % | 12 % | 31 % | 934 s / 1027 s / 1382 s | 9,874 | 302 MB |
-| OpenClaw | 50 % | 30 % | 33 % | 31 % | 693 s / 836 s / 977 s | 8,738 | 927 MB |
-| Hermes | 73 % | 22 % | 42 % | 29 % | 1000 s / 831 s / 1618 s | 10,004 | 115 MB |
-| OpenCode | 68 % | 30 % | 21 % | 27 % | 447 s / 353 s / 500 s | 6,044 | 342 MB |
-| Google Harness² | 41 % | – | – | – | 4432 s | 81,715 | 1,458 MB |
-
-The public tasks come from [InterCode](https://github.com/princeton-nlp/intercode) (shell) and
-[Exercism](https://github.com/exercism/python). On them together, Sahayak's lead is larger than chance explains
-against each of the eight (95 % range against Claude Code: +2 to +32 points, against DeepSeek Harness: +2 to
-+27). On the shell tasks alone it is not, except against Hermes and OpenCode.
-
-What you should know before you quote this:
-
-- **It is about one small model on a processor.** The others are made for big models, and with those this says
-  nothing. Harness² is made to improve other agents and brings an old OpenCode.
-- **Sahayak was made with such tasks in view.** It was tuned on other tasks of the same two collections, the
-  others were not. The tasks in the table were kept apart and never looked at. The eleven own jobs are
-  Sahayak's own test, so its 100 % there says little.
-- **The public tasks ran with `--offline`** for Sahayak, which then has no web tool in its instructions.
-- **Runs:** three of everything for Sahayak; two for the others, but one of OpenClaw on the public tasks and up
-  to three of Harness². What took longer than 30 minutes counts as not solved: 12 of 138 for Sahayak, 5 of 92
-  (OpenCode) to 19 of 92 (Hermes) for the others.
-- **The computers differ.** GitHub gives out processors that read up to 2.5 times as fast as others, so take the
-  times as rough. Each single result with its processor is in [compare/results.csv](compare/results.csv), and
-  the versions are in [compare/](compare/README.md).
-- **The measured version** of Sahayak is commit e493d26.
-- **Some tasks it never solved:** four of the twelve exercises, in all three runs.
-
 `sahayak meter` does the counting alone: point any harness at its address and watch. With `--out calls.jsonl`
 it also writes down what the harness asks the model and what comes back.
 
@@ -262,8 +252,10 @@ it also writes down what the harness asks the model and what comes back.
   model. Use `ask` in folders from strangers.
 - **It hides keys, not every secret.** Private keys and tokens with a known beginning (`ghp_…`,
   `AKIA…`) never reach the model. A password in an ordinary file does, if the model reads that file.
-- **A 4B model stays a 4B model.** It does small, clear jobs well. Give bigger ones in pieces, or
-  use a bigger model.
+- **It is as good as its model.** A small local one does small, clear jobs well. Give it bigger ones in
+  pieces, or link a big model.
+- **Nobody has measured it with big models yet.** An [early comparison](compare/README.md#an-early-comparison)
+  with a small local model says nothing about them.
 - No Word or Excel files, no images, no window of its own (see [T3 Code](#in-t3-code-and-other-programs)),
   no chat apps. macOS is not supported.
 - Windows is next. All tests pass there, but nobody has worked with it yet, and it has no sandbox, so

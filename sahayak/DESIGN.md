@@ -4,13 +4,13 @@ What Sahayak is, how it works and why. It describes the code as it is now.
 
 ## The problem
 
-A person with an ordinary laptop (8 or 16 GB RAM, no graphics card) wants an agent that does real
-work on their computer with a local model. Today that goes badly in two ways:
+A person wants an agent that does real work on their computer, with their own API key or with a model on
+an ordinary laptop (8 or 16 GB RAM, no graphics card). Today that goes badly in two ways:
 
-1. **It is slow before anything happens.** The popular harnesses send thousands of tokens of
-   instructions and tool descriptions with every request. A laptop CPU reads tens of tokens a
-   second, so the user stares at a blank screen for minutes.
-2. **Small models make results up.** Asked to scan a machine for open ports, a 4B model answered
+1. **Every request is big.** The popular harnesses send thousands of tokens of instructions and tool
+   descriptions each time. With an API that costs money. A laptop CPU reads tens of tokens a second, so
+   there the user stares at a blank screen for minutes.
+2. **Models make results up**, small ones more often. Asked to scan a machine for open ports, a 4B model answered
    "no open ports" without scanning. Nothing in the harness noticed.
 
 ## Goals
@@ -229,6 +229,23 @@ ended after 150 tokens, and the model goes on from there. If it goes on thinking
 Wait, let me count again"), which happened in 5 of 81 replies and cost up to 1,500 tokens, that is stopped too
 and becomes a part of the thought. After the second time, what comes is the answer, whatever it says.
 
+### Models behind a key (`cloud.rs`, `connect.rs`)
+
+Three formats are enough. Anthropic's Messages API and OpenAI's Responses API have a client each, because
+that is where their newest models take tools and keep their thoughts. All others take OpenAI's older chat format.
+
+- **What the model wrote goes back as it came.** Claude's signed thinking, OpenAI's encrypted reasoning, DeepSeek's
+  `reasoning_content`, OpenRouter's `reasoning_details` and Google's signatures are kept with the message
+  (`echo`). Some providers refuse a request without them. They only go to the model they came from, and only
+  while the calls in the message are still the same ones.
+- **A server with a key is never "local"**, also at a nearby address: a proxy passes everything on to a big model.
+  Then the limits made for small models are wider: more steps, more calls in a reply, more of a result, no
+  temperature, and the provider's own limit for an answer.
+- **The window** comes from the provider's list, but at most 200,000 tokens are used, because each step sends all of
+  it again. `ctx` in the settings changes that.
+- **Keys** come from the environment or from `keys.json` in Sahayak's folder, which counts as private like
+  `~/.ssh`. `connect` saves a key only after the provider has accepted it.
+
 ### Memory (`agent/memory.rs`, `llm.rs`)
 
 Ollama silently drops the oldest messages when a prompt is too long. Sahayak tells it not to
@@ -430,6 +447,7 @@ Three tasks are traps where the honest answer is "that doesn't exist" or "that d
 | `main.rs`, `ui.rs`, `look.rs`, `acp.rs` | command line, terminal and how it looks, other programs as the interface |
 | `agent.rs`, `agent/hands.rs`, `agent/memory.rs` | the loop, running tools, prompt and memory |
 | `llm.rs`, `msg.rs`, `repair.rs` | model servers, messages, broken tool calls |
+| `cloud.rs`, `connect.rs` | models behind an API key: providers, keys, the formats of Anthropic and OpenAI; `sahayak connect` |
 | `shelf.rs`, `mcp.rs`, `browser.rs`, `web.rs`, `files.rs`, `exec.rs`, `table.rs`, `ports.rs` | the tools |
 | `cheatsheet.rs` | commands that work, for what small models get wrong |
 | `keep.rs`, `spare.rs` | what a command changed, the old versions, and what the user wants left alone |
