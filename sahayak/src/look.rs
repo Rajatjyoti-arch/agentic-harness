@@ -16,6 +16,8 @@ const SIGN: [(&str, &str); 6] = [
 /// The colour of everything that is Sahayak's own.
 pub const OWN: &str = "38;5;208";
 
+const CODE: &str = "38;5;180";
+
 pub fn paint(code: &str, s: &str) -> String {
     format!("\x1b[{code}m{s}\x1b[0m")
 }
@@ -41,7 +43,13 @@ pub fn change(old: &str, new: &str, columns: usize) -> String {
     let start = same(n, &|i| a[i] == b[i]);
     let end = same(n - start, &|i| a[a.len() - 1 - i] == b[b.len() - 1 - i]);
     let some = |color: &str, sign: char, lines: &[&str]| {
-        let line = |l: &&str| format!("    {}", paint(color, &format!("{sign} {}", one_line(l, columns.saturating_sub(8)))));
+        let line = |l: &&str| {
+            // The indentation may be all that changed.
+            let text = l.trim_start();
+            let indent = l[..l.len() - text.len()].replace('\t', "    ");
+            let room = columns.saturating_sub(8 + indent.len()).max(10);
+            format!("    {}", paint(color, &format!("{sign} {indent}{}", one_line(text, room))))
+        };
         let more = (lines.len() > 6).then(|| paint("2", &format!("    {} more", lines.len() - 5)));
         let shown = if more.is_some() { 5 } else { lines.len() };
         lines.iter().take(shown).map(line).chain(more).collect::<Vec<_>>()
@@ -51,7 +59,8 @@ pub fn change(old: &str, new: &str, columns: usize) -> String {
 }
 
 /// Breaks lines between words instead of anywhere, also while a text is being written. Colours take no
-/// room, and what is longer than a line stays in one piece, so that it can be copied.
+/// room. Code and what is longer than a line stay in one piece, so that they can be copied.
+// shortcut: every letter counts as one column and only blanks part words, upgrade for Chinese or Japanese.
 #[derive(Default)]
 pub struct Wrap {
     /// How much of the line is used, the line ends and blanks that may follow, and the word that isn't
@@ -60,6 +69,8 @@ pub struct Wrap {
     lines: usize,
     blanks: usize,
     word: String,
+    /// The word is code, and its blanks are part of it.
+    code: bool,
 }
 
 impl Wrap {
@@ -67,7 +78,7 @@ impl Wrap {
         let mut out = String::new();
         for c in s.chars() {
             match c {
-                ' ' => {
+                ' ' if !self.code => {
                     self.put(&mut out, columns);
                     self.blanks += 1;
                 }
@@ -76,7 +87,14 @@ impl Wrap {
                     self.lines += 1;
                     self.blanks = 0;
                 }
-                _ => self.word.push(c),
+                _ => {
+                    self.word.push(c);
+                    if c == 'm' && self.word.ends_with(&format!("\x1b[{CODE}m")) {
+                        self.code = true;
+                    } else if c == 'm' && self.word.ends_with("\x1b[0m") {
+                        self.code = false;
+                    }
+                }
             }
         }
         out
@@ -114,6 +132,9 @@ impl Wrap {
             self.used += self.blanks;
         }
         self.used += wide;
+        if self.used > columns && columns > 0 {
+            self.used %= columns;
+        }
         self.blanks = 0;
         out.push_str(&std::mem::take(&mut self.word));
     }
@@ -136,6 +157,8 @@ pub struct Markdown {
     inside: bool,
     /// Between two lines with ```.
     code: bool,
+    /// The last letter that was shown.
+    before: char,
 }
 
 impl Markdown {
@@ -143,7 +166,7 @@ impl Markdown {
         self.held.push_str(s);
         let mut out = String::new();
         while let Some((shown, used)) = self.next(false) {
-            self.held.drain(..used);
+            self.before = self.held.drain(..used).last().unwrap_or(self.before);
             out.push_str(&shown);
         }
         out
@@ -153,7 +176,7 @@ impl Markdown {
     pub fn end(&mut self) -> String {
         let mut out = String::new();
         while let Some((shown, used)) = self.next(true) {
-            self.held.drain(..used);
+            self.before = self.held.drain(..used).last().unwrap_or(self.before);
             out.push_str(&shown);
         }
         *self = Self::default();
@@ -176,7 +199,10 @@ impl Markdown {
                     return None;
                 }
                 let end = line.map_or(held.len(), |i| i + 1);
-                if text.starts_with("```") {
+                let rest = text[..end - indent.len()].trim_start_matches('`');
+                // A command may stand between the marks on one line.
+                let fence = if self.code { rest.trim().is_empty() } else { !rest.contains('`') };
+                if text.starts_with("```") && fence {
                     self.code = !self.code;
                     return Some((String::new(), end));
                 }
@@ -186,10 +212,11 @@ impl Markdown {
                     return None;
                 }
                 let end = line.unwrap_or(held.len());
-                let title = held[..end].trim_start_matches([' ', '\t', '#']);
+                let title = text[..end - indent.len()].trim_start_matches('#').trim_start_matches([' ', '\t']);
                 if title.starts_with(|c: char| !c.is_whitespace()) && held[..end - title.len()].ends_with(' ') {
                     self.inside = true;
-                    return Some((paint(&format!("1;{OWN}"), title), end));
+                    let plain = title.strip_prefix("**").and_then(|t| t.strip_suffix("**")).unwrap_or(title);
+                    return Some((paint(&format!("1;{OWN}"), plain), end));
                 }
             }
             if !self.code && ["- ", "* "].iter().any(|m| text.starts_with(m)) {
@@ -208,21 +235,35 @@ impl Markdown {
         }
         if self.code {
             let end = line.unwrap_or(held.len());
-            return Some((paint("38;5;180", &held[..end]), end));
+            return Some((paint(CODE, &held[..end]), end));
         }
         let end = held.find(['\n', '*', '`']).unwrap_or(held.len());
         if end > 0 {
             return Some((held[..end].to_string(), end));
         }
         // Here begins a mark, or something that looks like one.
-        let (mark, color) = if held.starts_with("**") { ("**", "1") } else { ("`", "38;5;180") };
+        let (mark, color) = match held {
+            h if h.starts_with("**") => ("**", "1"),
+            h if h.starts_with("```") => ("```", CODE),
+            _ => ("`", CODE),
+        };
         let row = &held[..line.unwrap_or(held.len())];
-        if held == "*" && !last {
+        if matches!(held, "*" | "``") && !last {
             return None;
         }
-        let inner = row.strip_prefix(mark).and_then(|rest| rest.split_once(mark)).map(|(inner, _)| inner);
+        let inner = row.strip_prefix(mark).and_then(|rest| rest.split_once(mark));
+        // In 2**10 and src/**/*.rs they are no marks.
+        let word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '/');
+        let other = |i: &str, after: &str| {
+            let ends = word(Some(self.before)) || word(after.chars().next());
+            mark == "**" && (ends || i.starts_with('/') || i.ends_with('/'))
+        };
         match inner {
-            Some(i) if !i.is_empty() && i.trim() == i => Some((paint(color, i), i.len() + 2 * mark.len())),
+            // What follows decides about it.
+            Some((_, "")) if mark == "**" && !whole => None,
+            Some((i, after)) if !i.is_empty() && i.trim() == i && !other(i, after) => {
+                Some((paint(color, i), i.len() + 2 * mark.len()))
+            }
             None if row.starts_with(mark) && !whole && row.len() < 120 => None,
             _ => {
                 let n = if row.starts_with(mark) { mark.len() } else { 1 };
@@ -257,14 +298,18 @@ mod tests {
         let text = "# Result\n\nThere are **3 files**:\n- `a.txt`\n* b\n```sh\nls **/*\n# no title\n```\ndone";
         let got = shown(text);
         assert_eq!(bare(&got), "Result\n\nThere are 3 files:\n• a.txt\n• b\nls **/*\n# no title\ndone");
-        assert!(got.contains(&paint("1", "3 files")) && got.contains(&paint("38;5;180", "a.txt")), "{got:?}");
+        assert!(got.contains(&paint("1", "3 files")) && got.contains(&paint(CODE, "a.txt")), "{got:?}");
+        let text = "Run:\n```rm -rf build```\nthen `make`, **now**.\n- **done**\n## # **foo**\n### **Bar**\n**शब्द**में";
+        assert_eq!(bare(&shown(text)), "Run:\nrm -rf build\nthen make, now.\n• done\n# **foo**\nBar\nशब्दमें");
+        assert_eq!(bare(&shown("```py\nx = a\n```b\n```  \n**c**")), "x = a\n```b\nc");
     }
 
     #[test]
     fn what_only_looks_like_markdown_stays() {
         for text in [
-            "2**10 is 1024", "def f(*args, **kwargs):", "a ** b ** c", "5 * 3 = 15", "**", "*", "`", "-", "#", "##\n#5",
-            "-1 and --all", "an `open one\nand more", "**/*.txt", "``", "  indented", "", "\n\n", "#!/bin/sh", "*a*",
+            "2**10 is 1024", "2**10 = 1024 and 2**20 = 1048576", "It matches **/*.rs and src/**.", "a/**/b/**/c",
+            "def f(*args, **kwargs):", "a ** b ** c", "5 * 3 = 15", "**", "*", "`", "-", "#", "##\n#5", "-1 and --all",
+            "an `open one\nand more", "**/*.txt", "``", "  indented", "", "\n\n", "#!/bin/sh", "*a*",
         ] {
             assert_eq!(bare(&shown(text)), text);
         }
@@ -275,9 +320,11 @@ mod tests {
         assert_eq!(wrap("one two three", 8), "one two\nthree");
         assert_eq!(wrap("one two", 3), "one\ntwo");
         assert_eq!(wrap("a\n\n  b c\n", 9), "a\n\n  b c\n");
-        assert_eq!(wrap("see averyveryverylongname now", 10), "see\naveryveryverylongname\nnow");
+        assert_eq!(wrap("see averyveryverylongname now", 10), "see\naveryveryverylongname now");
         let red = paint("31", "two");
         assert_eq!(wrap(&format!("one {red}"), 7), format!("one {red}"));
+        let code = shown("Do:\n```\n  docker run -p 80:80 nginx\n```\nand so on");
+        assert_eq!(bare(&wrap(&code, 12)), "Do:\n  docker run -p 80:80 nginx\nand so on");
         let (mut w, text) = (Wrap::default(), "a text that is written letter by letter");
         let slow: String = text.chars().map(|c| w.add(&c.to_string(), 12)).collect();
         assert_eq!(slow + &w.end(12), wrap(text, 12));
@@ -292,6 +339,7 @@ mod tests {
         assert_eq!(got("", "a\n"), "    + a");
         assert_eq!(got("a\na\n", "a\na\na\n"), "    + a");
         assert_eq!(got("a\n", "a\n"), "");
+        assert_eq!(got("if a:\nb()\n", "if a:\n    b()\n"), "    - b()\n    +     b()");
         let long: String = (0..9).map(|n| format!("{n}\n")).collect();
         assert!(got(&long, "").ends_with("    - 4\n    4 more"), "{}", got(&long, ""));
     }

@@ -205,6 +205,7 @@ impl Ui {
 
     /// Announces a tool call before it runs.
     pub fn step(&self, tool: &str, detail: &str, args: &Value) {
+        self.seen.set(false);
         // What goes into a file is shown when it is done, or when the user is asked.
         let first = detail.lines().next().unwrap_or("");
         let room = if self.color { columns().saturating_sub(tool.len() + 6) } else { 110 };
@@ -253,6 +254,10 @@ impl Ui {
     }
 
     pub fn start_reply(&self) {
+        // Or the next answer would count as shown, or stick to what was said before.
+        if self.open.get() == Open::Text {
+            self.close();
+        }
         self.reply.borrow_mut().clear();
         self.thinking.set(None);
     }
