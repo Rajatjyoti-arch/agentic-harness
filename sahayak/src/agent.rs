@@ -192,6 +192,8 @@ pub struct Agent {
     steps: Vec<String>,
     /// What the user said, and answers that passed the check. Later answers may repeat it.
     facts: String,
+    /// A command of this request that the user has allowed for as long as it takes.
+    agreed: Option<String>,
     /// The last call was refused because nobody was there to say yes.
     unapproved: Cell<bool>,
     /// What the unchanging part of the prompt costs, and whether the server has read it.
@@ -340,6 +342,7 @@ impl Agent {
             earlier: vec![],
             steps: vec![],
             facts: String::new(),
+            agreed: None,
             unapproved: Cell::default(),
             warmed: Rc::default(),
             known: 0,
@@ -446,7 +449,9 @@ impl Agent {
         let about = self.about(request);
         let git = about.is_some_and(|f| crate::files::has_repo(&crate::files::resolve(&self.cwd, f)));
         let sheet = crate::cheatsheet::fit(request, about, git);
-        let (first, hint) = self.begin(request, broken);
+        let refused = self.agree(tests.as_deref()).await;
+        let (first, mut hint) = self.begin(request, broken);
+        hint.push_str(&refused);
         // What the model itself said proves nothing. Neither do corrections and summaries of
         // earlier exchanges, which quote it.
         let opening = self.opening();
@@ -610,6 +615,10 @@ impl Agent {
             }
             let mut problems = verify::check(&request, &r.text, &run.proofs, &run.background);
             problems.extend(run.broken(&request));
+            // The check itself doesn't know which command was meant if it never ran.
+            if problems.is_empty() && run.tests.is_some() && verify::untested(&run.proofs, false) {
+                problems.push(Problem::NotTested);
+            }
             if closing || !sent.is_empty() {
                 // It has been told, and may be right.
                 problems.retain(|p| !matches!(p, Problem::Overlooked(_)));

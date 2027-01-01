@@ -95,8 +95,9 @@ impl App {
         options.extend(always.map(|a| option("allow_always", &format!("Always allow {a}"))));
         options.push(option("reject_once", "Don't allow"));
         let text = if why.is_empty() { what.to_string() } else { format!("{what}\n\n{why}") };
+        // Before the first step there is no call yet.
         let call = json!({
-            "toolCallId": id,
+            "toolCallId": if id.is_empty() { crate::sys::new_id() } else { id.to_string() },
             "title": one_line(what, 110),
             "content": [{"type": "content", "content": {"type": "text", "text": text}}],
         });

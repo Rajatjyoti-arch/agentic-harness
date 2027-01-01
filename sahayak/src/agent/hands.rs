@@ -310,6 +310,23 @@ impl Agent {
         format!("\n\nThen `{command}` ran by itself:\n{text}")
     }
 
+    /// Asks once for the command that shows whether the work is done, if it needs a yes. Without it the
+    /// model would work in the dark. Returns what the model has to know if the user says no.
+    pub(super) async fn agree(&mut self, tests: Option<&str>) -> String {
+        self.agreed = None;
+        let Some(command) = tests.filter(|c| self.ui.has_person() && !self.may_run_alone(c)) else { return String::new() };
+        let boxed = self.shared.cfg.borrow().sandbox && exec::sandbox_available();
+        let Verdict::Ask { keys, .. } = self.verdict(command, boxed, false) else { return String::new() };
+        let why = "Run it now, and again after every change until this is done?".to_string();
+        match self.allowed(Verdict::Ask { why, keys }, command).await {
+            Ok(_) => {
+                self.agreed = Some(command.to_string());
+                String::new()
+            }
+            Err(e) => format!("`{command}` was not run. {e}\n"),
+        }
+    }
+
     /// Whether a command needs no yes. Asking for one after every change would be a nuisance.
     fn may_run_alone(&self, command: &str) -> bool {
         let boxed = self.shared.cfg.borrow().sandbox && exec::sandbox_available();
@@ -777,7 +794,10 @@ impl Agent {
     /// What the rules say to a command. Only the sandbox can keep it from using the network.
     fn verdict(&self, command: &str, boxed: bool, undoable: bool) -> Verdict {
         let open = self.shared.cfg.borrow().offline && !boxed && policy::risk(command) != Risk::Reads;
+        // Not after text by strangers, because that may have led to what the command does now.
+        let agreed = self.agreed.as_deref() == Some(command.strip_prefix(LIMIT).unwrap_or(command).trim());
         match self.rule(boxed, |r| Setting { undoable, ..*r }.command(command)) {
+            Verdict::Ask { .. } if agreed && !self.tainted => Verdict::Allow,
             Verdict::Allow if open => {
                 Verdict::Ask { why: "it could use the network, because it can't run in the sandbox".into(), keys: vec![] }
             }

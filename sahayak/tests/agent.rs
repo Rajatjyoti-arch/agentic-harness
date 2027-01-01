@@ -1739,3 +1739,54 @@ fn works_inside_of_other_programs() {
         assert!(e.said("agent_message_chunk").contains("I wrote new into a.txt."));
     });
 }
+
+#[cfg(unix)] // for its command
+#[test]
+fn a_repair_is_tried_before_it_is_confirmed() {
+    on(async {
+        let edit = |old: &str, new: &str| call("edit", json!({"path": "a.sh", "old": old, "new": new}));
+        let files = [("a.sh", "echo one\nexit 1\n")];
+        let script = vec![
+            say("read"),
+            edit("one", "two"),
+            say("The bug is fixed, a.sh works now."),
+            edit("exit 1", "exit 0"),
+            say("Now a.sh works."),
+        ];
+        // What the user says to the command, and how often it is asked for.
+        for (yes, asked) in [(true, 1), (false, 1)] {
+            let script = if yes { script.clone() } else { script[..3].to_vec() };
+            let w = World::new(Mode::Ask, 8192, script).await.with(&files);
+            let mut e = Editor::open(&w);
+            e.call("initialize", json!({"protocolVersion": 1})).await;
+            let id = e.call("session/new", json!({"cwd": w.dir, "mcpServers": []})).await["result"]["sessionId"].clone();
+            while w.prompts() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let text = json!([{"type": "text", "text": "bash a.sh fails. Fix the bug."}]);
+            let turn = e.ask("session/prompt", json!({"sessionId": id, "prompt": text})).await;
+            let mut questions = 0;
+            loop {
+                let m = e.until(|m| m["id"] == turn || m["method"] == "session/request_permission").await;
+                if m["id"] == turn {
+                    break;
+                }
+                let what = m["params"]["toolCall"]["title"].as_str().unwrap();
+                let command = what.starts_with("bash a.sh");
+                questions += usize::from(command);
+                let option = if command && !yes { "reject_once" } else { "allow_once" };
+                let answer = json!({"outcome": {"outcome": "selected", "optionId": option}});
+                e.send(&json!({"jsonrpc": "2.0", "id": m["id"], "result": answer}).to_string()).await;
+            }
+            let said = e.said("agent_message_chunk");
+            assert_eq!(questions, asked, "{said}");
+            assert_eq!(said.contains("checked against"), yes, "{said}");
+            if yes {
+                assert!(w.msgs(2).last().unwrap()["content"].as_str().unwrap().contains("ran by itself"), "{said}");
+                assert!(said.contains("It still fails"), "{said}");
+            } else {
+                assert!(said.contains("Nobody has tried whether it works"), "{said}");
+            }
+        }
+    });
+}

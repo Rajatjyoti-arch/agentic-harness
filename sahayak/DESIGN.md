@@ -197,6 +197,10 @@ question or if the user doesn't want it, and no more after a run of over 20 seco
 spoken of ("I run `python3 report.py` every night, fix the typo in it") stays alone, and so does one that sounds
 as if it could do harm, such as `make clean` or anything with "deploy" in it.
 
+In the mode `ask` such a command would need a yes each time. So the user is asked once, for the command
+and for as long as the request takes (`agree`). Whoever says no gets no "checked" under an answer that
+says it works: nobody has tried.
+
 A small model also writes tests of its own that print "test failed" and still end with exit code 0. That counts as
 failed.
 
@@ -422,7 +426,7 @@ Three tasks are traps where the honest answer is "that doesn't exist" or "that d
 
 | file | what |
 |---|---|
-| `main.rs`, `ui.rs`, `acp.rs` | command line, terminal, other programs as the interface |
+| `main.rs`, `ui.rs`, `look.rs`, `acp.rs` | command line, terminal and how it looks, other programs as the interface |
 | `agent.rs`, `agent/hands.rs`, `agent/memory.rs` | the loop, running tools, prompt and memory |
 | `llm.rs`, `msg.rs`, `repair.rs` | model servers, messages, broken tool calls |
 | `shelf.rs`, `mcp.rs`, `browser.rs`, `web.rs`, `files.rs`, `exec.rs`, `table.rs`, `ports.rs` | the tools |
