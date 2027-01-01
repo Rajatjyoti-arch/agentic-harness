@@ -282,7 +282,12 @@ impl Agent {
         self.act("run", json!({"command": command}), self.budget(), run).await;
         if run.last.0 < best {
             // A command had a part in it.
-            while self.undo.steps() > steps && self.undo.pop().is_some() {}
+            let mut left = usize::MAX;
+            // What can't be undone stays a step.
+            while self.undo.steps() > steps && self.undo.steps() < left {
+                left = self.undo.steps();
+                self.undo.pop();
+            }
             return;
         }
         let failed = run.failures.as_ref().and_then(|f| f.lines().last()).unwrap_or("Some tests fail.");
