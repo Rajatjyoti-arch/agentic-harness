@@ -701,7 +701,7 @@ impl Agent {
                 if r.len() > 4 { format!("{} to {}", r[0], r[r.len() - 1]) } else { r.join(", ") }
             ));
         }
-        if verify::only_offers(&self.last_request, &t.answer) {
+        if !t.changed && verify::only_offers(&self.last_request, &t.answer) {
             parts.push("nothing was changed, because you only asked".into());
         }
         parts.push(secs(t.stats.total_ms));

@@ -1064,6 +1064,19 @@ fn only_does_what_the_user_wants() {
 
 #[cfg(unix)] // for its command
 #[test]
+fn says_that_nothing_was_changed_only_if_that_is_so() {
+    on(async {
+        let offers = "build.sh calls gcc, which isn't installed. I will now change the README too.";
+        for (script, changed) in [(vec![run("sed -i s/gcc/cc/ build.sh"), say(offers)], true), (vec![say(offers)], false)] {
+            let w = World::new(Mode::Full, 8192, script).await.with(&[("build.sh", "gcc a.c\n")]);
+            let mut a = w.agent();
+            let t = a.turn("Why does build.sh fail?").await.unwrap();
+            assert_eq!((t.changed, a.summary(&t).contains("nothing was changed")), (changed, !changed), "{}", a.summary(&t));
+        }
+    });
+}
+
+#[test]
 fn a_list_says_how_long_it_is_if_the_user_wants_to_know() {
     on(async {
         let files = [("a.txt", ""), ("b/c.txt", ""), ("b/d.txt", ""), ("b/e.png", "")];
