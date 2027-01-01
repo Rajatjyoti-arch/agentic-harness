@@ -1,3 +1,4 @@
+use sahayak::acp::{self, Wishes};
 use sahayak::agent::{self, Agent, Shared, Turn};
 use sahayak::bench::{self, Harness, Options};
 use sahayak::config::{self, Config, State};
@@ -32,6 +33,7 @@ sahayak learned                what it has learned; add \"forget\" to clear it
 sahayak status                 model, memory, sandbox, browser and MCP servers
 sahayak meter                  count the tokens any harness uses
 sahayak bench                  compare harnesses on the same small jobs
+sahayak acp                    for T3 Code and other programs that show it in a window of theirs
 
 options
   --mode read|ask|auto|full    how much it may do without asking (now: ask)
@@ -171,6 +173,11 @@ async fn run(a: Args) -> Result<ExitCode, String> {
             return Ok(ExitCode::SUCCESS);
         }
         "meter" => return measure(&a, &cfg).await,
+        "acp" if a.words.len() == 1 => {
+            let (mode, think, offline) = (a.mode, a.think, a.offline);
+            acp::serve(home, Wishes { url: a.url, model: a.model, ctx: a.ctx, mode, think, offline }, ended()).await;
+            return Ok(ExitCode::SUCCESS);
+        }
         _ => {}
     }
 
@@ -279,6 +286,19 @@ async fn run(a: Args) -> Result<ExitCode, String> {
     }
     talk(agent, &shared, &llm, &ui, first).await;
     Ok(ExitCode::SUCCESS)
+}
+
+/// Waits until somebody ends this program.
+async fn ended() {
+    #[cfg(unix)]
+    if let Ok(mut sent) = signal(SignalKind::terminate()) {
+        tokio::select! {
+            _ = sent.recv() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+        return;
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 async fn talk(mut agent: Agent, shared: &Rc<Shared>, llm: &Rc<Llm>, ui: &Ui, first: String) {

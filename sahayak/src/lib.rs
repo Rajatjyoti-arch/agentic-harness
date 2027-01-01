@@ -1,5 +1,6 @@
 //! Sahayak, a light agent for small local models. DESIGN.md explains how the parts fit together.
 
+pub mod acp;
 pub mod agent;
 pub mod bench;
 pub mod browser;

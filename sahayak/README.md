@@ -120,6 +120,19 @@ Folders with keys, browser profiles and mail are never read without a yes, in an
 nobody can be asked, so what needs a yes is left out, and the exit code is 4. Exit code 3 means that
 the answer could not be confirmed.
 
+### In T3 Code and other programs
+
+If you want a window, or to use it from your phone, [T3 Code](https://github.com/pingdotgg/t3code) can
+run Sahayak: Settings → Providers → Add provider → Set up manually → Run a local command. The command is
+`sahayak`, and its only argument is `acp`. Zed, JetBrains and others speak the same
+[Agent Client Protocol](https://agentclientprotocol.com) and take the same command, but only T3 Code and
+the protocol's own library have been tried so far.
+
+There is one thing to know. T3 Code starts with "Full access", and then it says yes for you whenever
+Sahayak asks. Choose "Supervised" to be asked yourself. T3 Code's own instructions for the model are left
+out, because they would fill a quarter of a small model's window. So its plan mode has no effect; use the
+mode "Look only" for that.
+
 ### MCP servers
 
 Paste the usual block into `~/.sahayak/config.json`:
@@ -216,7 +229,8 @@ it also writes down what the harness asks the model and what comes back.
   `AKIA…`) never reach the model. A password in an ordinary file does, if the model reads that file.
 - **A 4B model stays a 4B model.** It does small, clear jobs well. Give bigger ones in pieces, or
   use a bigger model.
-- No Word or Excel files, no images, no window of its own, no chat apps. macOS is not supported.
+- No Word or Excel files, no images, no window of its own (see [T3 Code](#in-t3-code-and-other-programs)),
+  no chat apps. macOS is not supported.
 - Windows is next. All tests pass there, but nobody has worked with it yet, and it has no sandbox, so
   `auto` asks before every change.
 

@@ -1585,3 +1585,156 @@ fn a_page_cannot_send_the_model_anywhere_it_likes() {
         }
     });
 }
+
+/// The program around `sahayak acp`.
+struct Editor {
+    child: tokio::process::Child,
+    lines: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
+    /// Everything that came while waiting for something else.
+    got: Vec<Value>,
+    next: u32,
+}
+
+impl Editor {
+    fn open(w: &World) -> Self {
+        let cfg = Config { model: Some(w.llm.ep.clone()), ..Config::default() };
+        sahayak::config::save_json(&w.home.join("config.json"), &cfg).unwrap();
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_sahayak"))
+            .arg("acp")
+            .env("SAHAYAK_HOME", &w.home)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let out = child.stdout.take().unwrap();
+        let lines = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(out));
+        Self { child, lines, got: vec![], next: 0 }
+    }
+
+    async fn send(&mut self, line: &str) {
+        self.child.stdin.as_mut().unwrap().write_all(format!("{line}\n").as_bytes()).await.unwrap();
+    }
+
+    /// Sends a request and returns its id.
+    async fn ask(&mut self, method: &str, params: Value) -> Value {
+        self.next += 1;
+        let id = json!(format!("q{}", self.next));
+        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string()).await;
+        id
+    }
+
+    async fn until(&mut self, fits: impl Fn(&Value) -> bool) -> Value {
+        loop {
+            let line = tokio::time::timeout(Duration::from_secs(20), self.lines.next_line()).await;
+            let line = line.expect("it says nothing more").unwrap().expect("it has ended");
+            let m: Value = serde_json::from_str(&line).expect("only messages on stdout");
+            self.got.push(m.clone());
+            if fits(&m) {
+                return m;
+            }
+        }
+    }
+
+    async fn call(&mut self, method: &str, params: Value) -> Value {
+        let id = self.ask(method, params).await;
+        self.until(|m| m["id"] == id && m["method"].is_null()).await
+    }
+
+    /// What it was told of one kind since the last time.
+    fn updates(&mut self, kind: &str) -> Vec<Value> {
+        let all = self.got.iter().map(|m| &m["params"]["update"]);
+        all.filter(|u| u["sessionUpdate"] == kind).cloned().collect()
+    }
+
+    fn said(&mut self, kind: &str) -> String {
+        self.updates(kind).iter().filter_map(|u| u["content"]["text"].as_str()).collect()
+    }
+}
+
+#[test]
+fn works_inside_of_other_programs() {
+    on(async {
+        let w = World::new(
+            Mode::Ask,
+            8192,
+            vec![
+                say("the fixed part was read"),
+                call("write", json!({"path": "a.txt", "content": "new\n"})),
+                say("I wrote new into a.txt."),
+                run("sleep 9"),
+                say("It went on after it was stopped."),
+            ],
+        )
+        .await;
+        let w = w.with(&[("a.txt", "old\n")]);
+        let mut e = Editor::open(&w);
+        let about = e.call("initialize", json!({"protocolVersion": 2, "clientCapabilities": {}})).await;
+        assert_eq!((&about["result"]["protocolVersion"], about["jsonrpc"].as_str()), (&json!(1), Some("2.0")));
+        for (method, params, code) in [
+            ("session/fork", json!({}), -32601),
+            ("session/new", json!({"cwd": "work", "mcpServers": []}), -32602),
+            ("session/load", json!({"cwd": w.dir, "sessionId": "../../work", "mcpServers": []}), -32602),
+            ("session/prompt", json!({"sessionId": "none", "prompt": []}), -32602),
+        ] {
+            assert_eq!(e.call(method, params).await["error"]["code"], code, "{method}");
+        }
+        e.send("{").await;
+        assert_eq!(e.until(|m| m["id"].is_null()).await["error"]["code"], -32700);
+
+        let new = e.call("session/new", json!({"cwd": w.dir, "mcpServers": []})).await;
+        let id = new["result"]["sessionId"].clone();
+        assert_eq!(new["result"]["modes"]["currentModeId"], "ask");
+        while w.prompts() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let prompt = |text: &str| json!({"sessionId": id, "prompt": [{"type": "text", "text": text}]});
+        let turn = e.ask("session/prompt", prompt("write new into a.txt")).await;
+        let asked = e.until(|m| m["method"] == "session/request_permission").await;
+        let what = asked["params"]["toolCall"]["content"][0]["content"]["text"].as_str().unwrap();
+        assert!(what.contains("+ new"), "all of it can be seen: {what}");
+        assert_eq!(std::fs::read_to_string(w.dir.join("a.txt")).unwrap(), "old\n");
+        let yes = json!({"outcome": {"outcome": "selected", "optionId": "allow_once"}});
+        e.send(&json!({"jsonrpc": "2.0", "id": asked["id"], "result": yes}).to_string()).await;
+        let end = e.until(|m| m["id"] == turn).await;
+        assert_eq!(end["result"]["stopReason"], "end_turn", "{end}");
+        assert!(end["result"]["usage"]["outputTokens"].as_u64() > Some(0));
+        let (begun, done) = (e.updates("tool_call"), e.updates("tool_call_update"));
+        let last = (begun.last().unwrap(), done.last().unwrap());
+        assert_eq!((&last.0["kind"], &last.1["status"]), (&json!("edit"), &json!("completed")));
+        assert_eq!(last.0["toolCallId"], last.1["toolCallId"]);
+        assert_eq!(asked["params"]["toolCall"]["toolCallId"], last.0["toolCallId"]);
+        let diff = json!({"type": "diff", "path": w.dir.join("a.txt"), "oldText": "old\n", "newText": "new\n"});
+        assert_eq!(last.1["content"], json!([diff]));
+        let said = e.said("agent_message_chunk");
+        assert_eq!(said.matches("I wrote new into a.txt.").count(), 1, "{said}");
+        assert!(said.contains("checked against"), "{said}");
+
+        e.call("session/prompt", prompt("/undo")).await;
+        assert_eq!(std::fs::read_to_string(w.dir.join("a.txt")).unwrap(), "old\n");
+
+        // It can be stopped while it works, and then it has stopped.
+        e.call("session/set_mode", json!({"sessionId": id, "modeId": "full"})).await;
+        e.got.clear();
+        let turn = e.ask("session/prompt", prompt("wait for nine seconds")).await;
+        e.until(|m| m["params"]["update"]["rawInput"]["command"] == "sleep 9").await;
+        let (begin, stop) = (Instant::now(), json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": id}}));
+        e.send(&stop.to_string()).await;
+        assert_eq!(e.until(|m| m["id"] == turn).await["result"]["stopReason"], "cancelled");
+        assert!(begin.elapsed() < Duration::from_secs(5) && !e.said("agent_message_chunk").contains("went on"));
+        // Also before it has begun.
+        let turn = e.ask("session/prompt", prompt("wait again")).await;
+        e.send(&stop.to_string()).await;
+        assert_eq!(e.until(|m| m["id"] == turn).await["result"]["stopReason"], "cancelled");
+
+        // It ends with the program, and can go on later.
+        drop(e.child.stdin.take());
+        let ended = tokio::time::timeout(Duration::from_secs(5), e.child.wait()).await;
+        assert!(ended.expect("it ends").unwrap().success());
+        let mut e = Editor::open(&w);
+        let old = e.call("session/load", json!({"cwd": w.dir, "sessionId": id, "mcpServers": []})).await;
+        assert_eq!(old["result"]["modes"]["currentModeId"], "ask", "{old}");
+        assert!(e.said("user_message_chunk").starts_with("write new into a.txt"));
+        assert!(e.said("agent_message_chunk").contains("I wrote new into a.txt."));
+    });
+}

@@ -748,7 +748,7 @@ impl Agent {
             self.ui.warn("Something was left out, because it needed a yes and nobody was here. See --mode.");
         }
         let changed = if t.changed { format!(" · {undo} takes the last change back") } else { String::new() };
-        self.ui.quiet(&(self.summary(t) + &changed));
+        self.ui.footer(&(self.summary(t) + &changed));
     }
 
     pub fn cwd(&self) -> &Path {

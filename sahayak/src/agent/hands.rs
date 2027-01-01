@@ -328,7 +328,7 @@ impl Agent {
             return (why, 0);
         }
         let detail = detail(name, &args);
-        self.ui.step(name, &one_line(&detail, 110));
+        self.ui.step(name, &detail, &args);
         // Files may hold any address as an example. Everything else would use it.
         if !matches!(name, "write" | "edit" | "read" | "table")
             && let Some(what) =
@@ -339,7 +339,7 @@ impl Agent {
                 "{what} is not in the request or in any result, so this was not run. Don't guess it. Find it with a tool, or answer with a question to the user."
             );
             let n = self.ledger.record(name, &args, false, 0, &why).n;
-            self.ui.done(false, n, 0, &why);
+            self.ui.done(false, n, 0, &why, None);
             // This is no result, or the address would count as found the next time.
             return (why, 0);
         }
@@ -348,10 +348,13 @@ impl Agent {
         let before = target.as_deref().map(|p| (files::broken(p).is_some(), text(p)));
         let (begin, tainted) = (Instant::now(), self.tainted);
         let mut did = self.perform(name, &args, &detail).await;
+        let mut change = None;
         if let (Some(path), Some((broken, was)), true) = (target, before, did.ok) {
             let ours = run.wrote.get(&path).is_none_or(|w| w.left.is_some() && w.left == was);
-            let left = text(&path).filter(|_| ours);
-            run.wrote.entry(path).or_insert(Wrote { broken, left: None }).left = left;
+            let now = text(&path);
+            let left = now.clone().filter(|_| ours);
+            run.wrote.entry(path.clone()).or_insert(Wrote { broken, left: None }).left = left;
+            change = now.map(|now| (path, was, now));
         }
         if misses_ports(&self.last_request, name, &args, &did.out) {
             did.out.push_str(&format!("\n[{SOME_PORTS}. Scan again with ports 1-65535]"));
@@ -359,7 +362,8 @@ impl Agent {
         let ms = if did.ms > 0 { did.ms } else { begin.elapsed().as_millis() as u64 };
         let out = hide_secrets(&did.out);
         let n = self.ledger.record(name, &args, did.ok, ms, &out).n;
-        self.ui.done(did.ok, n, ms, &one_line(out.lines().find(|l| !l.trim().is_empty()).unwrap_or(""), 90));
+        let change = change.as_ref().map(|(path, was, now)| (path.as_path(), was.as_deref(), now.as_str()));
+        self.ui.done(did.ok, n, ms, &out, change);
 
         self.tainted |= self.by_strangers(name, &args);
         let said = flat(&args);
@@ -744,13 +748,9 @@ impl Agent {
             };
             return Err(format!("Not run: this needs a yes from the user, and nobody is here to give it.{hint}"));
         }
-        // The short line above may have cut something off. Never ask about hidden text.
-        if detail.contains('\n') || detail.chars().count() > 110 {
-            self.ui.line(detail);
-        }
         let what: Vec<String> = keys.iter().map(|k| policy::describe_key(k)).collect();
         let always = (!what.is_empty()).then(|| what.join(", "));
-        match self.ui.ask(&why, always.as_deref()).await {
+        match self.ui.ask(detail, &why, always.as_deref()).await {
             Answer::Yes => Ok(true),
             Answer::Always => {
                 self.shared.cfg.borrow_mut().allow.extend(keys.iter().cloned());
@@ -1154,7 +1154,7 @@ impl Agent {
             command,
             cwd: &self.cwd,
             limit,
-            attached: fence == Fence::None && self.ui.has_person() && command.contains("sudo"),
+            attached: fence == Fence::None && self.ui.has_keyboard() && command.contains("sudo"),
             log: log.map(|l| self.session.dir.join(format!("{l}.txt"))),
             fence,
         };

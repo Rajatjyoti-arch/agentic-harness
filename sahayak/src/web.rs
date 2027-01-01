@@ -117,7 +117,7 @@ pub fn tells(text: &str, public: &str, private: &str) -> bool {
 }
 
 /// "a%20b" -> "a b"
-fn decode(s: &str) -> String {
+pub(crate) fn decode(s: &str) -> String {
     let (b, mut out, mut i) = (s.as_bytes(), Vec::new(), 0);
     while i < b.len() {
         let hex = |c: Option<&u8>| c.and_then(|c| (*c as char).to_digit(16));

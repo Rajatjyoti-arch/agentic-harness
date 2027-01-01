@@ -34,7 +34,7 @@ few lines in `policy.rs`, `keep.rs`, `ports.rs` and `main.rs`.
 ## Not goals
 
 - Training models, or shipping one.
-- A graphical or web interface, chat-app gateways, a scheduler (`sahayak -p` works from cron),
+- A graphical or web interface of its own, chat-app gateways, a scheduler (`sahayak -p` works from cron),
   Word and Excel files, images.
 - Judging whether the model's reasoning is right. G3 checks facts, not thinking.
 - Stopping an attacker who has a kernel or browser exploit.
@@ -370,6 +370,19 @@ either, because others may be changing the folder at the same time.
 Pages become plain text. Searching needs no key: DuckDuckGo, then its light version, then Bing, or
 the address in `"search_url"`.
 
+### Inside of other programs (`acp.rs`)
+
+`sahayak acp` speaks the Agent Client Protocol: one JSON message a line, requests in both directions. So
+there are windows for it without having to build one. `Ui` is the only part that knows: with an `App` in
+it, steps, questions and text become messages instead of lines on the terminal, and the agent is the same.
+
+- A request runs in a task of its own, or a cancel would wait behind it. Each conversation counts its
+  cancels, so that one that comes before the request has begun is not lost.
+- A question shows all of what would run, also if the title is cut.
+- The settings are read again for every conversation, because another one may have said "always".
+- What T3 Code writes around a request is taken off (`asked`). It is 8 KB, and with it a 4B model
+  answered about the instructions and took 96 seconds instead of 27.
+
 ### Status and bench (`main.rs`, `bench.rs`)
 
 `status` shows what costs time and memory, including Ollama's own cache of old conversations, which
@@ -409,7 +422,7 @@ Three tasks are traps where the honest answer is "that doesn't exist" or "that d
 
 | file | what |
 |---|---|
-| `main.rs`, `ui.rs` | command line, terminal |
+| `main.rs`, `ui.rs`, `acp.rs` | command line, terminal, other programs as the interface |
 | `agent.rs`, `agent/hands.rs`, `agent/memory.rs` | the loop, running tools, prompt and memory |
 | `llm.rs`, `msg.rs`, `repair.rs` | model servers, messages, broken tool calls |
 | `shelf.rs`, `mcp.rs`, `browser.rs`, `web.rs`, `files.rs`, `exec.rs`, `table.rs`, `ports.rs` | the tools |
