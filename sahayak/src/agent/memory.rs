@@ -68,6 +68,7 @@ impl Agent {
                 && let Ok(t) = std::fs::read_to_string(&path)
                 && !t.trim().is_empty()
             {
+                let t = crate::text::visible(t);
                 let more = if t.len() > max { format!("\n(more in {})", path.display()) } else { String::new() };
                 s.push_str(&format!("{title}:\n{}{more}\n", head(t.trim(), max)));
             }

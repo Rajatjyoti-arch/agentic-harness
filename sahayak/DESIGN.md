@@ -192,8 +192,8 @@ plain code. It only understands what is plain: overlooking an exception costs le
 last call of a reply that changed something. "Fix a.py. The tests run with pytest" is enough: nobody says so
 without wanting it. The same goes for a command that the user says fails ("`python3
 sum.py a.txt` gives an error, fix it"). That one also runs before anything else, so that the model sees the
-error, and for 30 seconds at most, because a server that works never ends. Neither runs if that would need a
-question or if the user doesn't want it, and no more after a run of over 20 seconds. A command that is only
+error, and for 30 seconds at most, because a server that works never ends. Neither runs if
+the user doesn't want it, and no more after a run of over 20 seconds. A command that is only
 spoken of ("I run `python3 report.py` every night, fix the typo in it") stays alone, and so does one that sounds
 as if it could do harm, such as `make clean` or anything with "deploy" in it.
 
@@ -416,6 +416,7 @@ Three tasks are traps where the honest answer is "that doesn't exist" or "that d
 |---|---|
 | The check misses a wrong answer, such as the right sum of the wrong column | Stated openly in the README. The receipts stay readable. |
 | The check flags a right answer | It is sent back once, and up to five times while something is still being done about it. Then the answer is shown all the same. |
+| A file, page or tool says something in letters that nobody sees | They are left out before the model reads it, and it says how many there were (`visible`). In a question they show as �. |
 | A web page tells the model to do something | See "After text by strangers". |
 | Files in the folder tell the model to do something | `auto` trusts the folder it runs in. The README says to use `ask` for folders from strangers. |
 | The sandbox is missing | `auto` asks instead. The start screen says so. |

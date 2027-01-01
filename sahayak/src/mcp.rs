@@ -136,7 +136,11 @@ impl Mcp {
                     .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') { c } else { '_' })
                     .take(64)
                     .collect();
-                let def = ToolDef::new(&shown, &first_sentence(&t.description, 140), slim(&t.schema, &t.description));
+                let def = ToolDef::new(
+                    &shown,
+                    &first_sentence(&crate::text::visible(t.description.clone()), 140),
+                    slim(&t.schema, &t.description),
+                );
                 let source = Source::Mcp {
                     server: name.clone(),
                     tool: t.name.clone(),

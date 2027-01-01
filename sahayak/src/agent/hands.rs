@@ -6,7 +6,7 @@ use crate::keep::{self, Before, Changes};
 use crate::policy::{self, Mode, Risk, Setting, Verdict};
 use crate::receipts::hide_secrets;
 use crate::spare::covers;
-use crate::text::{bare, one_line, page, shell_word};
+use crate::text::{bare, one_line, page, shell_word, visible};
 use crate::ui::Answer;
 use crate::verify::{CALCULATE, DOUBLES, NO_CHANGE, ONLY_ASKED, SAID_NO, SOME_PORTS};
 use crate::{cheatsheet, files, repair, scan, web};
@@ -377,7 +377,7 @@ impl Agent {
             did.out.push_str(&format!("\n[{SOME_PORTS}. Scan again with ports 1-65535]"));
         }
         let ms = if did.ms > 0 { did.ms } else { begin.elapsed().as_millis() as u64 };
-        let out = hide_secrets(&did.out);
+        let out = visible(hide_secrets(&did.out));
         let n = self.ledger.record(name, &args, did.ok, ms, &out).n;
         let change = change.as_ref().map(|(path, was, now)| (path.as_path(), was.as_deref(), now.as_str()));
         self.ui.done(did.ok, n, ms, &out, change);

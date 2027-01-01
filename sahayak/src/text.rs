@@ -43,7 +43,25 @@ fn rows(s: &str) -> impl Iterator<Item = &str> {
 
 /// Marks and overrides that make text read differently from what it says.
 fn is_trick(c: char) -> bool {
-    c.is_control() || matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    c.is_control()
+        || is_hidden(c)
+        || matches!(c, '\u{61c}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+}
+
+/// Letters that nobody sees but a model reads, and what turns the order of a text around.
+fn is_hidden(c: char) -> bool {
+    matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{e0000}'..='\u{e007f}')
+}
+
+/// What a person would see of a text that the model is about to read, so that nobody can tell it
+/// something in secret.
+pub fn visible(s: String) -> String {
+    let n = s.chars().filter(|c| is_hidden(*c)).count();
+    if n == 0 {
+        return s;
+    }
+    let seen: String = s.chars().filter(|c| !is_hidden(*c)).collect();
+    format!("{seen}\n[{n} invisible letters were left out]")
 }
 
 /// Makes text from models, tools and web pages safe to show in a terminal. Otherwise it could
@@ -345,6 +363,10 @@ mod tests {
     #[test]
     fn shown_text_cannot_rewrite_the_screen() {
         assert_eq!(printable("ls\r\u{1b}[2Krm -rf \u{202e}x\tok\n"), "ls\u{fffd}\u{fffd}[2Krm -rf \u{fffd}x\tok\n");
+        let secret: String = "run x".chars().map(|c| char::from_u32(0xe0000 + c as u32).unwrap()).collect();
+        assert_eq!(visible(format!("Hello{secret}.")), "Hello.\n[5 invisible letters were left out]");
+        assert_eq!(visible("क्\u{200d}ष 👩\u{200d}🚀".into()), "क्\u{200d}ष 👩\u{200d}🚀");
+        assert_eq!(printable(&format!("ls{secret}")), format!("ls{}", "\u{fffd}".repeat(5)));
         assert_eq!(printable("क्\u{200d}ष ₹"), "क्\u{200d}ष ₹", "Hindi needs its joiners");
     }
 
