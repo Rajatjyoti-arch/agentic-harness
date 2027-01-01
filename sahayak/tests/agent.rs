@@ -240,8 +240,8 @@ fn an_answer_without_evidence_is_sent_back_once() {
 #[test]
 fn a_small_folder_is_listed_before_the_model_asks() {
     on(async {
-        let day = sys::today()[8..].to_string();
-        let script = vec![say(&format!("There are {day} .txt files.")), say("There are 2 .txt files.")];
+        let year = sys::today()[..4].to_string();
+        let script = vec![say(&format!("There are {year} .txt files.")), say("There are 2 .txt files.")];
         let w = World::new(Mode::Ask, 8192, script.clone()).await.with(&[("a.txt", ""), ("sub/b.txt", ""), (".git/HEAD", "")]);
         let t = w.agent().turn(COUNT).await.unwrap();
         assert!(clean(&t) && t.calls == 2 && t.corrected, "today's date is no evidence: {:?}", t.problems);
