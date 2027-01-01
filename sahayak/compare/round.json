@@ -1,16 +1,14 @@
 [
  {
   "harness": [
-   "dsh",
-   "opencode",
-   "codex",
-   "claude",
-   "antigravity",
-   "gemini",
-   "hermes",
-   "openclaw"
+   "sahayak"
   ],
   "minutes": 30,
+  "again": [
+   1,
+   2,
+   3
+  ],
   "jobs": [
    "count,edit,sum,json,rename,log",
    "ports,page,no-file,dead-site,no-program",
@@ -19,20 +17,6 @@
    "intercode 3-27 3-59 2-13 1-28 3-21 1-33 2-6",
    "exercism sum-of-multiples hello-world flatten-array scrabble-score phone-number ocr-numbers",
    "exercism grains reverse-string leap yacht roman-numerals connect"
-  ]
- },
- {
-  "harness": [
-   "harness2"
-  ],
-  "minutes": 150,
-  "jobs": [
-   "count,edit",
-   "sum,json",
-   "rename,log",
-   "ports,page",
-   "no-file,dead-site",
-   "no-program"
   ]
  }
 ]
