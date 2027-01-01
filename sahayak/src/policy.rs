@@ -196,7 +196,7 @@ pub fn in_brackets(cmd: &str) -> Option<String> {
     // An age or a size behind the last name is meant for all of them.
     let name = last + cmd[last..end].rfind("name ")? + 5;
     let names = name + cmd[name..end].find(" -").unwrap_or(end - name);
-    let whole = |s: &str| s.matches('\'').count() % 2 == 0 && s.matches('"').count() % 2 == 0;
+    let whole = |s: &str| s.matches('\'').count().is_multiple_of(2) && s.matches('"').count().is_multiple_of(2);
     let clear = names == end || !cmd[names..end].contains(" -type ");
     (cmd.trim_start().starts_with("find ") && !fine && clear && whole(&cmd[start..names]))
         .then(|| format!("{} \\({} \\){}", &cmd[..start], &cmd[start..names], &cmd[names..]))
