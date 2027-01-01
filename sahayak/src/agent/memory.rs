@@ -60,7 +60,7 @@ impl Agent {
             crate::sys::system()
         );
         let project = ["AGENTS.md", "CLAUDE.md"].map(|n| self.cwd.join(n)).into_iter().find(|p| p.exists());
-        let max = (self.llm.ep.ctx / 4).min(2000);
+        let max = (self.llm.ep.ctx / 4).min(if self.llm.ep.is_local() { 2000 } else { 32_000 });
         for (title, path) in
             [("The user asked you to remember", Some(self.shared.home.join("notes.md"))), ("Notes about this project", project)]
         {
@@ -78,8 +78,10 @@ impl Agent {
 
     /// Describes tools from the shelf that fit the request and aren't in the conversation yet.
     pub(super) fn extra(&mut self, request: &str) -> String {
-        let fit: Vec<(String, String)> =
-            shelf::pick(&self.shelf, request, 450).into_iter().map(|i| (i.def.name.clone(), shelf::describe(&i.def))).collect();
+        let fit: Vec<(String, String)> = shelf::pick(&self.shelf, request, if self.llm.ep.is_local() { 450 } else { 4000 })
+            .into_iter()
+            .map(|i| (i.def.name.clone(), shelf::describe(&i.def)))
+            .collect();
         let none = fit.is_empty();
         let new: Vec<String> = fit.into_iter().filter(|(n, _)| self.described.insert(n.clone())).map(|(_, d)| d).collect();
         if !new.is_empty() {

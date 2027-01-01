@@ -38,6 +38,21 @@ const SYSTEM: &str = "You are Sahayak, an agent on the user's computer. You act 
 - Let a command do all counting and arithmetic.
 - When the task is done, stop and answer briefly.";
 
+/// Big models do several things at once, and can be trusted with a whole task.
+const SYSTEM_BIG: &str = "You are Sahayak, an agent on the user's computer. You act through tools.
+- To find out or change anything, call a tool. Never guess or make up results.
+- Calls that don't depend on each other go together in one reply.
+- Look at what is around a change first, and change only what the task needs.
+- After a change, run what shows whether it works.
+- If a tool fails, find the cause. Go on until the whole task is done, or say what stands in the way.
+- In your answer, report only what tool results show. Copy names and numbers exactly.
+- Let a command do all counting and arithmetic.
+- When the task is done, stop and answer briefly.";
+
+fn system(llm: &Llm) -> &'static str {
+    if llm.ep.is_local() { SYSTEM } else { SYSTEM_BIG }
+}
+
 pub fn core_tools() -> Vec<ToolDef> {
     let s = || json!({"type": "string"});
     let tool = |name: &str, about: &str, props: Value, required: &[&str]| {
@@ -329,7 +344,7 @@ impl Agent {
             ledger: Ledger::open(&session.dir),
             undo: Undo::new(session.dir.join("undo")),
             names: tools.iter().chain(shelf.iter().map(|i| &i.def)).map(|d| d.name.clone()).collect(),
-            fixed: est_tokens(SYSTEM) + tools.iter().map(size).sum::<usize>(),
+            fixed: est_tokens(system(&llm)) + tools.iter().map(size).sum::<usize>(),
             described: HashSet::new(),
             listed: false,
             browser: None,
@@ -347,7 +362,7 @@ impl Agent {
             warmed: Rc::default(),
             known: 0,
             scale: 1.0,
-            msgs: vec![Msg::System { text: SYSTEM.into() }],
+            msgs: vec![Msg::System { text: system(&llm).into() }],
             shared,
             llm,
             ui,
@@ -359,6 +374,14 @@ impl Agent {
         };
         a.resume();
         a
+    }
+
+    /// Goes on with another model. It gets the conversation, but not what the one before only thought.
+    pub fn switch(&mut self, llm: Rc<Llm>) {
+        self.shared.slots.replace(crate::swarm::slots(&llm, &self.shared.cfg.borrow().workers));
+        self.msgs[0] = Msg::System { text: system(&llm).into() };
+        self.warmed.set(false);
+        (self.known, self.scale, self.llm) = (0, 1.0, llm);
     }
 
     /// An agent for one job of a swarm. What misled this one may have led to that job.
@@ -537,16 +560,22 @@ impl Agent {
     }
 
     async fn work(&mut self, run: &mut Run, t: &mut Turn) -> Result<(), LlmError> {
-        let mut max_steps = self.shared.cfg.borrow().max_steps;
-        if !self.llm.ep.is_local() {
-            max_steps = max_steps.max(200);
-        }
+        let local = self.llm.ep.is_local();
+        let (max_steps, most) = {
+            let c = self.shared.cfg.borrow();
+            if local { (c.max_steps, usize::MAX) } else { (c.max_steps.max(200), c.task_tokens) }
+        };
         let (mut closing, mut nudged, mut cut, mut unreadable, mut again) = (false, false, 0, 0, 0);
         // The answers that were sent back, their problems, and how much had been changed and done by then.
         let mut sent: Vec<(String, Vec<Problem>, usize, usize)> = vec![];
         let (request, cwd) = (self.last_request.clone(), self.cwd.clone());
         loop {
-            if !closing && (t.calls >= max_steps || run.repeats >= 3 || cut >= 2) {
+            let dear = t.stats.worth() > most;
+            if dear && !closing {
+                self.ui
+                    .warn("This has cost as much as one task may (\"task_tokens\" in the settings). Say \"go on\" if it should.");
+            }
+            if !closing && (dear || t.calls >= max_steps || run.repeats >= 3 || cut >= 2) {
                 closing = true;
                 self.push(Msg::automatic(
                     "[automatic] Stop calling tools now. Say what you found, and what is still open.".into(),
@@ -556,7 +585,11 @@ impl Agent {
             let temperature = [if run.fresh > 0 { 0.7 } else { 0.2 }, 0.8, 1.1][again];
             // Something is still to be done. Then a file that the model only shows is meant to be saved.
             let open = || run.changes == 0 || verify::tests(&request, &run.proofs).is_some() || run.broken(&request).is_some();
+            // A big one shows a file because it wants to.
             let shown = |text: &str| {
+                if !local {
+                    return None;
+                }
                 crate::repair::shown_file(&request, text, &cwd).filter(|(path, ..)| !closing && open() && !run.denied(path))
             };
             // What follows after one that replaces a file would be explanations and untested guesses.
@@ -761,6 +794,9 @@ impl Agent {
         parts.push(secs(t.stats.total_ms));
         parts.push(format!("read {} tokens ({} reused)", count(t.stats.prompt), count(t.stats.cached)));
         parts.push(format!("wrote {}", count(t.stats.output)));
+        if t.stats.cost > 0.0 {
+            parts.push(format!("${:.4}", t.stats.cost));
+        }
         parts.join(" · ")
     }
 

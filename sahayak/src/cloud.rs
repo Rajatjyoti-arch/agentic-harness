@@ -212,9 +212,17 @@ fn echo<'a>(m: &'a Msg, by: &str) -> Option<&'a Value> {
 }
 
 /// A message for OpenAI's older format, with what this model's provider has added to it.
-pub fn to_chat(m: &Msg, by: &str) -> Value {
+pub fn to_chat(m: &Msg, by: &str, url: &str) -> Value {
     let mut v = m.to_openai();
-    let Some(Value::Object(extra)) = echo(m, by) else { return v };
+    let Some(Value::Object(extra)) = echo(m, by) else {
+        // A call that Sahayak or another model has made. These two refuse one without their own sign.
+        if v["tool_calls"].is_array() && url.contains("googleapis.com") {
+            v["tool_calls"][0]["extra_content"] = json!({"google": {"thought_signature": "skip_thought_signature_validator"}});
+        } else if v["role"] == "assistant" && url.contains("deepseek.com") {
+            v["reasoning_content"] = "".into();
+        }
+        return v;
+    };
     for (k, x) in extra {
         match k.as_str() {
             "ids" => {}
@@ -478,5 +486,45 @@ impl Extras {
             self.fields.insert("extra_content".into(), self.calls.into());
         }
         r.echo = json!({"by": model, "is": self.fields});
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn said(echo: Value) -> Msg {
+        let call = Call { id: "c1".into(), name: "read".into(), args: json!({"path": "a"}) };
+        Msg::Assistant { text: String::new(), calls: vec![call], echo }
+    }
+
+    #[test]
+    fn a_call_of_another_model_goes_without_its_thoughts() {
+        let ask = |msgs: &[Msg]| {
+            let ask = Ask { msgs, tools: &[], names: &[], think: false, max_tokens: 9, temperature: 0.0, enough: &|_| false };
+            (to_anthropic("a", None, &ask, true), to_responses("a", None, &ask, true))
+        };
+        let signed = said(json!({"by": "a", "is": [{"type": "thinking"}, {"type": "tool_use", "id": "c1"}]}));
+        let other = said(json!({"by": "b", "is": [{"type": "thinking"}, {"type": "tool_use", "id": "c1"}]}));
+        // The call was left out, so what belongs to it has to go too.
+        let changed = said(json!({"by": "a", "is": [{"type": "thinking"}, {"type": "tool_use", "id": "c2"}]}));
+        let parts = |m| ask(&[m]).0["messages"][0]["content"].as_array().unwrap().len();
+        assert_eq!([parts(signed), parts(other.clone()), parts(changed)], [2, 1, 1]);
+        assert_eq!(ask(std::slice::from_ref(&other)).1["input"][0]["type"], "function_call");
+
+        let google = to_chat(&other, "a", "https://generativelanguage.googleapis.com/v1beta/openai");
+        assert!(google["tool_calls"][0]["extra_content"]["google"]["thought_signature"].is_string());
+        assert_eq!(to_chat(&other, "a", "https://api.deepseek.com/v1")["reasoning_content"], "");
+        assert!(to_chat(&other, "a", "https://openrouter.ai/api/v1")["reasoning_content"].is_null());
+    }
+
+    #[test]
+    fn lists_only_models_that_can_be_talked_to() {
+        let list = json!({"data": [{"id": "old", "created": 1}, {"id": "x-embed"}, {"id": "models/new", "created": 2, "context_window": 32_000}, {"id": "big", "max_input_tokens": 1_000_000}]});
+        let all: Vec<_> = offers(&list).into_iter().map(|o| (o.id, o.ctx)).collect();
+        assert_eq!(all, [("new".into(), 32_000), ("old".into(), USUAL), ("big".into(), WINDOW)]);
+        assert_eq!(split("openrouter/deepseek/x").map(|(p, m)| (p.name, m)), Some(("openrouter", "deepseek/x")));
+        assert!(split("qwen3:4b").is_none() && named("nothing").is_none());
+        assert_eq!(named("https://api.example.com/v1/").unwrap().key, "API_EXAMPLE_COM_API_KEY");
     }
 }

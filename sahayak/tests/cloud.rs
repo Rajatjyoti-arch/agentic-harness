@@ -90,10 +90,15 @@ impl Place {
     }
 
     fn ask(&self) -> String {
+        self.ask_and_see().0
+    }
+
+    /// The answer, and what else is shown.
+    fn ask_and_see(&self) -> (String, String) {
         let o = self.run(&["-p", "What does the kettle in note.txt cost?"], "");
         let (out, err) = (String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
         assert!(o.status.success(), "{out}\n{err}");
-        out.into_owned()
+        (out.into_owned(), err.into_owned())
     }
 }
 
@@ -218,7 +223,9 @@ fn others_get_back_what_they_have_added() {
         "data: [DONE]\n\n".into(),
     ]
     .concat();
-    let second = chunk(json!({"content": "It costs 42 euros."}), json!("stop")) + "data: [DONE]\n\n";
+    let paid =
+        format!("data: {}\n\n", json!({"choices": [], "usage": {"prompt_tokens": 100, "completion_tokens": 9, "cost": 0.0123}}));
+    let second = chunk(json!({"content": "It costs 42 euros."}), json!("stop")) + &paid + "data: [DONE]\n\n";
     let list = json!({"data": [{"id": "old", "created": 1}, {"id": "text-embed", "created": 3}, {"id": "new", "created": 2, "context_length": 64_000}]});
     let (url, seen) = provider(move |n, asked| match asked.path.ends_with("/models") {
         true if asked.head.contains(KEY) => (200, list.to_string()),
@@ -240,11 +247,30 @@ fn others_get_back_what_they_have_added() {
         assert_eq!(mode & 0o077, 0, "others may read the key");
     }
 
-    assert_eq!(place.ask().trim(), "It costs 42 euros.");
+    let (answer, shown) = place.ask_and_see();
+    assert!(answer.trim() == "It costs 42 euros." && shown.contains("$0.0123"), "{shown}");
     let seen = seen.lock().unwrap();
     assert!(seen[2].head.contains(&format!("bearer {KEY}")) && seen[2].body["temperature"].is_null());
     let m = &seen[3].body["messages"][2];
     assert_eq!(m["reasoning_content"], "I have to look.");
     assert_eq!(m["reasoning_details"], json!([{"text": "a"}, {"text": "b"}]));
     assert_eq!(m["tool_calls"][0]["extra_content"], signed);
+}
+
+/// Nobody should wake up to a bill.
+#[test]
+fn a_task_ends_when_it_has_cost_enough() {
+    let (url, seen) = provider(|n, asked| {
+        let told =
+            asked.body["messages"].as_array().into_iter().flatten().any(|m| m["content"].to_string().contains("Stop calling"));
+        let call = json!({"index": 0, "id": format!("c{n}"), "function": {"name": "run", "arguments": format!("{{\"command\": \"echo {n}\"}}")}});
+        let delta = if told { json!({"content": "I have only counted so far."}) } else { json!({"tool_calls": [call]}) };
+        let usage = json!({"prompt_tokens": 30_000, "completion_tokens": 10});
+        (200, format!("data: {}\n\ndata: [DONE]\n\n", json!({"choices": [{"delta": delta}], "usage": usage})))
+    });
+    let mut config = model(&url, "openai");
+    config["task_tokens"] = json!(100_000);
+    let o = Place::new(&config).run(&["-p", "Count as far as you can with echo"], "");
+    assert!(String::from_utf8_lossy(&o.stderr).contains("task_tokens"), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(seen.lock().unwrap().len(), 5);
 }

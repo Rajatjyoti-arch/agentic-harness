@@ -56,7 +56,7 @@ With -p nobody can be asked, so what needs a yes is left out: see --mode. It end
 0 when all is well, 1 after an error, 3 if the answer could not be confirmed, and 4 if
 something was left undone because it needed a yes.
 
-While talking: /undo  /mode ask  /new  /help  /quit, and Ctrl-C to stop a task.
+While talking: /undo  /mode ask  /model NAME  /new  /help  /quit, and Ctrl-C to stop a task.
 Start a message with \"remember\" to have something noted for all later conversations.
 Settings, MCP servers (\"mcpServers\") and more models (\"workers\") are in ~/.sahayak/config.json";
 
@@ -329,6 +329,7 @@ async fn ended() {
 }
 
 async fn talk(mut agent: Agent, shared: &Rc<Shared>, llm: &Rc<Llm>, ui: &Ui, first: String) {
+    let mut llm = llm.clone();
     let home = shared.home.clone();
     let speed = State::load(&home).speed.get(&llm.ep.model).copied().unwrap_or_default();
     let fast = if speed.read > 0.0 {
@@ -345,7 +346,7 @@ async fn talk(mut agent: Agent, shared: &Rc<Shared>, llm: &Rc<Llm>, ui: &Ui, fir
     if exec::Shell::here() == exec::Shell::Sh && !exec::sandbox_available() {
         ui.warn("commands are not sandboxed. Install bubblewrap: sudo pacman -S bubblewrap");
     }
-    if let Some(s) = slowed(llm).await {
+    if let Some(s) = slowed(&llm).await {
         ui.warn(&s);
     }
     let (extra, free) = (config::ollama_extra(&llm.ep.url).await, sys::ram().1);
@@ -392,6 +393,18 @@ async fn talk(mut agent: Agent, shared: &Rc<Shared>, llm: &Rc<Llm>, ui: &Ui, fir
                 Some(m) => shared.cfg.borrow_mut().mode = m,
                 None => ui.warn("use /mode read, ask, auto or full"),
             },
+            "/model" if rest.is_empty() => ui.line(&format!("{} at {}", llm.ep.model, llm.ep.url)),
+            "/model" => {
+                let now = Config { model: Some(llm.ep.clone()), ..Config::default() };
+                match config::endpoint(&now, None, Some(rest.trim()), None).await {
+                    Ok(ep) => {
+                        llm = Rc::new(Llm::new(ep));
+                        agent.switch(llm.clone());
+                        ui.line(&format!("From now on {} at {}", llm.ep.model, llm.ep.url));
+                    }
+                    Err(e) => ui.warn(&e),
+                }
+            }
             "/new" => {
                 agent.close().await;
                 match Session::start(&home, agent.cwd(), false) {

@@ -92,9 +92,17 @@ pub struct Stats {
     pub load_ms: u64,
     pub prompt_ms: u64,
     pub output_ms: u64,
+    /// In dollars, if the provider says so.
+    pub cost: f64,
 }
 
 impl Stats {
+    /// About as many tokens read for the first time cost the same: providers take a tenth for what
+    /// they have read before, and five times as much for what they write.
+    pub fn worth(&self) -> usize {
+        self.prompt.saturating_sub(self.cached) + self.cached / 10 + self.output * 5
+    }
+
     pub fn add(&mut self, o: &Stats) {
         self.prompt += o.prompt;
         self.cached += o.cached;
@@ -104,6 +112,7 @@ impl Stats {
         self.load_ms += o.load_ms;
         self.prompt_ms += o.prompt_ms;
         self.output_ms += o.output_ms;
+        self.cost += o.cost;
     }
 }
 
@@ -296,7 +305,7 @@ impl Llm {
             .map(|m| match self.ep.api {
                 _ if plain => m.to_plain(),
                 Api::Ollama => m.to_ollama(),
-                _ => cloud::to_chat(m, &self.ep.model),
+                _ => cloud::to_chat(m, &self.ep.model, &self.ep.url),
             })
             .collect();
         if plain && !ask.tools.is_empty() {
@@ -339,6 +348,8 @@ impl Llm {
                     body["max_tokens"] = json!(ask.max_tokens);
                     body["temperature"] = json!(ask.temperature);
                 // Each provider has its own limit, and refuses more than that.
+                } else if without.think && self.ep.url.contains("deepseek.com") {
+                    body["thinking"] = json!({"type": "disabled"});
                 } else if let Some(e) = effort.filter(|_| !without.think) {
                     body["reasoning_effort"] = json!(e);
                 }
@@ -752,6 +763,7 @@ impl Parser {
             r.cut = true;
         }
         let u = &v["usage"];
+        r.stats.cost = u["cost"].as_f64().unwrap_or(r.stats.cost);
         if let Some(n) = u["prompt_tokens"].as_u64() {
             r.stats.prompt = n as usize;
             r.stats.output = u["completion_tokens"].as_u64().unwrap_or(0) as usize;

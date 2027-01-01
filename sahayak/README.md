@@ -42,6 +42,11 @@ sahayak --model anthropic/claude-NAME        # another model, only this time
 sahayak --effort high                        # let it think more
 ```
 
+While talking, `/model NAME` goes on with another model, also one from another provider
+(`/model openai/gpt-NAME`). Under each answer stands what it took: time, tokens read, reused and written, and
+with OpenRouter the price. A task that has used up `"task_tokens"` (now 1,000,000 new tokens; reused ones count
+a tenth, written ones five times) ends with what it has found, so that nobody wakes up to a bill.
+
 A key that is already in `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `DEEPSEEK_API_KEY`,
 `OPENROUTER_API_KEY`, `XAI_API_KEY`, `MISTRAL_API_KEY` or `GROQ_API_KEY` is used from there. One that you type
 is saved in `~/.sahayak/keys.json`, which only you can read. Keys go to their provider and nowhere else: the
@@ -126,7 +131,7 @@ sahayak status                   # model, speed, memory, sandbox, browser, MCP s
 ```
 
 While talking: `/undo` takes back the last change to files, `/mode auto` changes how much it may do,
-`/new` starts over, Ctrl-C stops a task. Start a message with "remember" to have something noted for
+`/model NAME` changes the model, `/new` starts over, Ctrl-C stops a task. Start a message with "remember" to have something noted for
 all later conversations. A file `AGENTS.md` in a folder is read when you start there.
 
 ### How much it may do
@@ -190,7 +195,7 @@ All of these are optional and go into the same file.
 | `"browser": {"show": true}` | show the browser window |
 | `"search_url": "http://nas.local/search?q="` | your own search page |
 | `"offline": true` | the same as `--offline`: no web, no browser, and no network for commands. The model server and your MCP servers are still used |
-| `"command_minutes": 15`, `"max_steps": 25` | limits. A model behind a key may take 200 steps |
+| `"command_minutes": 15`, `"max_steps": 25`, `"task_tokens": 1000000` | limits. A model behind a key may take 200 steps, and `task_tokens` is only for those |
 
 Skills in the usual `SKILL.md` layout are found in `.agents/skills`, `.claude/skills` and
 `~/.sahayak/skills`.

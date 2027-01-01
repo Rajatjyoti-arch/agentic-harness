@@ -56,6 +56,8 @@ pub struct Config {
     pub offline: bool,
     pub max_steps: usize,
     pub max_tokens: usize,
+    /// What one task may cost with a model behind a key, in new tokens read.
+    pub task_tokens: usize,
     pub command_minutes: u64,
     pub learn: bool,
     pub browser: BrowserCfg,
@@ -81,6 +83,7 @@ impl Default for Config {
             offline: false,
             max_steps: 25,
             max_tokens: 1500,
+            task_tokens: 1_000_000,
             command_minutes: 15,
             learn: true,
             browser: BrowserCfg::default(),
