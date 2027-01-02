@@ -40,18 +40,32 @@ impl Bot {
         std::env::var("TELEGRAM_API").unwrap_or_else(|_| "https://api.telegram.org".into())
     }
 
-    /// An error must not show the address, because the token is in it.
+    /// Tries again when the connection breaks or Telegram wants a pause: a lost question would end a task.
     async fn ask(&self, method: &str, what: &Value) -> Result<Value, String> {
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            let pause = match self.ask_once(method, what).await {
+                Ok(mut v) if v["ok"] == json!(true) => return Ok(v["result"].take()),
+                Ok(v) => match v["parameters"]["retry_after"].as_u64() {
+                    Some(s) if tries < 4 && s <= 60 => s,
+                    _ => return Err(format!("Telegram says: {}", v["description"].as_str().unwrap_or("no"))),
+                },
+                Err(e) if tries == 4 => return Err(e),
+                Err(_) => tries,
+            };
+            tokio::time::sleep(Duration::from_secs(pause)).await;
+        }
+    }
+
+    /// An error must not show the address, because the token is in it.
+    async fn ask_once(&self, method: &str, what: &Value) -> Result<Value, String> {
         let url = format!("{}/bot{}/{method}", Self::server(), self.token);
         let r = self.client.post(url).header("content-type", "application/json").body(what.to_string());
         let r =
             r.timeout(Duration::from_secs(70)).send().await.map_err(|e| format!("can't reach Telegram: {}", e.without_url()))?;
         let text = r.text().await.map_err(|e| e.without_url().to_string())?;
-        let mut v: Value = serde_json::from_str(&text).map_err(|_| "Telegram's answer can't be read".to_string())?;
-        match v["ok"] == json!(true) {
-            true => Ok(v["result"].take()),
-            false => Err(format!("Telegram says: {}", v["description"].as_str().unwrap_or("no"))),
-        }
+        serde_json::from_str(&text).map_err(|_| "Telegram's answer can't be read".to_string())
     }
 
     /// Sends a text in as many messages as it needs, with the buttons under the last. Returns its number.
@@ -132,12 +146,14 @@ struct Bridge {
     cwd: PathBuf,
     home: PathBuf,
     lang: String,
+    /// Empty until the agent is ready for the first request.
     session: RefCell<String>,
     next: Cell<u64>,
     /// The requests that it works on. All others are about the conversation itself.
     prompts: RefCell<Vec<u64>>,
-    /// Questions that wait for a button, by the number of their message.
-    asked: RefCell<HashMap<i64, Asked>>,
+    /// Questions that wait for a button, by the number of their message. Locked while one is sent,
+    /// because the button can be pressed before the number is known here.
+    asked: Mutex<HashMap<i64, Asked>>,
     answer: RefCell<String>,
     /// The message with the last steps, and when it was changed.
     steps: RefCell<(i64, Vec<String>, Option<Instant>)>,
@@ -164,10 +180,18 @@ impl Bridge {
     }
 
     async fn start(&self) {
+        self.session.take();
         self.request("session/new", json!({"cwd": self.cwd, "mcpServers": []})).await;
     }
 
+    async fn ready(&self) {
+        while self.session.borrow().is_empty() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     async fn prompt(&self, text: &str) {
+        self.ready().await;
         let what = json!({"sessionId": *self.session.borrow(), "prompt": [{"type": "text", "text": text}]});
         // Before it is sent, as the answer may be quick.
         self.prompts.borrow_mut().push(self.next.get() + 1);
@@ -197,8 +221,9 @@ impl Bridge {
                 Ok(t) if t.is_empty() => self.tell("I heard nothing in it.").await,
                 Ok(t) => {
                     let buttons = [("Do it".to_string(), "0".to_string()), ("No".into(), "1".into())];
+                    let mut asked = self.asked.lock().await;
                     if let Ok(id) = self.bot.say(&format!("I heard: {t}"), &buttons).await {
-                        self.asked.borrow_mut().insert(id, Asked::Heard(t));
+                        asked.insert(id, Asked::Heard(t));
                     }
                 }
                 Err(e) => self.tell(&e).await,
@@ -213,8 +238,11 @@ impl Bridge {
             "/new" => {
                 self.stop().await;
                 self.start().await;
+                self.ready().await;
+                self.tell("A new conversation.").await;
             }
             "/mode" => {
+                self.ready().await;
                 let what = json!({"sessionId": *self.session.borrow(), "modeId": rest});
                 let known = crate::policy::Mode::parse(rest).is_some();
                 if known {
@@ -245,7 +273,7 @@ impl Bridge {
         let m = &press["message"];
         let id = m["message_id"].as_i64().unwrap_or_default();
         let n: usize = press["data"].as_str().and_then(|d| d.parse().ok()).unwrap_or(usize::MAX);
-        let asked = self.asked.borrow_mut().remove(&id);
+        let asked = self.asked.lock().await.remove(&id);
         // Without its buttons, so that it can't be pressed twice, and with what was chosen.
         let chosen = match &asked {
             None => "no longer asked".to_string(),
@@ -268,7 +296,7 @@ impl Bridge {
     }
 
     /// Something from the agent.
-    async fn said(&self, mut m: Value) {
+    async fn said(&self, mut m: Value) -> Result<(), String> {
         match m["method"].as_str() {
             Some("session/update") => self.update(&m["params"]["update"]).await,
             Some("session/request_permission") => {
@@ -277,8 +305,9 @@ impl Bridge {
                 let options = m["params"]["options"].as_array().cloned().unwrap_or_default();
                 let name = |o: &Value| o["name"].as_str().unwrap_or_default().to_string();
                 let buttons: Vec<_> = options.iter().enumerate().map(|(i, o)| (name(o), i.to_string())).collect();
+                let mut asked = self.asked.lock().await;
                 match self.bot.say(&format!("May I do this?\n\n{text}"), &buttons).await {
-                    Ok(id) => drop(self.asked.borrow_mut().insert(id, Asked::Agent(m["id"].take(), options))),
+                    Ok(id) => drop(asked.insert(id, Asked::Agent(m["id"].take(), options))),
                     Err(e) => {
                         eprintln!("sahayak: {e}");
                         self.send(json!({"id": m["id"], "result": {"outcome": {"outcome": "cancelled"}}})).await;
@@ -288,21 +317,21 @@ impl Bridge {
             Some(_) => {}
             None => {
                 if let Some(s) = m["result"]["sessionId"].as_str() {
-                    let again = !self.session.replace(s.to_string()).is_empty();
-                    if again {
-                        self.tell("A new conversation.").await;
-                    }
+                    self.session.replace(s.to_string());
                 }
                 let done = m["id"].as_u64();
                 let ours = self.prompts.borrow().iter().position(|p| Some(*p) == done);
                 if let Some(e) = m["error"]["message"].as_str() {
                     self.tell(&format!("That didn't work: {e}")).await;
+                    if self.session.borrow().is_empty() {
+                        return Err(e.to_string()); // there is no conversation to go on with
+                    }
                 }
                 if let Some(i) = ours {
                     self.prompts.borrow_mut().remove(i);
                     self.show(true).await;
                     self.steps.take();
-                    self.asked.borrow_mut().retain(|_, a| matches!(a, Asked::Heard(_)));
+                    self.asked.lock().await.retain(|_, a| matches!(a, Asked::Heard(_)));
                     let answer = self.answer.take();
                     let stopped = m["result"]["stopReason"] == json!("cancelled");
                     if stopped || !answer.trim().is_empty() {
@@ -311,6 +340,7 @@ impl Bridge {
                 }
             }
         }
+        Ok(())
     }
 
     async fn update(&self, u: &Value) {
@@ -392,7 +422,7 @@ pub async fn serve(ui: &Ui, home: &Path, cwd: &Path, lang: &str, flags: Vec<Stri
         session: RefCell::default(),
         next: Cell::default(),
         prompts: RefCell::default(),
-        asked: RefCell::default(),
+        asked: Mutex::default(),
         answer: RefCell::default(),
         steps: RefCell::default(),
     });
@@ -404,8 +434,10 @@ pub async fn serve(ui: &Ui, home: &Path, cwd: &Path, lang: &str, flags: Vec<Stri
     let listen = async {
         let mut lines = BufReader::new(out).lines();
         while let Ok(Some(l)) = lines.next_line().await {
-            if let Ok(m) = serde_json::from_str(&l) {
-                b.said(m).await;
+            if let Ok(m) = serde_json::from_str(&l)
+                && let Err(e) = b.said(m).await
+            {
+                return e;
             }
         }
         "the agent has ended".to_string()
@@ -414,7 +446,7 @@ pub async fn serve(ui: &Ui, home: &Path, cwd: &Path, lang: &str, flags: Vec<Stri
     let typing = async {
         loop {
             tokio::time::sleep(Duration::from_secs(4)).await;
-            let busy = !b.prompts.borrow().is_empty() && b.asked.borrow().is_empty();
+            let busy = !b.prompts.borrow().is_empty() && b.asked.try_lock().is_ok_and(|a| a.is_empty());
             if busy {
                 let _ = b.bot.ask("sendChatAction", &json!({"chat_id": b.bot.owner, "action": "typing"})).await;
             }
