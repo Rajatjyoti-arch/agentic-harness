@@ -326,6 +326,12 @@ only when one of its tools is called. One that can't be started is not tried aga
 only by `sahayak status`. A call that crashed the server is never repeated by itself, since it may
 have been carried out.
 
+### Speech (`voice.rs`)
+
+TinyASR is a library without dependencies of its own and adds 1.1 MB to the program. What was said is typed
+into the line and not sent, as a misheard word can mean another command. A recording is read through `ffmpeg`,
+which may open nothing but that file, since a playlist could name others.
+
 ### Links (`link.rs`, `login.rs`)
 
 `sahayak link` is the way to a service without editing a file. It follows the MCP specification of

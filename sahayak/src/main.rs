@@ -2,14 +2,14 @@ use sahayak::acp::{self, Wishes};
 use sahayak::agent::{self, Agent, Shared, Turn};
 use sahayak::bench::{self, Harness, Options};
 use sahayak::config::{self, Config, State};
-use sahayak::files::Undo;
+use sahayak::files::{self, Undo};
 use sahayak::learn::Learned;
 use sahayak::llm::{Endpoint, Llm, Thoughts};
 use sahayak::policy::Mode;
 use sahayak::session::{self, Session};
 use sahayak::shelf::Source;
 use sahayak::ui::{self, Input, Ui};
-use sahayak::{browser, cloud, connect, exec, link, receipts, swarm, sys, text};
+use sahayak::{browser, cloud, connect, exec, link, receipts, swarm, sys, text, voice};
 use serde_json::json;
 #[cfg(unix)]
 use std::io::IsTerminal;
@@ -29,6 +29,7 @@ sahayak -c                     go on with the last conversation in this folder
 sahayak connect                link your API key: Claude, GPT, Gemini, DeepSeek, OpenRouter and others
 sahayak link                   connect GitHub, Gmail, Notion, Obsidian, any MCP server, web API or skill
 sahayak swarm \"summarise {}\" *.md   one agent for each item
+sahayak hear FILE              write down what is said in a recording, on this computer
 sahayak undo                   take back the last change to files, also what a command deleted
 sahayak receipts               what the last conversation ran, and whether the record is intact
 sahayak learned                what it has learned; add \"forget\" to clear it
@@ -57,7 +58,7 @@ With -p nobody can be asked, so what needs a yes is left out: see --mode. It end
 0 when all is well, 1 after an error, 3 if the answer could not be confirmed, and 4 if
 something was left undone because it needed a yes.
 
-While talking: /undo  /mode ask  /model NAME  /new  /help  /quit, and Ctrl-C to stop a task.
+While talking: /undo  /mode ask  /model NAME  /voice  /new  /help  /quit, and Ctrl-C to stop a task.
 Start a message with \"remember\" to have something noted for all later conversations.
 Settings and more models (\"workers\") are in ~/.sahayak/config.json";
 
@@ -197,6 +198,11 @@ async fn run(a: Args) -> Result<ExitCode, String> {
         }
         "unlink" if a.words.len() == 2 => {
             link::unlink(&Ui::new(true, true, None), &home, word(1))?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        "hear" if a.words.len() > 1 => {
+            let lang = a.words.get(2).map_or(cfg.language(), String::as_str);
+            say!("{}", voice::hear(&Ui::new(true, false, None), &home, &files::resolve(&cwd, word(1)), lang).await?);
             return Ok(ExitCode::SUCCESS);
         }
         "meter" => return measure(&a, &cfg).await,
@@ -374,12 +380,13 @@ async fn talk(mut agent: Agent, shared: &Rc<Shared>, llm: &Rc<Llm>, ui: &Ui, fir
         tokio::task::spawn_local(agent.warm());
     }
     let mut next = Some(first).filter(|f| !f.trim().is_empty());
+    let mut spoken = String::new();
     loop {
         let request = match next.take() {
             Some(r) => r,
             None => {
                 let mode = shared.cfg.borrow().mode.name();
-                match ui.request(mode, &home.join("history")).await {
+                match ui.request(mode, &home.join("history"), std::mem::take(&mut spoken)).await {
                     Input::Line(l) => l,
                     Input::Interrupted => {
                         ui.quiet("/quit or Ctrl-D to leave");
@@ -415,6 +422,17 @@ async fn talk(mut agent: Agent, shared: &Rc<Shared>, llm: &Rc<Llm>, ui: &Ui, fir
                         agent.switch(llm.clone());
                         ui.line(&format!("From now on {} at {}", llm.ep.model, llm.ep.url));
                     }
+                    Err(e) => ui.warn(&e),
+                }
+            }
+            "/voice" => {
+                if !rest.trim().is_empty() {
+                    shared.cfg.borrow_mut().voice = Some(rest.trim().into());
+                }
+                let lang = shared.cfg.borrow().language().to_string();
+                match voice::listen(ui, &home, &lang).await {
+                    Ok(t) if t.is_empty() => ui.warn("I heard nothing. Is the microphone on?"),
+                    Ok(t) => spoken = t,
                     Err(e) => ui.warn(&e),
                 }
             }

@@ -408,12 +408,22 @@ impl Ui {
     }
 
     async fn read(&self, prompt: String) -> Input {
+        self.read_from(prompt, String::new()).await
+    }
+
+    /// Waits for Enter while somebody speaks. False if they don't want to after all.
+    pub async fn done_talking(&self) -> bool {
+        matches!(self.read("● listening. Enter when you are done, Ctrl-C to drop it ".into()).await, Input::Line(_))
+    }
+
+    /// `start` is already typed, and can be changed.
+    async fn read_from(&self, prompt: String, start: String) -> Input {
         let Some(k) = &self.keyboard else { return Input::End };
         let mut slot = k.lock().await; // agents of a swarm ask one at a time
         self.close();
         let Some(mut e) = slot.take() else { return Input::End };
         let back = tokio::task::spawn_blocking(move || {
-            let got = e.readline(&prompt);
+            let got = e.readline_with_initial(&prompt, (&start, ""));
             (e, got)
         })
         .await;
@@ -453,14 +463,14 @@ impl Ui {
         typed.await.ok()?.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
     }
 
-    pub async fn request(&self, mode: &str, history: &Path) -> Input {
+    pub async fn request(&self, mode: &str, history: &Path, start: String) -> Input {
         let prompt = match self.color {
             true => {
                 format!("\n{} {} ", self.paint(&format!("7;{OWN}"), &format!(" {mode} ")), self.paint(&format!("1;{OWN}"), "›"))
             }
             false => format!("\n{mode} › "),
         };
-        let got = self.read(prompt).await;
+        let got = self.read_from(prompt, start).await;
         if self.color {
             self.raw("");
         }

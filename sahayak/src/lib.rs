@@ -34,4 +34,5 @@ pub mod table;
 pub mod text;
 pub mod ui;
 pub mod verify;
+pub mod voice;
 pub mod web;

@@ -174,6 +174,17 @@ Sahayak asks. Choose "Supervised" to be asked yourself. T3 Code's own instructio
 out, because they would fill a quarter of a small model's window. So its plan mode has no effect; use the
 mode "Look only" for that.
 
+### Speak to it
+
+`/voice` listens to the microphone until you press Enter, and puts what you said on the line, where you can still
+change it. `/voice hi` does it in Hindi; `"voice": "hi"` in the settings makes that the normal one.
+`sahayak hear talk.mp3` writes down a recording, and in a conversation you can just name the file.
+
+It happens on your computer with [TinyASR](https://github.com/dkaraush/tinyasr), Telegram's small speech model for
+75 languages. A language is a download of 30-38 MB, once. On four cores of a server, 10 minutes of English took
+34 seconds, and 115 MB of memory that is free again afterwards. English came out right; in Hindi, names and English
+words went wrong. The microphone needs `parec` (package `libpulse`) or `arecord`, recordings need `ffmpeg`.
+
 ### Link GitHub, Gmail and the rest
 
 `sahayak link` shows the services it knows. `sahayak link notion` opens the browser, you say yes there, and
@@ -230,6 +241,7 @@ All of these are optional and go into the same file.
 | `"mode": "auto"` | the mode to start in |
 | `"model": {"url": …, "model": …, "api": …, "key_env": …, "ctx": …, "effort": …}` | which model. `sahayak connect` writes this. `"ctx"` is how many tokens of its window are used. Less is cheaper, because each step sends all of it again. `"api"` is `anthropic`, `responses` (OpenAI), `openai` (all that speak like its older interface) or `ollama` |
 | `"workers": [ … ]` | more model servers, in the same form. A swarm uses them all at once. `"key_env"` names the variable that holds a key |
+| `"voice": "hi"` | the language you speak to it; English if it isn't set |
 | `"think": true` | let a local model reason before each step |
 | `"browser": {"show": true}` | show the browser window |
 | `"search_url": "http://nas.local/search?q="` | your own search page |

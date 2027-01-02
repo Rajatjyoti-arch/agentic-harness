@@ -894,6 +894,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tinyasr",
  "tokio",
  "tokio-tungstenite",
  "windows-sys 0.59.0",
@@ -1089,6 +1090,12 @@ dependencies = [
  "quote",
  "syn 3.0.10",
 ]
+
+[[package]]
+name = "tinyasr"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7a0cfc01e26b2181615c656d724995c92ce12b193ab7099814110a23196ff119"
 
 [[package]]
 name = "tinystr"

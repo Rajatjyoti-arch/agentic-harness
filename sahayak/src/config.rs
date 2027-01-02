@@ -64,6 +64,9 @@ pub struct Config {
     pub command_minutes: u64,
     pub learn: bool,
     pub browser: BrowserCfg,
+    /// The language that is spoken to it, such as "hi". English if it isn't set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice: Option<String>,
     /// A search page to try first, such as your own SearXNG: "http://nas.local/search?q="
     #[serde(skip_serializing_if = "Option::is_none")]
     pub search_url: Option<String>,
@@ -90,6 +93,7 @@ impl Default for Config {
             command_minutes: 15,
             learn: true,
             browser: BrowserCfg::default(),
+            voice: None,
             search_url: None,
             mcp: BTreeMap::new(),
             other: BTreeMap::new(),
@@ -105,6 +109,10 @@ impl Config {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(format!("can't read {}: {e}", path.display())),
         }
+    }
+
+    pub fn language(&self) -> &str {
+        self.voice.as_deref().unwrap_or("en")
     }
 
     pub fn save(&self, home: &Path) -> Result<(), String> {

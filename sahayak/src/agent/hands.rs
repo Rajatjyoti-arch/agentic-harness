@@ -722,6 +722,12 @@ impl Agent {
         if !own {
             self.allowed(self.rule(false, |r| r.read_file(&path)), detail).await?;
         }
+        if crate::voice::is_sound(&path) && path.is_file() {
+            self.ui.status("listening to the recording…");
+            let lang = self.shared.cfg.borrow().language().to_string();
+            let said = crate::voice::hear(&self.ui, &self.shared.home, &path, &lang).await?;
+            return Ok(format!("(written down by a speech model for {lang}, so names and numbers can be wrong)\n{said}"));
+        }
         files::read_text(&path)
     }
 
