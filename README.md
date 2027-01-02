@@ -1,6 +1,6 @@
 # Sahayak (सहायक)
 
-**An AI agent for your terminal that shows proof of what it did.** One 5 MB program, about 8 MB of RAM, no Node
+**An AI agent for your terminal that shows proof of what it did.** One 6 MB program, about 8 MB of RAM, no Node
 and no Python. Use your own API key (Claude, GPT, Gemini, DeepSeek, Grok, Mistral, Groq, OpenRouter) or a
 model on your own computer.
 

@@ -2,7 +2,7 @@
 
 An AI agent for your terminal that works with your own API key: Claude, GPT, Gemini, DeepSeek, Grok,
 Mistral, Groq, or hundreds of models through OpenRouter. It runs commands, edits files, reads the web,
-drives a browser, talks to MCP servers, and splits big jobs between several agents. It is one 5 MB program
+drives a browser, talks to MCP servers, and splits big jobs between several agents. It is one 6 MB program
 that needs about 8 MB of RAM, without Node or Python. Models on your own computer work too.
 
 Every answer is checked against what really ran. If the model claims something that no tool showed,
@@ -165,8 +165,9 @@ the answer could not be confirmed.
 
 If you want a window, or to use it from your phone, [T3 Code](https://github.com/pingdotgg/t3code) can
 run Sahayak: Settings → Providers → Add provider → Set up manually → Run a local command. The command is
-`sahayak`, and its only argument is `acp`. Zed, JetBrains and others speak the same
-[Agent Client Protocol](https://agentclientprotocol.com) and take the same command, but only T3 Code and
+`sahayak`, and its only argument is `acp`. The same command works wherever the
+[Agent Client Protocol](https://agentclientprotocol.com/get-started/clients) is spoken: Zed, JetBrains, and with an
+extension VS Code, Neovim, Emacs, Sublime Text and Obsidian. Only T3 Code, [acpx](https://github.com/openclaw/acpx) and
 the protocol's own library have been tried so far.
 
 There is one thing to know. T3 Code starts with "Full access", and then it says yes for you whenever
@@ -205,6 +206,7 @@ the next conversation can use it.
 |---|---|
 | `notion` `linear` `atlassian` `gitlab` `todoist` `airtable` `canva` `sentry` `vercel` `supabase` `cloudflare` `stripe` | in the browser, nothing to prepare |
 | `github` | a token that you make there, for only the repositories you choose |
+| `slack` | the token of an app that you make in your own workspace |
 | `gmail` `calendar` `drive` | in the browser, after you have made a free app of your own at Google once. It tells you how |
 | `x` | the same with an app at X, which may cost money |
 | `huggingface` `context7` `deepwiki` | not at all |

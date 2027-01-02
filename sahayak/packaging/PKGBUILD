@@ -11,7 +11,10 @@ depends=(glibc libgcc)
 makedepends=(cargo git)
 optdepends=('ollama: run models on this computer'
             'bubblewrap: run commands that change files in a sandbox'
-            'chromium: the agent browser')
+            'chromium: the agent browser'
+            'libpulse: speak to it with /voice'
+            'ffmpeg: write down recordings'
+            'poppler: read PDF files from the web')
 provides=(sahayak)
 conflicts=(sahayak)
 # GCC's link-time optimisation breaks the C parts of the TLS library.

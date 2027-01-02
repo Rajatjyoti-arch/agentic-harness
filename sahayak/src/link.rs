@@ -78,6 +78,16 @@ const SERVICES: &[Service] = &[
         "https://drivemcp.googleapis.com/mcp/v1",
         How::App("https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/drive.file", GOOGLE),
     ),
+    s(
+        "slack",
+        "messages, files, canvases",
+        "https://mcp.slack.com/mcp",
+        How::Key(
+            "an app of your own: make one at api.slack.com/apps, turn on \"Slack Model Context Protocol (MCP) Server\" \
+             under Agents, add user token scopes such as search:read.public, channels:history and chat:write, install \
+             it, and copy its User OAuth Token",
+        ),
+    ),
     s("notion", "pages and databases", "https://mcp.notion.com/mcp", How::Browser),
     s("linear", "issues and projects", "https://mcp.linear.app/mcp", How::Browser),
     s("atlassian", "Jira and Confluence", "https://mcp.atlassian.com/v1/mcp", How::Browser),
