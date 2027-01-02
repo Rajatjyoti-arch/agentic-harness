@@ -173,7 +173,14 @@ pub async fn fetch(client: &reqwest::Client, url: &str) -> Result<Page, String> 
     let kind = r.headers().get("content-type").and_then(|h| h.to_str().ok()).unwrap_or("text/html").to_lowercase();
     let texty = ["text/", "json", "xml", "javascript"].iter().any(|k| kind.contains(k));
     if status.is_success() && !texty {
-        return Err(format!("{last} is a {kind} file, not a page. Download it with a command instead."));
+        let how = match kind.contains("pdf") && crate::sys::which("pdftotext").is_some() {
+            true => format!(
+                " Read it with: curl -sL {} -o /tmp/page.pdf && pdftotext -layout /tmp/page.pdf -",
+                crate::text::shell_word(&last)
+            ),
+            false => " Download it with a command instead.".into(),
+        };
+        return Err(format!("{last} is a {kind} file, not a page.{how}"));
     }
     let mut body = Vec::new();
     while let Some(c) = r.chunk().await.map_err(|e| e.without_url().to_string())? {
@@ -188,8 +195,15 @@ pub async fn fetch(client: &reqwest::Client, url: &str) -> Result<Page, String> 
     if !status.is_success() {
         return Err(format!("{last} answered {status}: {}", crate::text::one_line(&text, 200)));
     }
-    let needs_browser = html && text.len() < 300 && body.len() > 1500;
+    let needs_browser = html && (text.len() < 300 && body.len() > 1500 || wants_a_human(&text));
     Ok(Page { url: last, text, links, needs_browser })
+}
+
+/// Whether a page only checks who is there. Taken for the page itself, it reads like "nothing found".
+fn wants_a_human(text: &str) -> bool {
+    let low = text.to_lowercase();
+    let signs = ["enable javascript", "you are human", "you are not a robot", "checking your browser", "unusual traffic"];
+    text.len() < 1500 && signs.iter().any(|s| low.contains(s))
 }
 
 /// Search pages that need no key. Each of them asks for a human now and then.
@@ -545,6 +559,14 @@ mod tests {
         let (t, links) =
             to_text("<a href='https://a.org/x/'>First</a> a.org/x <a href='https://b.org'>Second</a>", "https://s.com/");
         assert_eq!((t.as_str(), links), ("First a.org/x Second\nLinks:\n- Second: https://b.org/", 2));
+    }
+
+    #[test]
+    fn a_page_that_checks_for_humans_is_not_the_page() {
+        assert!(wants_a_human("Title: Just a moment...\nEnable JavaScript and cookies to continue"));
+        assert!(wants_a_human("Please verify that you are not a robot."));
+        assert!(!wants_a_human("A robot is a machine. Scripts run in the browser."));
+        assert!(!wants_a_human(&("How to enable JavaScript. ".to_string() + &"Open the settings. ".repeat(100))));
     }
 
     #[test]

@@ -10,6 +10,7 @@ use crate::cheatsheet::patterns;
 use crate::repair::{CHANGING, CODE, MAKING};
 use crate::scan::{self, Kind};
 use crate::spare::{NEVER, TELLS};
+use crate::table::OVERLOOKED;
 use crate::text::{bare, glob, keywords, one_line};
 use std::collections::{HashMap, HashSet};
 
@@ -775,7 +776,7 @@ pub fn warning(out: &str) -> Option<String> {
 /// How the hints begin that a result may show less than there is.
 const HINTS: &[&str] = &[
     " let nothing through. It got ", " leaves out ", "grep minds capital letters.", "` found nothing. Then xargs ", DOUBLES,
-    SOME_PORTS,
+    SOME_PORTS, OVERLOOKED,
 ];
 
 pub const DOUBLES: &str = "uniq -d shows only what is there more than once";
@@ -810,9 +811,13 @@ fn shows_less<'a>(request: &str, proofs: &'a [Proof]) -> Option<&'a str> {
     let hint = last_hint(proofs)?;
     let deep = ["find ", "**", " -r", " -R", "du ", "tree ", "--recursive"];
     let went_deeper = proofs.iter().any(|p| deep.iter().any(|d| p.args.contains(d)));
+    // For a share, both are needed: the part and all of it.
+    let named = hint.split('"').nth(1).unwrap_or("").to_lowercase();
+    let asked_for = || proofs.iter().any(|p| p.args.to_lowercase().contains(&named));
     let less = hint.contains(" leaves out ") && whole_tree(request) && !went_deeper
         || hint.contains("grep minds capital letters.") && any_case(request)
-        || hint.contains(SOME_PORTS);
+        || hint.contains(SOME_PORTS)
+        || hint.contains(OVERLOOKED) && !asked_for();
     less.then_some(hint)
 }
 

@@ -512,7 +512,8 @@ pub async fn run(o: &Options, root: &Path) -> Result<Vec<Value>, String> {
             let ms = begin.elapsed().as_millis() as u64;
             let ok = ended && (t.check)(&answer);
             let m = tally.borrow().clone();
-            let (model, window) = crate::config::ollama_loaded(&o.server, &o.model).await;
+            let crate::config::Loaded { size: model, ctx: window, .. } =
+                crate::config::ollama_loaded(&o.server, &o.model, 0).await;
             println!(
                 "  {:<11} {:<9} {:>7}  {:>2} calls{}  read {:>6} new + {:>6} cached  wrote {:>5}  first word {:>6}  {:>4} MB",
                 t.name,

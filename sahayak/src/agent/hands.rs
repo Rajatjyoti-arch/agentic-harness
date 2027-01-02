@@ -3,12 +3,14 @@
 use super::*;
 use crate::exec::{End, Fence, Job};
 use crate::keep::{self, Before, Changes};
+use crate::look::same_ends;
 use crate::policy::{self, Mode, Risk, Setting, Verdict};
 use crate::receipts::hide_secrets;
 use crate::spare::covers;
 use crate::text::{bare, keywords, one_line, page, shell_word, visible};
 use crate::verify::{CALCULATE, DOUBLES, NO_CHANGE, ONLY_ASKED, SAID_NO, SOME_PORTS};
-use crate::{cheatsheet, files, repair, scan, web};
+use crate::{cheatsheet, files, repair, scan, table, web};
+use futures_util::stream::{self, StreamExt};
 use std::collections::BTreeSet;
 use std::time::Duration;
 
@@ -22,6 +24,9 @@ struct Did {
     out: String,
     ms: u64,
 }
+
+/// A page, or why there is none, and how many milliseconds that took.
+pub(super) type Loaded = (Result<web::Page, String>, u64);
 
 const TAKEN_BACK: &str = "Taken back";
 pub(super) const SAME_AS: &str = "This is exactly the same as r";
@@ -204,6 +209,7 @@ impl Agent {
         let budget = if calls.len() > 1 { self.budget() * 2 / calls.len() } else { self.budget() };
         let mut all_ok = true;
         let last = calls.len() - 1;
+        self.ahead = self.load_ahead(&meant, run).await;
         for (i, (c, m)) in calls.into_iter().zip(meant).enumerate() {
             // Every call needs an answer, or the server refuses the whole conversation.
             let (mut text, receipt) = match m {
@@ -234,6 +240,34 @@ impl Agent {
             self.start_over(run);
         }
         all_ok
+    }
+
+    /// Loads the pages that a reply asks for at the same time, because most of that is waiting. What the
+    /// user has to be asked about, or what wouldn't be opened, is left for its turn.
+    async fn load_ahead(&self, meant: &[Result<(String, Value), String>], run: &Run) -> HashMap<String, Loaded> {
+        let known = format!("{}\n{}", self.last_request, run.background);
+        let fine =
+            |t: &&str| is_address(t) && self.leads_nowhere_private(t) && verify::made_up("web", t, &known, &run.proofs).is_none();
+        let mut pages: Vec<&str> = (meant.iter().flatten())
+            .filter(|(name, args)| name == "web" && run.again(&key(name, args)).is_none())
+            .filter_map(|(_, args)| args["target"].as_str().map(str::trim))
+            .filter(fine)
+            .collect();
+        pages.sort_unstable();
+        pages.dedup();
+        if pages.len() < 2 {
+            return HashMap::new();
+        }
+        self.ui.status(&format!("loading {} pages…", pages.len()));
+        let load = stream::iter(pages).map(|p| async move {
+            let begin = Instant::now();
+            let page = web::fetch(&self.shared.http, p).await;
+            (p.to_string(), (page, begin.elapsed().as_millis() as u64))
+        });
+        tokio::select! {
+            all = load.buffer_unordered(6).collect() => all,
+            () = self.shared.cancel.wait() => HashMap::new(),
+        }
     }
 
     /// Goes back to where nothing was changed yet. A small model seldom finds a mistake that it has
@@ -598,7 +632,14 @@ impl Agent {
                 }
                 text.map(|t| page(&t, start, self.budget(), &s("path"), &self.last_request)).into()
             }
-            "table" => self.text_of(&s("path"), detail).await.and_then(|t| crate::table::ask(&t, args)).into(),
+            "table" => {
+                let request = &self.last_request;
+                let less = |t: &str| {
+                    table::overlooked(t, args, request).map(|o| format!("\n[Careful: {o}. To narrow it down, use \"where\"]"))
+                };
+                let text = self.text_of(&s("path"), detail).await;
+                text.and_then(|t| Ok(table::ask(&t, args)? + &less(&t).unwrap_or_default())).into()
+            }
             "scan_ports" => {
                 if let Err(e) = self.may_open(&s("target")).await {
                     return failed(e);
@@ -1223,25 +1264,31 @@ impl Agent {
     /// Asks about an address that a page may have made the model open: one that carries off
     /// something private, or one in the home network, where opening a page can press a button.
     async fn may_open(&self, url: &str) -> Result<(), String> {
-        if !self.tainted {
-            return Ok(());
-        }
-        let fine = if web::is_nearby(url) {
-            let host = web::host(url);
-            self.msgs.iter().filter_map(Msg::request).any(|q| q.contains(&host))
-        } else {
-            let (public, private) = self.known();
-            !web::carries(url, &public, &private)
-        };
-        if fine {
+        if self.leads_nowhere_private(url) {
             return Ok(());
         }
         let why = format!("a page read earlier may have suggested this address: {url}");
         self.allowed(Verdict::Ask { why, keys: vec![] }, url).await.map(|_| ())
     }
 
+    /// Whether no page can have talked the model into opening this address.
+    fn leads_nowhere_private(&self, url: &str) -> bool {
+        if !self.tainted {
+            return true;
+        }
+        if web::is_nearby(url) {
+            let host = web::host(url);
+            return self.msgs.iter().filter_map(Msg::request).any(|q| q.contains(&host));
+        }
+        let (public, private) = self.known();
+        !web::carries(url, &public, &private)
+    }
+
     async fn web(&mut self, target: &str) -> Did {
         let target = target.trim();
+        if let Some((page, ms)) = self.ahead.remove(target) {
+            return Did { ms, ..self.opened(page, target, true) };
+        }
         let is_address = is_address(target);
         if is_address && let Err(e) = self.may_open(target).await {
             return failed(e);
@@ -1259,6 +1306,11 @@ impl Agent {
             p = load => p,
             () = self.shared.cancel.wait() => Err("stopped by the user".into()),
         };
+        self.opened(page, target, is_address)
+    }
+
+    /// What the model is told about a page.
+    fn opened(&self, page: Result<web::Page, String>, target: &str, is_address: bool) -> Did {
         match page {
             Ok(p) if p.needs_browser => Did::from(Ok(format!(
                 "{}\n{}\n(This page needs a real browser. Call use_tool with name=\"browser\" and args={{\"do\": \"open\", \"target\": \"{}\"}})",
@@ -1445,7 +1497,20 @@ fn detail(name: &str, args: &Value) -> String {
         "run" => s("command").to_string(),
         "read" => [s("path"), s("text")].join("  ").trim().to_string(),
         "write" => format!("{}\n{}", s("path"), mark("+", s("content"))),
-        "edit" => format!("{}\n{}\n{}", s("path"), mark("-", s("old")), mark("+", s("new"))),
+        "edit" => {
+            let (old, new): (Vec<&str>, Vec<&str>) = (s("old").lines().collect(), s("new").lines().collect());
+            // What stays is shown as such. If only blanks at the end differ, no line would be left.
+            let (start, end) = if old == new { (0, 0) } else { same_ends(&old, &new) };
+            let part = |sign: &str, lines: &[&str]| mark(sign, &lines.join("\n"));
+            let parts = [
+                s("path").to_string(),
+                part(" ", &old[..start]),
+                part("-", &old[start..old.len() - end]),
+                part("+", &new[start..new.len() - end]),
+                part(" ", &old[old.len() - end..]),
+            ];
+            parts.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n")
+        }
         "web" => s("target").to_string(),
         "browser" => [s("do"), s("target"), s("text")].join(" ").trim().to_string(),
         "delegate" => args["tasks"]
@@ -1459,5 +1524,21 @@ fn detail(name: &str, args: &Value) -> String {
             .map(|(k, v)| format!("{k}={}", v.as_str().map_or_else(|| v.to_string(), str::to_string)))
             .collect::<Vec<_>>()
             .join(" "),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_edit_shows_what_stays_as_such() {
+        let edit = |old: &str, new: &str| detail("edit", &json!({"path": "a.py", "old": old, "new": new}));
+        assert_eq!(
+            edit("def f():\n    return 1\n# end", "def f():\n    return 2\n# end"),
+            "a.py\n    def f():\n  -     return 1\n  +     return 2\n    # end"
+        );
+        assert_eq!(edit("x", ""), "a.py\n  - x");
+        assert_eq!(edit("x\ny", "x\ny\n"), "a.py\n  - x\n  - y\n  + x\n  + y");
     }
 }

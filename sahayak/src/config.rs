@@ -199,27 +199,80 @@ pub async fn ollama_extra(url: &str) -> u64 {
         return 0;
     }
     let loaded = get(&format!("{url}/api/ps")).await.unwrap_or_default();
-    let need = loaded["models"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|m| m["size"].as_u64().unwrap_or(0) - m["size_vram"].as_u64().unwrap_or(0).min(m["size"].as_u64().unwrap_or(0)))
+    let used = crate::sys::cards().iter().map(|c| c.used).sum();
+    let need = (loaded["models"].as_array().into_iter().flatten())
+        .map(|m| Loaded::read(m, used))
+        .map(|m| m.size.saturating_sub(m.on_card))
         .reduce(|a, b| a + b);
     need.map_or(0, |n| crate::sys::mem_of("llama-server").saturating_sub(n))
 }
 
-/// How many bytes a loaded model takes with its cache, and for how long a context. A harness
-/// that asks for a longer one costs that memory too.
-pub async fn ollama_loaded(url: &str, model: &str) -> (u64, u64) {
-    let v = get(&format!("{url}/api/ps")).await.unwrap_or_default();
-    let m = v["models"].as_array().into_iter().flatten().find(|m| m["name"] == model);
-    let n = |k: &str| m.and_then(|m| m[k].as_u64()).unwrap_or(0);
-    (n("size"), n("context_length"))
+/// A model that Ollama has in memory now.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Loaded {
+    /// Bytes with its conversation. A harness that asks for a longer one costs that memory too.
+    pub size: u64,
+    /// How many of them are on a graphics card.
+    pub on_card: u64,
+    pub ctx: u64,
 }
 
-/// The biggest tool-using model that leaves the computer usable.
-pub fn choose(models: &[Installed], total_ram: u64) -> Option<&Installed> {
-    let limit = if total_ram == 0 { u64::MAX } else { total_ram * 2 / 5 };
+impl Loaded {
+    /// `used` is what is in use on all cards. Ollama 0.40 takes some of the processor's own buffers for
+    /// a card's memory, also where there is no card.
+    fn read(m: &Value, used: u64) -> Self {
+        let n = |k: &str| m[k].as_u64().unwrap_or(0);
+        Self { size: n("size"), on_card: n("size_vram").min(used), ctx: n("context_length") }
+    }
+}
+
+pub async fn ollama_loaded(url: &str, model: &str, used: u64) -> Loaded {
+    let v = get(&format!("{url}/api/ps")).await.unwrap_or_default();
+    let m = v["models"].as_array().into_iter().flatten().find(|m| m["name"] == model);
+    m.map_or(Loaded::default(), |m| Loaded::read(m, used))
+}
+
+/// What a graphics card does for the model. A plain Ollama leaves it idle and doesn't say so.
+pub fn about_card(card: &crate::sys::Card, model: Loaded, arch: bool) -> String {
+    let nvidia = card.name.starts_with("NVIDIA");
+    if card.memory == 0 {
+        return format!("{}, but its driver doesn't answer, so no model can use it", card.name);
+    }
+    let on_it = match model {
+        Loaded { size: 0, .. } => "no model is loaded now. Ask something, then look here again".into(),
+        // The screen takes a little of it too.
+        Loaded { size, on_card, .. } if on_card < size / 10 && arch => {
+            let package = if nvidia { "ollama-cuda" } else { "ollama-rocm" };
+            format!("not used! To change that: sudo pacman -S {package} && sudo systemctl restart ollama")
+        }
+        Loaded { size, on_card, .. } if on_card < size / 10 => "not used! Ollama's log says why".into(),
+        Loaded { size, on_card, .. } if on_card >= size => "holds the whole model".into(),
+        Loaded { size, on_card, ctx } => {
+            let part = on_card * 100 / size;
+            format!("holds {part} % of the model, and the rest is slow. Take a smaller one, or a window below {ctx}: --ctx N")
+        }
+    };
+    format!("{}, {:.1} GB: {on_it}", card.name, card.memory as f64 / 1e9)
+}
+
+/// How big a model may be: what fits into the graphics card with its conversation, or else what leaves
+/// the computer usable.
+pub fn room(ram: u64, card: u64) -> u64 {
+    match ram {
+        0 => u64::MAX,
+        // A model on the card answers several times faster than a bigger one that isn't. If the server
+        // can't use the card, the computer's own memory still has to hold it.
+        _ if card >= 4_000_000_000 => (card * 4 / 5).min(ram * 4 / 5),
+        _ => ram * 2 / 5,
+    }
+}
+
+fn room_here() -> u64 {
+    room(crate::sys::ram().0, crate::sys::cards().iter().map(|c| c.memory).max().unwrap_or(0))
+}
+
+/// The biggest tool-using model that is no bigger than `limit`.
+pub fn choose(models: &[Installed], limit: u64) -> Option<&Installed> {
     let usable = |m: &&Installed| {
         m.tools != Some(false) && !m.name.contains("embed") && !m.name.ends_with("-cloud") && !m.name.ends_with(":cloud")
     };
@@ -248,8 +301,8 @@ fn ollama_address(set: &str) -> String {
 pub async fn detect() -> Result<Endpoint, String> {
     let ollama = ollama_address(&std::env::var("OLLAMA_HOST").unwrap_or_default());
     if let Some(models) = ollama_models(&ollama).await {
-        let pick = choose(&models, crate::sys::ram().0)
-            .ok_or("Ollama is running but has no model that can use tools. Get one with: ollama pull qwen3:4b-instruct")?;
+        let pick = choose(&models, room_here())
+            .ok_or("Ollama is running but has no model that can use tools. Get one with: ollama pull qwen3.5:4b")?;
         return Ok(Endpoint {
             url: ollama,
             model: pick.name.clone(),
@@ -297,9 +350,7 @@ pub async fn endpoint(cfg: &Config, url: Option<&str>, model: Option<&str>, ctx:
             let api = if models.is_some() { Api::Ollama } else { Api::OpenAi };
             let model = match (model, &models) {
                 (Some(m), _) => m.to_string(),
-                (None, Some(m)) => {
-                    choose(m, crate::sys::ram().0).ok_or("that server has no model that can use tools")?.name.clone()
-                }
+                (None, Some(m)) => choose(m, room_here()).ok_or("that server has no model that can use tools")?.name.clone(),
                 (None, None) => {
                     cfg.model.as_ref().filter(|m| m.url == url).map(|m| m.model.clone()).ok_or("say which model: --model NAME")?
                 }
@@ -370,12 +421,31 @@ mod tests {
             m("qwen3:1.7b", 1.4, None),
             m("nomic-embed", 0.3, Some(false)),
         ];
-        assert_eq!(choose(&all, 8_000_000_000).unwrap().name, "qwen3:4b");
-        assert_eq!(choose(&all, 128_000_000_000).unwrap().name, "big:70b");
-        assert_eq!(choose(&all, 3_000_000_000).unwrap().name, "qwen3:1.7b", "nothing fits, so take the smallest");
-        assert!(choose(&all[3..], 8_000_000_000).is_none());
+        assert_eq!(choose(&all, room(8_000_000_000, 0)).unwrap().name, "qwen3:4b");
+        assert_eq!(choose(&all, room(128_000_000_000, 0)).unwrap().name, "big:70b");
+        assert_eq!(choose(&all, room(3_000_000_000, 0)).unwrap().name, "qwen3:1.7b", "nothing fits, so take the smallest");
+        assert_eq!(choose(&all, room(16_000_000_000, 4 << 30)).unwrap().name, "qwen3:4b");
+        assert_eq!(room(16_000_000_000, 2 << 30), room(16_000_000_000, 0), "such a small card holds no useful model");
+        assert!(room(16_000_000_000, 24 << 30) < 16_000_000_000, "the server may not use the card");
+        assert!(choose(&all[3..], room(8_000_000_000, 0)).is_none());
         let twins = [m("qwen3:4b-instruct", 2.5, Some(true)), m("qwen3:4b", 2.5, Some(true))];
-        assert_eq!(choose(&twins, 8_000_000_000).unwrap().name, "qwen3:4b-instruct");
+        assert_eq!(choose(&twins, room(8_000_000_000, 0)).unwrap().name, "qwen3:4b-instruct");
+    }
+
+    #[test]
+    fn says_what_a_graphics_card_does() {
+        let card = |name: &str, memory| crate::sys::Card { name: name.into(), memory, used: 0 };
+        let on = |size: u64, on_card: u64| Loaded { size: size << 30, on_card: on_card << 30, ctx: 8192 };
+        let rtx = card("NVIDIA GeForce RTX 3050", 4_000_000_000);
+        assert!(about_card(&rtx, on(3, 0), true).contains("pacman -S ollama-cuda"));
+        let told = serde_json::json!({"size": 6_895_635_002u64, "size_vram": 5_130_734_796u64, "context_length": 8192});
+        assert!(about_card(&rtx, Loaded::read(&told, 300 << 20), true).contains("not used"), "only the screen is on it");
+        assert!(about_card(&card("AMD card", 8_000_000_000), on(3, 0), true).contains("ollama-rocm"));
+        assert!(!about_card(&rtx, on(3, 0), false).contains("pacman"));
+        assert!(about_card(&rtx, on(4, 3), true).contains("75 % of the model"));
+        assert!(about_card(&rtx, on(4, 4), true).contains("the whole model"));
+        assert!(about_card(&rtx, on(0, 0), true).contains("Ask something"));
+        assert!(about_card(&card("NVIDIA card", 0), on(3, 0), true).contains("driver"));
     }
 
     #[test]

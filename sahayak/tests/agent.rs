@@ -365,6 +365,27 @@ fn a_command_given_to_the_wrong_tool_still_runs() {
 }
 
 #[test]
+fn a_sum_over_more_than_was_asked_for_is_sent_back() {
+    on(async {
+        let files = [("orders.csv", "city,price\nPune,12\nDelhi,140\nPune,655\n")];
+        let sum = |filter: &str| call("table", json!({"path": "orders.csv", "do": "sum", "column": "price", "where": filter}));
+        let request = "How much do the orders from Pune cost? See orders.csv";
+        let script = vec![sum(""), say("They cost 807."), sum("city=Pune"), say("They cost 667.")];
+        let w = World::new(Mode::Ask, 8192, script).await.with(&files);
+        let t = w.agent().turn(request).await.unwrap();
+        assert!(clean(&t) && t.corrected && t.answer.contains("667"), "{} {:?}", t.answer, t.problems);
+
+        let w = World::new(Mode::Ask, 8192, vec![sum(""), say("They cost 807.")]).await.with(&files);
+        let t = w.agent().turn(request).await.unwrap();
+        assert!(!clean(&t), "a wrong sum must not count as checked");
+
+        let share = vec![sum("city=Pune"), sum(""), say("Pune has 667 of 807.")];
+        let w = World::new(Mode::Ask, 8192, share).await.with(&files);
+        assert!(clean(&w.agent().turn("How much of all that was ordered in orders.csv is from Pune?").await.unwrap()));
+    });
+}
+
+#[test]
 fn a_long_task_fits_into_a_small_window_and_keeps_its_goal() {
     on(async {
         let mut script: Vec<Value> = (1..=14).map(|i| run(&format!("echo part{i}; cat {i}.txt"))).collect();

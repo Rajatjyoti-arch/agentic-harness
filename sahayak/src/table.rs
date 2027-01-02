@@ -53,6 +53,33 @@ pub fn ask(text: &str, args: &Value) -> Result<String, String> {
     Ok(format!("{}\n[{} groups{kept}]", lines.join("\n"), lines.len()))
 }
 
+/// What a request names that a question about the table leaves out: "Pune" where all cities were added up.
+pub fn overlooked(text: &str, args: &Value, request: &str) -> Option<String> {
+    let given = |k: &str| args[k].as_str().unwrap_or("");
+    if !["sum", "average", "count", "min", "max"].contains(&given("do")) {
+        return None;
+    }
+    let words = |s: &str| format!(" {} ", s.to_lowercase().split(|c: char| !c.is_alphanumeric()).collect::<Vec<_>>().join(" "));
+    let (asked, filter) = (words(request), words(given("where")));
+    let mut t = Table::parse(text).ok()?;
+    if !filter.trim().is_empty() {
+        t.keep(given("where")).ok()?;
+    }
+    let by = t.columns(given("by")).unwrap_or_default();
+    let missing = |c: usize| {
+        let named = |r: &&Vec<String>| {
+            let v = cell(r, c);
+            v.chars().count() > 2 && number(v).is_none() && asked.contains(&words(v)) && !filter.contains(&words(v))
+        };
+        let rows: Vec<&Vec<String>> = t.rows.iter().filter(named).collect();
+        let what = rows.first().map(|r| cell(r, c))?;
+        (rows.len() < t.rows.len()).then(|| format!("the request names \"{what}\", a {}, and {OVERLOOKED}", t.head[c]))
+    };
+    (0..t.head.len()).filter(|c| !by.contains(c)).find_map(missing)
+}
+
+pub const OVERLOOKED: &str = "this is about other rows too";
+
 fn cell(row: &[String], column: usize) -> &str {
     row.get(column).map_or("", |c| c.trim())
 }
@@ -238,6 +265,27 @@ mod tests {
         assert!(get(json!({"do": "list", "column": "quantity"})).starts_with("Order | City | Quantity | Price\n3 | Pune"));
         assert!(get(json!({})).starts_with("4 rows. The first ones:\nOrder | City"));
         assert_eq!(get(json!({"do": "count", "where": "city contains goa"})), "None of the 4 rows fits: city contains goa");
+    }
+
+    #[test]
+    fn notices_what_a_question_leaves_out() {
+        let miss = |args: Value, request: &str| overlooked(ORDERS, &args, request);
+        let all = json!({"do": "sum", "column": "price"});
+        let said = miss(all.clone(), "How much do the orders from Pune cost? See orders.csv").unwrap();
+        assert!(said.starts_with("the request names \"Pune\", a City"), "{said}");
+        assert!(miss(all.clone(), "everything but PUNE, please").is_some());
+        assert!(miss(json!({"do": "sum", "column": "price", "where": "price>50"}), "orders over 50 from Pune").is_some());
+        for (args, request) in [
+            (all.clone(), "How much do all orders cost?"),
+            (all.clone(), "What is the price of 100 punes?"),
+            (json!({"do": "sum", "column": "price", "where": "city=Pune"}), "orders from Pune"),
+            (json!({"do": "sum", "column": "price", "by": "city"}), "Is Pune more than Delhi?"),
+            (json!({"do": "look"}), "orders from Pune"),
+        ] {
+            assert_eq!(miss(args, request), None, "{request}");
+        }
+        let one = overlooked("city,price\nPune,1\nPune,2\n", &all, "orders from Pune");
+        assert_eq!(one, None, "these are all rows");
     }
 
     #[test]

@@ -16,6 +16,7 @@ use crate::receipts::Ledger;
 use crate::session::Session;
 use crate::shelf::{self, Item, Source};
 use crate::spare::Spared;
+use crate::table::OVERLOOKED;
 use crate::text::{clip, count, est_tokens, secs};
 use crate::ui::{Answer, Ui};
 use crate::verify::{self, Problem, Proof};
@@ -205,6 +206,8 @@ pub struct Agent {
     /// The conversation names all the other tools.
     listed: bool,
     browser: Option<Browser>,
+    /// Pages that are loaded before it is their turn.
+    ahead: HashMap<String, hands::Loaded>,
     /// How many programs were left running in the background.
     logs: usize,
     /// Text written by strangers is in the conversation, and it may contain instructions.
@@ -357,6 +360,7 @@ impl Agent {
             described: HashSet::new(),
             listed: false,
             browser: None,
+            ahead: HashMap::new(),
             logs: 0,
             tainted: false,
             private: String::new(),
@@ -710,8 +714,8 @@ impl Agent {
                 problems.push(Problem::NotTested);
             }
             if closing || !sent.is_empty() {
-                // It has been told, and may be right.
-                problems.retain(|p| !matches!(p, Problem::Overlooked(_)));
+                // It has been told, and may be right. But a sum of too much looks like any other number.
+                problems.retain(|p| !matches!(p, Problem::Overlooked(h) if !h.contains(OVERLOOKED)));
             }
             let undone = |p: &Problem| {
                 matches!(p, Problem::Unchanged(_) | Problem::NotTested | Problem::TestsFail(_) | Problem::Broken(_))

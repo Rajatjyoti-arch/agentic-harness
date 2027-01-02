@@ -145,6 +145,51 @@ pub fn cpu() -> String {
     std::env::var("PROCESSOR_IDENTIFIER").unwrap_or_else(|_| std::env::consts::ARCH.into())
 }
 
+/// A graphics card with memory of its own.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Card {
+    pub name: String,
+    /// In bytes. Zero if its driver doesn't say, which mostly means that there is none.
+    pub memory: u64,
+    /// How much of it is in use, by whatever program.
+    pub used: u64,
+}
+
+/// shortcut: cards of NVIDIA, and on Linux those of AMD. Others, and chips that share the computer's
+/// memory, gain little here; add them when somebody measures more.
+pub fn cards() -> Vec<Card> {
+    let asked = std::process::Command::new("nvidia-smi")
+        .args(["--query-gpu=name,memory.total,memory.used", "--format=csv,noheader,nounits"])
+        .output();
+    let mut cards = asked.map_or_else(|_| Vec::new(), |o| nvidia(&String::from_utf8_lossy(&o.stdout)));
+    for dir in std::fs::read_dir("/sys/bus/pci/devices").into_iter().flatten().flatten().map(|e| e.path()) {
+        let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap_or_default().trim().to_string();
+        if !read("class").starts_with("0x03") {
+            continue;
+        }
+        let bytes = |f: &str| read(f).parse().unwrap_or(0);
+        let (memory, used) = (bytes("mem_info_vram_total"), bytes("mem_info_vram_used"));
+        match read("vendor").as_str() {
+            "0x10de" if cards.is_empty() => cards.push(Card { name: "NVIDIA card".into(), memory: 0, used: 0 }),
+            // Chips inside the processor have a small part of the computer's memory.
+            "0x1002" if memory >= 2_000_000_000 => cards.push(Card { name: "AMD card".into(), memory, used }),
+            _ => {}
+        }
+    }
+    cards
+}
+
+/// Reads "NVIDIA GeForce RTX 3050, 4096, 12", in units of 1024 * 1024 bytes.
+fn nvidia(list: &str) -> Vec<Card> {
+    let card = |l: &str| {
+        let (rest, used) = l.rsplit_once(", ")?;
+        let (name, memory) = rest.rsplit_once(", ")?;
+        let bytes = |mb: &str| mb.trim().parse::<u64>().ok().map(|n| n << 20);
+        Some(Card { name: name.trim().into(), memory: bytes(memory)?, used: bytes(used)? })
+    };
+    list.lines().filter_map(card).collect()
+}
+
 /// "Arch Linux", "Ubuntu 24.04.5 LTS", "windows"
 pub fn system() -> String {
     let text = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
@@ -249,6 +294,15 @@ pub fn enable_colors() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_what_the_nvidia_driver_says() {
+        let list = "NVIDIA GeForce RTX 3050 Laptop GPU, 4096, 3\nNVIDIA A100, 40960, 0\n";
+        let cards = nvidia(list);
+        assert_eq!(cards[0], Card { name: "NVIDIA GeForce RTX 3050 Laptop GPU".into(), memory: 4 << 30, used: 3 << 20 });
+        assert_eq!(cards.len(), 2);
+        assert!(nvidia("NVIDIA-SMI has failed because it couldn't communicate with the NVIDIA driver.\n").is_empty());
+    }
 
     #[test]
     fn reads_the_machine() {

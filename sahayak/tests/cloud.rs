@@ -365,3 +365,43 @@ fn a_name_with_a_slash_stays_on_the_server_that_has_it() {
     assert!(String::from_utf8_lossy(&o.stdout).contains("Hello."), "{}", String::from_utf8_lossy(&o.stderr));
     assert!(seen.lock().unwrap().iter().any(|a| a.body["model"] == "openai/gpt-oss"));
 }
+
+#[test]
+fn pages_of_one_reply_are_loaded_at_the_same_time() {
+    // Each page answers only when the other one has been asked for too, or after a while.
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let site = format!("http://{}", l.local_addr().unwrap());
+    let here = Arc::new((Mutex::new(0), std::sync::Condvar::new()));
+    std::thread::spawn(move || {
+        for mut s in l.incoming().flatten() {
+            let here = here.clone();
+            std::thread::spawn(move || {
+                let Some(asked) = read(&s) else { return };
+                *here.0.lock().unwrap() += 1;
+                here.1.notify_all();
+                let wait = std::time::Duration::from_secs(10);
+                let (_n, late) = here.1.wait_timeout_while(here.0.lock().unwrap(), wait, |n| *n < 2).unwrap();
+                let text = format!("{} came {}", asked.path, if late.timed_out() { "alone" } else { "together" });
+                let _ = write!(s, "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\n\r\n{text}", text.len());
+            });
+        }
+    });
+    let call = |i: usize, page: &str| {
+        let args = json!({"target": format!("{site}/{page}")}).to_string();
+        json!({"index": i, "id": format!("call_{i}"), "type": "function", "function": {"name": "web", "arguments": args}})
+    };
+    let chunk = |delta: Value| format!("data: {}\n\ndata: [DONE]\n\n", json!({"choices": [{"index": 0, "delta": delta}]}));
+    let first = chunk(json!({"role": "assistant", "tool_calls": [call(0, "a"), call(1, "b")]}));
+    let second = chunk(json!({"role": "assistant", "content": "Both came together."}));
+    let (url, seen) = provider(move |n, _| (200, if n == 0 { first.clone() } else { second.clone() }));
+    let place = Place::new(&model(&url, "openai"));
+    let o = place.run(&["-p", &format!("Read {site}/a and {site}/b"), "--mode", "auto"], "");
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let seen = seen.lock().unwrap();
+    let results: Vec<&str> = (seen[1].body["messages"].as_array().unwrap().iter())
+        .filter(|m| m["role"] == "tool")
+        .filter_map(|m| m["content"].as_str())
+        .collect();
+    assert_eq!(results.len(), 2);
+    assert!(results[0].contains("/a came together") && results[1].contains("/b came together"), "{results:?}");
+}

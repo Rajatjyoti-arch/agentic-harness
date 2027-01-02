@@ -488,7 +488,7 @@ impl Ui {
         let shown = self.call.borrow().clone();
         self.seen.set(true);
         if shown != what {
-            let color = |l: &str| match l.trim_start().chars().next() {
+            let color = |l: &str| match l.strip_prefix("  ").and_then(|l| l.chars().next()) {
                 Some('+') => self.paint("38;5;114", l),
                 Some('-') => self.paint("38;5;203", l),
                 _ => l.to_string(),

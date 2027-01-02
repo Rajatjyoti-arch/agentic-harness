@@ -337,9 +337,13 @@ async fn talk(mut agent: Agent, shared: &Rc<Shared>, llm: &Rc<Llm>, ui: &Ui, fir
     } else {
         String::new()
     };
+    let folder = match agent.cwd().strip_prefix(sys::user_home()) {
+        Ok(rest) => Path::new("~").join(rest),
+        Err(_) => agent.cwd().to_path_buf(),
+    };
     ui.hello(&[
         ("model", format!("{}, {} tokens{fast}", llm.ep.model, text::count(llm.ep.ctx))),
-        ("folder", agent.cwd().display().to_string()),
+        ("folder", folder.display().to_string()),
         ("memory", format!("{} free, this program uses {} MB", gb(sys::ram().1), sys::own_peak() / 1_048_576)),
         ("help", "/help, and Ctrl-C to stop a task".into()),
     ]);
@@ -521,6 +525,13 @@ async fn status(shared: &Shared, llm: &Llm, cwd: &Path) -> Result<ExitCode, Stri
         say!("           {s}");
     }
     say!("memory     {} free of {}; sahayak uses {} MB", gb(free), gb(total), sys::own_peak() / 1_048_576);
+    if llm.ep.is_local() {
+        let cards = sys::cards();
+        let loaded = config::ollama_loaded(&llm.ep.url, &llm.ep.model, cards.iter().map(|c| c.used).sum()).await;
+        for card in cards {
+            say!("graphics   {}", config::about_card(&card, loaded, sys::which("pacman").is_some()));
+        }
+    }
     let extra = config::ollama_extra(&llm.ep.url).await;
     if extra > SPARE {
         say!("           Ollama holds {} of old conversations, and may grow to 8 GB. To limit that, run", gb(extra));

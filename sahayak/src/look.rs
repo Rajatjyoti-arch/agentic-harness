@@ -35,13 +35,18 @@ pub fn bar(part: f64) -> String {
     format!("{}{}", paint(OWN, &"▰".repeat(full)), paint("2", &"▱".repeat(10 - full)))
 }
 
+/// How many lines two texts share at the start, and how many at the end.
+pub fn same_ends(a: &[&str], b: &[&str]) -> (usize, usize) {
+    let n = a.len().min(b.len());
+    let start = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let end = a.iter().rev().zip(b.iter().rev()).take(n - start).take_while(|(x, y)| x == y).count();
+    (start, end)
+}
+
 /// The lines that differ between two versions of a file, or the first of them.
 pub fn change(old: &str, new: &str, columns: usize) -> String {
     let (a, b): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
-    let same = |n: usize, f: &dyn Fn(usize) -> bool| (0..n).take_while(|i| f(*i)).count();
-    let n = a.len().min(b.len());
-    let start = same(n, &|i| a[i] == b[i]);
-    let end = same(n - start, &|i| a[a.len() - 1 - i] == b[b.len() - 1 - i]);
+    let (start, end) = same_ends(&a, &b);
     let some = |color: &str, sign: char, lines: &[&str]| {
         let line = |l: &&str| {
             // The indentation may be all that changed.
