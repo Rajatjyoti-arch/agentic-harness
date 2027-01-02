@@ -140,8 +140,15 @@ sahayak status                   # model, speed, memory, sandbox, browser, MCP s
 ```
 
 While talking: `/undo` takes back the last change to files, `/mode auto` changes how much it may do,
-`/model NAME` changes the model, `/new` starts over, Ctrl-C stops a task. Start a message with "remember" to have something noted for
+`/model NAME` changes the model, `/compact` shortens a long conversation, `/new` starts over, Ctrl-C stops a task. Start a message with "remember" to have something noted for
 all later conversations. A file `AGENTS.md` in a folder is read when you start there.
+
+On Linux you can go on typing while it works. It hears what you end with Enter before its next step, such as
+"and leave the tests alone". Commands such as `/undo` wait until it is done.
+
+If your model can see, Sahayak can show it pictures: `What is wrong in shot.png?` It takes PNG, JPEG, GIF and
+WebP up to 3.7 MB. What a model saw can't be checked against a program's output, so the line under the answer
+says "not fully checked".
 
 ### How much it may do
 
@@ -190,7 +197,7 @@ words went wrong. The microphone needs `parec` (package `libpulse`) or `arecord`
 
 `sahayak phone` lets you talk to it from the Telegram app, in the folder where you start it. The first time it
 tells you how to make a bot of your own, which takes a minute, and gives you a link to open on the phone. After
-that it listens to you and to nobody else. You write or send a voice message, see the steps, and get a
+that it listens to you and to nobody else. You write, or send a voice message or a photo, see the steps, and get a
 question with buttons before anything that the mode asks about. `/stop`, `/undo`, `/new` and `/mode` work there too.
 
 The computer has to be on, and `sahayak phone` running. What you and it write goes through Telegram, which can
@@ -343,8 +350,8 @@ it also writes down what the harness asks the model and what comes back.
   pieces, or link a big model.
 - **Nobody has measured it with big models yet.** An [early comparison](compare/README.md#an-early-comparison)
   with a small local model says nothing about them.
-- No Word or Excel files, no images, no window of its own (see [T3 Code](#in-t3-code-and-other-programs)),
-  no chat apps. macOS is not supported.
+- No Word or Excel files, no making of pictures, no window of its own (see
+  [T3 Code](#in-t3-code-and-other-programs)), no chat app but Telegram. macOS is not supported.
 - Windows is next. All tests pass there, but nobody has worked with it yet, and it has no sandbox, so
   `auto` asks before every change.
 

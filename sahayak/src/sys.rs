@@ -291,9 +291,53 @@ pub fn enable_colors() {
     }
 }
 
+/// The lines that wait in a terminal. What has no Enter yet stays there.
+#[cfg(unix)]
+pub fn typed_lines(tty: &std::path::Path) -> Vec<String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut out = vec![];
+    let Ok(mut f) = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY).open(tty) else {
+        return out;
+    };
+    let mut line = [0; 4096]; // the longest that a terminal takes
+    while let Ok(n @ 1..) = f.read(&mut line) {
+        out.push(String::from_utf8_lossy(&line[..n]).trim().to_string());
+    }
+    out.retain(|l| !l.is_empty());
+    out
+}
+
+#[cfg(not(unix))]
+pub fn typed_lines(_: &std::path::Path) -> Vec<String> {
+    vec![]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_whole_lines_are_taken_from_a_terminal() {
+        use std::io::Write;
+        use std::os::fd::FromRawFd;
+        let (mut master, mut slave, mut name) = (0, 0, [0u8; 64]);
+        // SAFETY: the buffer is larger than any name of a terminal, and both files are ours.
+        let mut person = unsafe {
+            assert_eq!(libc::openpty(&mut master, &mut slave, name.as_mut_ptr().cast(), std::ptr::null(), std::ptr::null()), 0);
+            std::fs::File::from_raw_fd(master)
+        };
+        let name = String::from_utf8_lossy(&name).trim_end_matches('\0').to_string();
+        let mut typed = |s: &str| {
+            person.write_all(s.as_bytes()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            typed_lines(std::path::Path::new(&name))
+        };
+        assert_eq!(typed("also test it\nand th"), ["also test it"]);
+        assert_eq!(typed("en stop\n"), ["and then stop"]);
+        assert!(typed("").is_empty());
+    }
 
     #[test]
     fn reads_what_the_nvidia_driver_says() {

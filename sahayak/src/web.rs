@@ -432,31 +432,10 @@ fn absolute(base: &str, href: &str) -> Option<String> {
     // Search pages wrap results in a redirect; show where it really goes.
     let real = u.query_pairs().find_map(|(k, v)| match &*k {
         "uddg" => Some(v.into_owned()),
-        "u" if base.contains("bing.com") => from_base64(v.strip_prefix("a1")?),
+        "u" if base.contains("bing.com") => String::from_utf8(crate::text::from_base64(v.strip_prefix("a1")?)).ok(),
         _ => None,
     });
     Some(real.filter(|r| r.starts_with("http")).unwrap_or_else(|| u.to_string()))
-}
-
-fn from_base64(s: &str) -> Option<String> {
-    let (mut out, mut bits, mut n) = (Vec::new(), 0u32, 0);
-    for b in s.bytes() {
-        let v = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'-' | b'+' => 62,
-            b'_' | b'/' => 63,
-            _ => break,
-        };
-        bits = bits << 6 | u32::from(v);
-        n += 6;
-        if n >= 8 {
-            n -= 8;
-            out.push((bits >> n) as u8);
-        }
-    }
-    String::from_utf8(out).ok()
 }
 
 #[cfg(test)]

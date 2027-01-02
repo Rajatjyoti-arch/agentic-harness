@@ -100,18 +100,18 @@ mod tests {
         let home = std::env::temp_dir().join(format!("sahayak-ses-{}", crate::sys::new_id()));
         let (a, b) = (Path::new("/a"), Path::new("/b"));
         let first = Session::start(&home, a, false).unwrap();
-        first.save(&Msg::User { text: "hi".into(), skip: 0 });
+        first.save(&Msg::User { text: "hi".into(), skip: 0, pictures: vec![] });
         first.cut();
-        first.save(&Msg::User { text: "hello".into(), skip: 0 });
+        first.save(&Msg::User { text: "hello".into(), skip: 0, pictures: vec![] });
         let _empty = Session::start(&home, a, false).unwrap();
         let other = Session::start(&home, b, false).unwrap();
-        other.save(&Msg::User { text: "yo".into(), skip: 0 });
+        other.save(&Msg::User { text: "yo".into(), skip: 0, pictures: vec![] });
         let got = Session::last(&home, a).unwrap();
         assert_eq!(got.dir, first.dir, "skips the empty one and the other folder");
-        assert_eq!(got.load(), vec![Msg::User { text: "hello".into(), skip: 0 }]);
+        assert_eq!(got.load(), vec![Msg::User { text: "hello".into(), skip: 0, pictures: vec![] }]);
         assert!(Session::last(&home, Path::new("/c")).is_none());
         for _ in 0..KEEP + 5 {
-            Session::start(&home, a, true).unwrap().save(&Msg::User { text: "cron".into(), skip: 0 });
+            Session::start(&home, a, true).unwrap().save(&Msg::User { text: "cron".into(), skip: 0, pictures: vec![] });
         }
         assert!(first.dir.exists() && other.dir.exists(), "scripts don't push out what a person said");
         assert_eq!(list(&home).len(), KEEP + 2);

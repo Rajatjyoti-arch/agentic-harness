@@ -166,6 +166,7 @@ struct Without {
     tools: bool,
     think: bool,
     extras: bool,
+    pictures: bool,
 }
 
 /// What a model does when it is told not to think first.
@@ -209,7 +210,7 @@ pub struct Llm {
     pub ep: Endpoint,
     http: reqwest::Client,
     without: Mutex<Without>,
-    thoughts: tokio::sync::OnceCell<Thoughts>,
+    thoughts: tokio::sync::OnceCell<(Thoughts, bool)>,
 }
 
 const RETRIES: u32 = 3;
@@ -298,6 +299,10 @@ impl Llm {
     }
 
     fn body(&self, ask: &Ask<'_>, part: &Part<'_>, without: Without) -> Value {
+        if without.pictures {
+            let msgs: Vec<Msg> = ask.msgs.iter().map(Msg::blind).collect();
+            return self.body(&Ask { msgs: &msgs, ..*ask }, part, Without { pictures: false, ..without });
+        }
         let effort = self.ep.effort.as_deref();
         match self.ep.api {
             Api::Anthropic => return cloud::to_anthropic(&self.ep.model, effort, ask, !without.think),
@@ -309,7 +314,8 @@ impl Llm {
             .msgs
             .iter()
             .map(|m| match self.ep.api {
-                _ if plain => m.to_plain(),
+                // In this format a server that isn't Ollama wouldn't find the pictures.
+                _ if plain && (m.pictures().is_empty() || self.ep.api == Api::Ollama) => m.to_plain(),
                 Api::Ollama => m.to_ollama(),
                 _ => cloud::to_chat(m, &self.ep.model, &self.ep.url),
             })
@@ -542,6 +548,10 @@ impl Llm {
         if is_bad_call(&low) {
             return Fail::Final(LlmError::BadCall(why));
         }
+        let about_pictures = ["image", "vision", "multimodal"].iter().any(|w| low.contains(w));
+        if about_pictures && !without.pictures && ask.msgs.iter().any(|m| !m.pictures().is_empty()) {
+            return Fail::Unsupported(|w| w.pictures = true);
+        }
         if status == 400 || status == 422 || status == 501 {
             if !without.tools && !ask.tools.is_empty() && low.contains("support tools") {
                 return Fail::Unsupported(|w| w.tools = true);
@@ -576,8 +586,18 @@ impl Llm {
     /// Some models always reason first, whatever they are told. Ollama's `qwen3:4b` is one. The
     /// reasoning then has to be asked for, or it comes back mixed into the answer.
     pub async fn thoughts(&self) -> Thoughts {
+        self.about().await.0
+    }
+
+    /// Whether it can see pictures. Most servers only say so when they get one.
+    pub async fn sees(&self) -> bool {
+        self.about().await.1 && !self.without.lock().unwrap_or_else(|e| e.into_inner()).pictures
+    }
+
+    /// Both, as Ollama tells them.
+    async fn about(&self) -> (Thoughts, bool) {
         if self.ep.api != Api::Ollama {
-            return Thoughts::None;
+            return (Thoughts::None, true);
         }
         let look = || async {
             let url = format!("{}/api/show", self.ep.url.trim_end_matches('/'));
@@ -588,14 +608,16 @@ impl Llm {
             let template = v["template"].as_str().unwrap_or("");
             // Whether its replies start inside a thought and may go on after a given one.
             let open = template.contains("<think>\n{{") && template.contains("{{ .Thinking }}</think>");
-            Ok::<_, reqwest::Error>(match (always, open) {
+            let sees = v["capabilities"].as_array().is_none_or(|c| c.contains(&json!("vision")));
+            let thoughts = match (always, open) {
                 (false, _) => Thoughts::None,
                 (true, true) => Thoughts::Short,
                 (true, false) => Thoughts::Long,
-            })
+            };
+            Ok::<_, reqwest::Error>((thoughts, sees))
         };
         // Asked again next time if the server didn't answer.
-        self.thoughts.get_or_try_init(look).await.copied().unwrap_or(Thoughts::None)
+        self.thoughts.get_or_try_init(look).await.copied().unwrap_or((Thoughts::None, true))
     }
 
     /// Asks Ollama to load the model and the fixed prompt now, so the first question is quick.
@@ -958,7 +980,7 @@ mod tests {
         };
         let llm =
             Llm::new(Endpoint { url, model: "m".into(), api: Api::Ollama, key_env: None, ctx: 8192, parallel: 1, effort: None });
-        let msgs = [Msg::User { text: "How many?".into(), skip: 0 }];
+        let msgs = [Msg::User { text: "How many?".into(), skip: 0, pictures: vec![] }];
         let ask =
             Ask { msgs: &msgs, tools: &[], names: &[], think: false, max_tokens: 900, temperature: 0.2, enough: &|_| false };
         let cancel = Cancel::default();

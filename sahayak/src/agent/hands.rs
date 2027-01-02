@@ -229,6 +229,12 @@ impl Agent {
             }
             self.push(Msg::Tool { id: c.id, name: c.name, text, receipt });
         }
+        // Not every format has room for them in a result.
+        let pictures = self.pictures.take();
+        if !pictures.is_empty() {
+            let text = "[automatic] What you have just opened:".to_string();
+            self.push(Msg::User { skip: text.len(), text, pictures });
+        }
         // Running them for the first time changes nothing.
         let new = &run.proofs[done..];
         let changed = new.iter().any(|p| p.ok && !p.looks && !p.test) && new.iter().any(|p| p.test && !p.ok);
@@ -727,6 +733,13 @@ impl Agent {
             let lang = self.shared.cfg.borrow().language().to_string();
             let said = crate::voice::hear(&self.ui, &self.shared.home, &path, &lang).await?;
             return Ok(format!("(written down by a speech model for {lang}, so names and numbers can be wrong)\n{said}"));
+        }
+        if crate::picture::is_picture(&path) && path.is_file() {
+            if !self.llm.sees().await {
+                return Err(format!("{} can't see pictures. Use a command on it, such as file or tesseract.", self.llm.ep.model));
+            }
+            self.attach(&std::fs::read(&path).map_err(|e| format!("can't read {}: {e}", path.display()))?)?;
+            return Ok("(The picture follows after the results.)".into());
         }
         files::read_text(&path)
     }

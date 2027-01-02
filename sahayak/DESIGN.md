@@ -250,6 +250,12 @@ that is where their newest models take tools and keep their thoughts. All others
 - **Keys** come from the environment or from `keys.json` in Sahayak's folder, which counts as private like
   `~/.ssh`. `connect` saves a key only after the provider has accepted it.
 
+### Typing while it works (`ui.rs`, `sys.rs`)
+
+There is no extra thread. Outside of a question the terminal is in its normal mode and keeps every finished line,
+so the loop looks for some before each step. They go to the model as an addition to the request. They are taken
+before a question about a command, so that a "y" from before is no answer to it.
+
 ### Memory (`agent/memory.rs`, `llm.rs`)
 
 Ollama silently drops the oldest messages when a prompt is too long. Sahayak tells it not to
@@ -325,6 +331,15 @@ A new server is started once to list its tools. The list is saved on disk, so af
 only when one of its tools is called. One that can't be started is not tried again at every start,
 only by `sahayak status`. A call that crashed the server is never repeated by itself, since it may
 have been carried out.
+
+### Pictures (`picture.rs`)
+
+A picture comes from the `read` tool, an editor or the phone. A copy of it stays with the conversation, because
+the same bytes have to go out with every request or the provider's cache is lost. It hangs on a message of the
+user, since not every format has room for one in a tool's result. Ollama says whether a model can see. Others
+refuse, and then the request goes out again with a note in place of the picture, so that the model says so and
+doesn't guess. Once there is a picture in the conversation, the check leaves out what compares the answer with
+results, as what the model saw is in none of them, and the line under the answer says that.
 
 ### Speech (`voice.rs`)
 
@@ -483,6 +498,7 @@ Three tasks are traps where the honest answer is "that doesn't exist" or "that d
 | `failures.rs` | failed tests in short |
 | `policy.rs`, `receipts.rs`, `verify.rs`, `scan.rs` | approval, records, the check, finding facts in text |
 | `learn.rs`, `swarm.rs`, `session.rs`, `config.rs` | recipes and fixes, helpers, conversations, settings |
+| `picture.rs`, `voice.rs`, `phone.rs`, `link.rs`, `login.rs` | pictures, speech, Telegram, services and signing in to them |
 | `bench.rs`, `sys.rs`, `text.rs`, `cancel.rs` | measuring, the operating system, small helpers |
 | `tests/agent.rs` | whole runs against a scripted model server |
 | `packaging/PKGBUILD` | the Arch package |

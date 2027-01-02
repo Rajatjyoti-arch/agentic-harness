@@ -10,7 +10,7 @@ pub(super) fn tokens(m: &Msg) -> usize {
         Msg::Assistant { calls, .. } => calls.iter().map(|c| est_tokens(&c.args.to_string()) + 20).sum(),
         _ => 0,
     };
-    est_tokens(m.text()) + extra + 6
+    est_tokens(m.text()) + m.pictures().len() * crate::picture::TOKENS + extra + 6
 }
 
 /// The call the model meant, whether or not it went through `use_tool`.
@@ -37,7 +37,7 @@ impl Agent {
             if let Some(request) = m.request() {
                 self.hear(request);
             }
-            if let Msg::User { text, skip } = m {
+            if let Msg::User { text, skip, .. } = m {
                 let told = text.get(..*skip).unwrap_or("");
                 self.described.extend(self.names.iter().filter(|n| told.contains(&format!("\n- {n}: "))).cloned());
                 self.listed |= told.contains(LISTED);
@@ -119,11 +119,30 @@ impl Agent {
         ((sum + self.fixed) as f64 * self.scale) as usize
     }
 
+    /// A request with what the user has added while the model worked on it.
+    fn request(&self, now: usize) -> String {
+        let added = self.msgs[now..].iter().filter_map(|m| m.text().strip_prefix(ADDED));
+        self.msgs[now].request().into_iter().chain(added).collect::<Vec<_>>().join("\n")
+    }
+
+    /// Shortens the conversation now, whether or not it has to be.
+    pub async fn make_room(&mut self) -> Result<String, LlmError> {
+        let before = self.size();
+        let mut t = Turn::default();
+        if self.local() {
+            self.compact(0);
+        } else {
+            self.hand_over(&mut t).await?;
+        }
+        let cost = if t.stats.cost > 0.0 { format!(" This cost ${:.4}.", t.stats.cost) } else { String::new() };
+        Ok(format!("The model now reads {} tokens instead of {}.{cost}", count(self.size()), count(before)))
+    }
+
     /// The model writes down what it needs to go on, and then starts with an empty window and that. Big
     /// models do this well, and a long task depends on it: why something was decided is in no receipt.
     pub(super) async fn hand_over(&mut self, t: &mut Turn) -> Result<(), LlmError> {
         let Some(now) = self.msgs.iter().rposition(|m| m.request().is_some()) else { return Ok(()) };
-        self.ui.quiet("the window is nearly full, so writing down what matters");
+        let open = !matches!(self.msgs.last(), Some(Msg::Assistant { calls, .. }) if calls.is_empty());
         self.msgs.push(Msg::automatic(HANDOVER.into()));
         let ask = Ask {
             msgs: &self.msgs,
@@ -154,7 +173,7 @@ impl Agent {
             _ => None,
         });
         self.facts = head(&shown.chain([self.facts.as_str()]).collect::<Vec<_>>().join("\n"), FACTS).to_string();
-        let request = self.msgs[now].request().unwrap_or("").to_string();
+        let request = self.request(now);
         let asked: Vec<String> =
             self.msgs[..now].iter().filter_map(Msg::request).map(|q| format!("- {}", one_line(q, 1000))).collect();
         let mut text = self.opening();
@@ -163,17 +182,19 @@ impl Agent {
             text.push_str(&format!("What the user asked for earlier:\n{}\n", asked[last..].join("\n")));
         }
         text.push_str(&format!(
-            "The conversation got too long, so it starts again here. You wrote this down for yourself:\n{}\n{}\nGo on from there. The request was:\n",
+            "The conversation got too long, so it starts again here. You wrote this down for yourself:\n{}\n{}\n{}\n",
             r.text.trim(),
-            if self.plan.is_empty() { String::new() } else { format!("\nYour plan:\n{}\n", self.plan) }
+            if self.plan.is_empty() { String::new() } else { format!("\nYour plan:\n{}\n", self.plan) },
+            if open { "Go on from there. The request was:" } else { "You have already answered the last request, which was:" }
         ));
+        let pictures = self.msgs[now].pictures().to_vec();
         self.msgs.truncate(1);
         self.described.clear();
         self.listed = false;
         (self.known, self.scale) = (0, 1.0);
         self.session.cut();
         let skip = text.len();
-        self.push(Msg::User { text: text + &request, skip });
+        self.push(Msg::User { text: text + &request, skip, pictures });
         Ok(())
     }
 
@@ -185,13 +206,17 @@ impl Agent {
         let Some(now) = self.msgs.iter().rposition(|m| m.request().is_some()) else { return };
         for r in replaced(&self.msgs[now + 1..], &self.cwd).into_iter().rev() {
             self.known = self.known.min(now + 1 + r.start);
-            self.msgs.drain(now + 1 + r.start..now + 1 + r.end);
+            let gone = now + 1 + r.start..now + 1 + r.end;
+            let added: Vec<Msg> = self.msgs[gone.clone()].iter().filter(|m| m.text().starts_with(ADDED)).cloned().collect();
+            self.msgs.splice(gone, added);
         }
         if self.size() <= room * 3 / 2 {
             return;
         }
-        let request = self.msgs[now].request().unwrap_or("").to_string();
+        let request = self.request(now);
+        let pictures = self.msgs[now].pictures().to_vec();
         let mut steps = self.msgs.split_off(now + 1);
+        steps.retain(|m| !m.text().starts_with(ADDED));
         self.known = 0;
         let (mut asked, mut answer, mut receipt) = ("", "", String::new());
         for m in &self.msgs[1..] {
@@ -225,7 +250,7 @@ impl Agent {
             text.push_str(&extra);
             text.push('\n');
             let skip = text.len();
-            self.msgs.push(Msg::User { text: text + &request, skip });
+            self.msgs.push(Msg::User { text: text + &request, skip, pictures: pictures.clone() });
             let left: usize = steps.iter().map(tokens).sum();
             // The newest step always stays.
             let next = (1..steps.len()).find(|i| matches!(steps[*i], Msg::Assistant { .. }));
@@ -246,6 +271,8 @@ impl Agent {
         self.msgs.extend(steps);
     }
 }
+
+pub(super) const ADDED: &str = "[automatic] While you work on this, the user adds: ";
 
 const HANDOVER: &str = "[automatic] The conversation has become too long and will be cut here. Don't call a tool. \
 Write down what you need to go on without it: what the user wants, in their words, with every condition they named; \

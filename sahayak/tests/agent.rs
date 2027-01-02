@@ -1495,7 +1495,7 @@ fn a_conversation_goes_on_after_a_crash() {
         w.agent().turn("run echo first-1").await.unwrap();
         // The program died after the model had asked for something.
         let s = Session::last(&w.home, &w.dir).unwrap();
-        s.save(&Msg::User { text: "and now list".into(), skip: 0 });
+        s.save(&Msg::User { text: "and now list".into(), skip: 0, pictures: vec![] });
         s.save(&Msg::Assistant {
             echo: serde_json::Value::Null,
             text: String::new(),

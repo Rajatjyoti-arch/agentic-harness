@@ -56,6 +56,8 @@ pub struct Ui {
     markdown: Rc<RefCell<(Markdown, Wrap)>>,
     /// The user has seen the change that runs, because it needed a yes.
     seen: Rc<Cell<bool>>,
+    /// Lines that were typed while it worked, and not used yet.
+    early: Rc<RefCell<Vec<String>>>,
     pretty: bool,
 }
 
@@ -114,6 +116,7 @@ impl Ui {
             pretty: color && std::io::stdout().is_terminal(),
             markdown: Rc::default(),
             seen: Rc::default(),
+            early: Rc::default(),
             tag: String::new(),
             open: Rc::new(Cell::new(Open::No)),
             keyboard,
@@ -436,6 +439,30 @@ impl Ui {
         }
     }
 
+    /// What the person has typed while it worked. The terminal keeps every line until somebody reads it.
+    // shortcut: what is typed shows up in the middle of the output. A line of its own at the bottom once
+    // that bothers people, which means drawing the whole screen.
+    /// A command such as /undo waits for the end of the task, and everything behind it too.
+    pub fn typed(&self) -> Vec<String> {
+        self.look_for_lines();
+        let mut early = self.early.borrow_mut();
+        let n = early.iter().position(|l| l.starts_with('/')).unwrap_or(early.len());
+        early.drain(..n).collect()
+    }
+
+    /// What has to wait, one line at a time.
+    pub fn waiting(&self) -> Option<String> {
+        self.look_for_lines();
+        let mut early = self.early.borrow_mut();
+        (!early.is_empty()).then(|| early.remove(0))
+    }
+
+    fn look_for_lines(&self) {
+        if self.has_keyboard() {
+            self.early.borrow_mut().extend(crate::sys::typed_lines(Path::new("/dev/tty")));
+        }
+    }
+
     /// One line from the person or, in a script, from what is piped in.
     pub async fn word(&self, prompt: &str) -> Option<String> {
         let said = match self.has_keyboard() {
@@ -494,6 +521,8 @@ impl Ui {
         if !self.has_person() {
             return Answer::No("nobody is here to approve this".into());
         }
+        // A line that was typed before the question is no answer to it.
+        self.look_for_lines();
         // The line above may have cut something off, or there is none.
         let shown = self.call.borrow().clone();
         self.seen.set(true);

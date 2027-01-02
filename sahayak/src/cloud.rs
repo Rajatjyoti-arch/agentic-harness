@@ -3,6 +3,7 @@
 
 use crate::llm::{Api, Ask, Endpoint, Piece, Reply};
 use crate::msg::{Call, Msg};
+use crate::picture::load;
 use crate::{repair, sys, web};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -300,7 +301,11 @@ pub fn to_anthropic(model: &str, effort: Option<&str>, ask: &Ask<'_>, think: boo
     for m in ask.msgs {
         match m {
             Msg::System { text } => system.push(json!({"type": "text", "text": text, "cache_control": cached})),
-            Msg::User { text: t, .. } => add("user", vec![text(t)]),
+            Msg::User { text: t, pictures, .. } => {
+                let source = |(kind, data)| json!({"type": "base64", "media_type": kind, "data": data});
+                let seen = pictures.iter().filter_map(|p| load(p)).map(|p| json!({"type": "image", "source": source(p)}));
+                add("user", [text(t)].into_iter().chain(seen).collect());
+            }
             Msg::Tool { id, text, .. } => {
                 let text = if text.is_empty() { "(nothing)" } else { text };
                 add("user", vec![json!({"type": "tool_result", "tool_use_id": plain(id), "content": text})]);
@@ -347,7 +352,12 @@ pub fn to_responses(model: &str, effort: Option<&str>, ask: &Ask<'_>, think: boo
     for m in ask.msgs {
         match m {
             Msg::System { text } => system.push_str(text),
-            Msg::User { text, .. } => input.push(json!({"role": "user", "content": text})),
+            Msg::User { text, pictures, .. } => {
+                let url = |(kind, data)| json!({"type": "input_image", "image_url": format!("data:{kind};base64,{data}")});
+                let seen = pictures.iter().filter_map(|p| load(p)).map(url);
+                let all: Vec<Value> = [json!({"type": "input_text", "text": text})].into_iter().chain(seen).collect();
+                input.push(json!({"role": "user", "content": if all.len() > 1 { all.into() } else { json!(text) }}));
+            }
             Msg::Tool { id, text, .. } => input.push(json!({"type": "function_call_output", "call_id": id, "output": text})),
             Msg::Assistant { text, calls, .. } => match echo(m, model) {
                 Some(Value::Array(items)) if !items.is_empty() => input.extend(items.iter().cloned()),
@@ -551,6 +561,22 @@ impl Extras {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pictures_in_the_formats_of_anthropic_and_openai() {
+        let dir = std::env::temp_dir().join(format!("sahayak-cloud-pic-{}", sys::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pictures = vec![crate::picture::keep(b"\x89PNG\r\n\x1a\n", &dir).unwrap()];
+        let msgs = [Msg::User { text: "Look".into(), skip: 0, pictures }];
+        let ask = Ask { msgs: &msgs, tools: &[], names: &[], think: false, max_tokens: 9, temperature: 0.0, enough: &|_| false };
+        let data = "iVBORw0KGgo=";
+        let given = &to_anthropic("m", None, &ask, false)["messages"][0]["content"][1];
+        assert_eq!(given, &json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}}));
+        let given = &to_responses("m", None, &ask, false)["input"][0]["content"][1];
+        assert_eq!(given, &json!({"type": "input_image", "image_url": format!("data:image/png;base64,{data}")}));
+        assert_eq!(msgs[0].to_ollama()["images"], json!([data]));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     fn said(echo: Value) -> Msg {
         let call = Call { id: "c1".into(), name: "read".into(), args: json!({"path": "a"}) };

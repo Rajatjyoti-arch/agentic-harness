@@ -64,7 +64,7 @@ pub fn core_tools() -> Vec<ToolDef> {
         tool("run", &format!("Run a {} command", exec::Shell::here().name()), json!({"command": s()}), &["command"]),
         tool(
             "read",
-            "Read a text file, or a saved result such as r3",
+            "Read a text file, a picture, or a saved result such as r3",
             json!({"path": s(), "start": {"type": "integer", "description": "first line"}, "text": {"type": "string", "description": "only lines with this"}}),
             &["path"],
         ),
@@ -208,6 +208,8 @@ pub struct Agent {
     browser: Option<Browser>,
     /// Pages that are loaded before it is their turn.
     ahead: HashMap<String, hands::Loaded>,
+    /// Those that the model gets with the next message.
+    pictures: RefCell<Vec<PathBuf>>,
     /// How many programs were left running in the background.
     logs: usize,
     /// Text written by strangers is in the conversation, and it may contain instructions.
@@ -248,6 +250,8 @@ pub struct Turn {
     pub receipts: Vec<u32>,
     pub replayed: bool,
     pub corrected: bool,
+    /// It had a picture to look at.
+    pub saw: bool,
     /// Something was left undone because it needed a yes and nobody was there.
     pub unapproved: bool,
     /// Files were changed, and that can be undone.
@@ -361,6 +365,7 @@ impl Agent {
             listed: false,
             browser: None,
             ahead: HashMap::new(),
+            pictures: RefCell::default(),
             logs: 0,
             tainted: false,
             private: String::new(),
@@ -477,6 +482,12 @@ impl Agent {
         self.llm.ep.is_local()
     }
 
+    /// Shows a picture to the model, together with what it gets next.
+    pub fn attach(&self, data: &[u8]) -> Result<(), String> {
+        self.pictures.borrow_mut().push(crate::picture::keep(data, &self.session.dir)?);
+        Ok(())
+    }
+
     fn push(&mut self, m: Msg) {
         self.session.save(&m);
         self.keep_private(&m);
@@ -541,7 +552,7 @@ impl Agent {
         }
         let skip = text.len();
         text.push_str(&self.shorten(request));
-        self.push(Msg::User { text, skip });
+        self.push(Msg::User { text, skip, pictures: self.pictures.take() });
 
         let mut run = Run { background, tests, ..Run::default() };
         let (mut t, steps) = (Turn::default(), self.undo.steps());
@@ -609,8 +620,16 @@ impl Agent {
         let (mut closing, mut nudged, mut cut, mut unreadable, mut again) = (false, false, 0, 0, 0);
         // The answers that were sent back, their problems, and how much had been changed and done by then.
         let mut sent: Vec<(String, Vec<Problem>, usize, usize)> = vec![];
-        let (request, cwd) = (self.last_request.clone(), self.cwd.clone());
+        let (mut request, cwd) = (self.last_request.clone(), self.cwd.clone());
         loop {
+            for said in if self.helper { vec![] } else { self.ui.typed() } {
+                self.ui.quiet(&format!("heard: {said}"));
+                self.hear(&said);
+                for all in [&mut request, &mut run.background] {
+                    all.push_str(&format!("\n{said}"));
+                }
+                self.push(Msg::automatic(format!("{}{said}", memory::ADDED)));
+            }
             t.stats.add(&std::mem::take(&mut self.spent));
             let mut dear = !closing && t.stats.worth() > most;
             if dear && self.ui.has_person() && !self.helper {
@@ -708,6 +727,11 @@ impl Agent {
                 continue;
             }
             let mut problems = verify::check(&request, &r.text, &run.proofs, &run.background);
+            // What it has seen in a picture is in no result, and it needs no tool to look.
+            t.saw = self.msgs.iter().any(|m| !m.pictures().is_empty());
+            if t.saw {
+                problems.retain(|p| !matches!(p, Problem::Unsupported(_) | Problem::NothingRan | Problem::Refused));
+            }
             problems.extend(run.broken(&request));
             // The check itself doesn't know which command was meant if it never ran.
             if problems.is_empty() && run.tests.is_some() && verify::untested(&run.proofs, false) {
@@ -801,6 +825,7 @@ impl Agent {
             if self.local() {
                 self.compact(room * 2 / 5);
             } else {
+                self.ui.quiet("the window is nearly full, so writing down what matters");
                 self.hand_over(t).await?;
             }
         }
@@ -844,7 +869,9 @@ impl Agent {
     /// The line under an answer: how it was checked and what it cost.
     pub fn summary(&self, t: &Turn) -> String {
         let mut parts = Vec::new();
-        if t.problems.is_empty() && !t.receipts.is_empty() {
+        if t.saw {
+            parts.push("not fully checked, because it looked at a picture".into());
+        } else if t.problems.is_empty() && !t.receipts.is_empty() {
             let r: Vec<String> = t.receipts.iter().map(|n| format!("r{n}")).collect();
             parts.push(format!(
                 "checked against {}",

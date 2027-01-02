@@ -9,7 +9,7 @@ use crate::llm::Llm;
 use crate::msg::Msg;
 use crate::policy::Mode;
 use crate::session::{self, Session};
-use crate::text::{head, one_line};
+use crate::text::{from_base64, head, one_line};
 use crate::ui::{Answer, Ui, out};
 use crate::{exec, web};
 use serde_json::{Value, json};
@@ -249,7 +249,7 @@ impl Server {
         let reply = match method {
             "initialize" => Ok(json!({
                 "protocolVersion": 1,
-                "agentCapabilities": {"loadSession": true, "mcpCapabilities": {"http": true}},
+                "agentCapabilities": {"loadSession": true, "promptCapabilities": {"image": true}, "mcpCapabilities": {"http": true}},
                 "agentInfo": {"name": "sahayak", "title": "Sahayak", "version": env!("CARGO_PKG_VERSION")},
                 "authMethods": [],
             })),
@@ -361,6 +361,7 @@ impl Server {
             "available_commands_update",
             json!({"availableCommands": [
                 command("undo", "Take back the last change to files", None),
+                command("compact", "Shorten what the model has to read of this conversation", None),
                 command("remember", "Note something for all later conversations", Some("what to remember")),
             ]}),
         );
@@ -373,7 +374,8 @@ impl Talk {
     /// `stops` is how often it had been told to stop when this request came.
     async fn prompt(&self, blocks: &Value, stops: usize) -> Reply {
         let cancelled = || Ok(json!({"stopReason": "cancelled"}));
-        let request = written(blocks).ok_or((BAD_PARAMS, "only text and links to files can be read".to_string()))?;
+        let (request, pictures) =
+            written(blocks).ok_or((BAD_PARAMS, "only text, pictures and links to files can be read".to_string()))?;
         let mut agent = self.agent.lock().await;
         if self.stops.get() != stops {
             return cancelled();
@@ -386,7 +388,19 @@ impl Talk {
             self.app.say(&done.map_err(|e| (FAILED, e))?);
             return Ok(json!({"stopReason": "end_turn"}));
         }
-        let turn = agent.turn(&request).await;
+        if request == "/compact" {
+            let done = agent.make_room().await.map_err(|e| (FAILED, e.to_string()))?;
+            self.app.say(&done);
+            return Ok(json!({"stopReason": "end_turn"}));
+        }
+        if !pictures.is_empty() && !agent.llm.sees().await {
+            return Err((FAILED, format!("{} can't see pictures", agent.llm.ep.model)));
+        }
+        for p in &pictures {
+            agent.attach(p).map_err(|e| (FAILED, e))?;
+        }
+        let request = if request.is_empty() { "What is in this picture?" } else { &request };
+        let turn = agent.turn(request).await;
         if self.stops.get() != stops || self.shared.cancel.is_set() {
             return cancelled();
         }
@@ -422,9 +436,9 @@ fn servers(list: &Value) -> BTreeMap<String, ServerSpec> {
     list.as_array().into_iter().flatten().filter_map(server).collect()
 }
 
-/// The parts of a request as one text. None if there is something else in it, such as a picture.
-fn written(blocks: &Value) -> Option<String> {
-    let mut all = String::new();
+/// The parts of a request as one text, and its pictures. None if there is something else in it, such as sound.
+fn written(blocks: &Value) -> Option<(String, Vec<Vec<u8>>)> {
+    let (mut all, mut pictures) = (String::new(), vec![]);
     for b in blocks.as_array()? {
         match b["type"].as_str()? {
             "text" => all.push_str(b["text"].as_str()?),
@@ -437,10 +451,11 @@ fn written(blocks: &Value) -> Option<String> {
                 all.push_str(path.as_deref().unwrap_or(uri));
                 all.push(' ');
             }
+            "image" => pictures.push(from_base64(b["data"].as_str()?)),
             _ => return None,
         }
     }
-    Some(asked(&all).to_string())
+    Some((asked(&all).to_string(), pictures))
 }
 
 /// T3 Code puts 8 KB of its own instructions around a request. They are for big models: here they
@@ -463,8 +478,9 @@ mod tests {
     fn a_request_may_link_to_files() {
         let text = |t: &str| json!({"type": "text", "text": t});
         let link = json!({"type": "resource_link", "name": "a b.txt", "uri": "file:///tmp/a%20b.txt"});
-        assert_eq!(written(&json!([text("Explain"), link, text("in short")])).unwrap(), "Explain /tmp/a b.txt in short");
-        assert_eq!(written(&json!([text("Look"), {"type": "image", "data": ""}])), None);
+        assert_eq!(written(&json!([text("Explain"), link, text("in short")])).unwrap().0, "Explain /tmp/a b.txt in short");
+        assert_eq!(written(&json!([text("Look"), {"type": "image", "data": "Zm8="}])).unwrap().1, [b"fo"]);
+        assert_eq!(written(&json!([text("Listen"), {"type": "audio", "data": ""}])), None);
     }
 
     #[test]

@@ -59,7 +59,8 @@ With -p nobody can be asked, so what needs a yes is left out: see --mode. It end
 0 when all is well, 1 after an error, 3 if the answer could not be confirmed, and 4 if
 something was left undone because it needed a yes.
 
-While talking: /undo  /mode ask  /model NAME  /voice  /new  /help  /quit, and Ctrl-C to stop a task.
+While talking: /undo  /mode ask  /model NAME  /voice  /compact  /new  /help  /quit, and Ctrl-C to stop a
+task. What you type while it works, and end with Enter, it hears before its next step.
 Start a message with \"remember\" to have something noted for all later conversations.
 Settings and more models (\"workers\") are in ~/.sahayak/config.json";
 
@@ -402,7 +403,7 @@ async fn talk(mut agent: Agent, shared: &Rc<Shared>, llm: &Rc<Llm>, ui: &Ui, fir
     let mut next = Some(first).filter(|f| !f.trim().is_empty());
     let mut spoken = String::new();
     loop {
-        let request = match next.take() {
+        let request = match next.take().or_else(|| ui.waiting().inspect(|l| ui.line(&format!("› {l}")))) {
             Some(r) => r,
             None => {
                 let mode = shared.cfg.borrow().mode.name();
@@ -456,6 +457,14 @@ async fn talk(mut agent: Agent, shared: &Rc<Shared>, llm: &Rc<Llm>, ui: &Ui, fir
                     Err(e) => ui.warn(&e),
                 }
             }
+            "/compact" => {
+                shared.cancel.reset();
+                match agent.make_room().await {
+                    Ok(s) => ui.line(&s),
+                    Err(e) => ui.warn(&e.to_string()),
+                }
+                shared.cancel.reset();
+            }
             "/new" => {
                 agent.close().await;
                 match Session::start(&home, agent.cwd(), false) {
@@ -469,6 +478,10 @@ async fn talk(mut agent: Agent, shared: &Rc<Shared>, llm: &Rc<Llm>, ui: &Ui, fir
                 match agent.turn(request).await {
                     Ok(t) => agent.show(&t, "/undo"),
                     Err(e) => ui.warn(&e.to_string()),
+                }
+                // Nothing that was typed for a task goes on without it.
+                if shared.cancel.is_set() {
+                    spoken = std::iter::from_fn(|| ui.waiting()).collect::<Vec<_>>().join(" ");
                 }
                 shared.cancel.reset();
             }

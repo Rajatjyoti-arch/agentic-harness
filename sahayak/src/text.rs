@@ -280,6 +280,39 @@ pub fn glob(pattern: &str, path: &str) -> bool {
     go(&p, &s)
 }
 
+pub fn base64(data: &[u8]) -> String {
+    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let n = c.iter().fold(0u32, |n, b| n << 8 | u32::from(*b)) << (8 * (3 - c.len()));
+        out.extend((0..=c.len()).map(|i| ABC[(n >> (18 - 6 * i)) as usize & 63] as char));
+        out.extend(std::iter::repeat_n('=', 3 - c.len()));
+    }
+    out
+}
+
+/// Stops at the first character that doesn't belong to it.
+pub fn from_base64(s: &str) -> Vec<u8> {
+    let (mut out, mut bits, mut n) = (Vec::new(), 0u32, 0);
+    for b in s.bytes() {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'-' | b'+' => 62,
+            b'_' | b'/' => 63,
+            _ => break,
+        };
+        bits = bits << 6 | u32::from(v);
+        n += 6;
+        if n >= 8 {
+            n -= 8;
+            out.push((bits >> n) as u8);
+        }
+    }
+    out
+}
+
 /// A name of a file as the shell needs it.
 pub fn shell_word(name: &str) -> String {
     if name.starts_with('-') {

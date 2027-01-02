@@ -1,9 +1,11 @@
 //! Conversation messages, and how each model server wants them written.
 
+use crate::picture::load;
 use serde::{Deserialize, Serialize};
 use serde_json::ser::Formatter;
 use serde_json::{Value, json};
 use std::io::Write;
+use std::path::PathBuf;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Call {
@@ -23,6 +25,9 @@ pub enum Msg {
         /// Where the user's own words begin. Before that is what the harness added.
         #[serde(default)]
         skip: usize,
+        /// Copies that the conversation keeps, see picture.rs.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pictures: Vec<PathBuf>,
     },
     Assistant {
         text: String,
@@ -45,13 +50,13 @@ pub enum Msg {
 impl Msg {
     /// A message that the harness itself writes, such as a correction.
     pub fn automatic(text: String) -> Self {
-        Msg::User { skip: text.len(), text }
+        Msg::User { skip: text.len(), text, pictures: vec![] }
     }
 
     /// The user's own words, if this holds any.
     pub fn request(&self) -> Option<&str> {
         match self {
-            Msg::User { text, skip } => text.get(*skip..).filter(|t| !t.is_empty()),
+            Msg::User { text, skip, .. } => text.get(*skip..).filter(|t| !t.is_empty()),
             _ => None,
         }
     }
@@ -62,9 +67,28 @@ impl Msg {
         }
     }
 
+    pub fn pictures(&self) -> &[PathBuf] {
+        if let Msg::User { pictures, .. } = self { pictures } else { &[] }
+    }
+
+    /// For a model that can't see.
+    pub fn blind(&self) -> Self {
+        match self {
+            Msg::User { text, skip, pictures } if !pictures.is_empty() => {
+                let text = format!("{text}\n[You can't see the picture here, as this model takes none. Say so.]");
+                Msg::User { text, skip: *skip, pictures: vec![] }
+            }
+            m => m.clone(),
+        }
+    }
+
     pub fn to_ollama(&self) -> Value {
         match self {
             Msg::System { text } => json!({"role": "system", "content": text}),
+            Msg::User { text, pictures, .. } if !pictures.is_empty() => {
+                let data: Vec<String> = pictures.iter().filter_map(|p| Some(load(p)?.1)).collect();
+                json!({"role": "user", "content": text, "images": data})
+            }
             Msg::User { text, .. } => json!({"role": "user", "content": text}),
             Msg::Assistant { text, calls, .. } if calls.is_empty() => {
                 json!({"role": "assistant", "content": text})
@@ -99,6 +123,13 @@ impl Msg {
             }),
             Msg::Tool { id, text, .. } => {
                 json!({"role": "tool", "tool_call_id": id, "content": text})
+            }
+            Msg::User { text, pictures, .. } if !pictures.is_empty() => {
+                let picture =
+                    |(kind, data)| json!({"type": "image_url", "image_url": {"url": format!("data:{kind};base64,{data}")}});
+                let parts = pictures.iter().filter_map(|p| load(p)).map(picture);
+                let all: Vec<Value> = [json!({"type": "text", "text": text})].into_iter().chain(parts).collect();
+                json!({"role": "user", "content": all})
             }
             other => other.to_ollama(),
         }

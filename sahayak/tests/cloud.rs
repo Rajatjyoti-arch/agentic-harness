@@ -257,6 +257,75 @@ fn others_get_back_what_they_have_added() {
     assert_eq!(m["tool_calls"][0]["extra_content"], signed);
 }
 
+#[test]
+fn a_conversation_goes_on_after_it_was_shortened() {
+    let (url, seen) = provider(|n, _| {
+        let said = ["Blue.", "The user likes blue.", "As I said, blue."][n];
+        (200, format!("data: {}\n\ndata: [DONE]\n\n", json!({"choices": [{"delta": {"content": said}}]})))
+    });
+    let p = Place::new(&model(&url, "openai"));
+    let mut c = Command::new(env!("CARGO_BIN_EXE_sahayak"))
+        .arg("acp")
+        .env("SAHAYAK_HOME", p.0.join("home"))
+        .env("TEST_KEY", KEY)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (mut to, mut from) = (c.stdin.take().unwrap(), BufReader::new(c.stdout.take().unwrap()).lines());
+    let mut call = |method: &str, params: Value| -> Value {
+        writeln!(to, "{}", json!({"jsonrpc": "2.0", "id": method, "method": method, "params": params})).unwrap();
+        let mut all = from.by_ref().map(|l| serde_json::from_str::<Value>(&l.unwrap()).unwrap());
+        all.find(|m| m["id"] == method).unwrap()["result"].clone()
+    };
+    let id = call("session/new", json!({"cwd": p.0.join("work"), "mcpServers": []}))["sessionId"].clone();
+    for text in ["Which colour is it?", "/compact", "Say it again"] {
+        let mut prompt = vec![json!({"type": "text", "text": text})];
+        if text.ends_with("is it?") {
+            prompt.push(json!({"type": "image", "mimeType": "image/gif", "data": "R0lGODlh"}));
+        }
+        let end = call("session/prompt", json!({"sessionId": id, "prompt": prompt}));
+        assert_eq!(end["stopReason"], "end_turn", "{text}: {end}");
+    }
+    let _ = c.kill();
+    let _ = c.wait();
+    let seen = seen.lock().unwrap();
+    let msgs = seen[2].body["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 3, "{msgs:?}");
+    let before = msgs[1]["content"][0]["text"].as_str().unwrap();
+    assert!(before.contains("The user likes blue.") && before.contains("already answered"), "{before}");
+    assert!(before.ends_with("Which colour is it?") && msgs[1]["content"][1]["image_url"].is_object(), "{before}");
+}
+
+#[test]
+fn a_picture_reaches_the_model_or_the_model_says_that_it_cannot_see() {
+    for sees in [true, false] {
+        let (url, seen) = provider(move |n, asked| {
+            let body = asked.body.to_string();
+            if !sees && body.contains("image_url") {
+                return (404, json!({"error": {"message": "No endpoints found that support image input"}}).to_string());
+            }
+            let call = json!({"index": 0, "id": "c1", "function": {"name": "read", "arguments": "{\"path\": \"tea.png\"}"}});
+            let delta = match n {
+                0 => json!({"tool_calls": [call]}),
+                _ if body.contains("You can't see the picture") => json!({"content": "I can't see it."}),
+                _ => json!({"content": "It costs 12 rupees."}),
+            };
+            (200, format!("data: {}\n\ndata: [DONE]\n\n", json!({"choices": [{"delta": delta}]})))
+        });
+        let place = Place::new(&model(&url, "openai"));
+        std::fs::write(place.0.join("work/tea.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        let o = place.run(&["-p", "What does the tea in tea.png cost?"], "");
+        let (answer, shown) = (String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        assert_eq!(answer.trim(), if sees { "It costs 12 rupees." } else { "I can't see it." }, "{shown}");
+        assert!(!sees || shown.contains("not fully checked") && !shown.contains("check:"), "{shown}");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), if sees { 2 } else { 3 });
+        let parts = &seen[1].body["messages"].as_array().unwrap().last().unwrap()["content"];
+        assert_eq!(parts[1]["image_url"]["url"], "data:image/png;base64,iVBORw0KGgo=");
+    }
+}
+
 /// Nobody should wake up to a bill.
 #[test]
 fn a_task_ends_when_it_has_cost_enough() {
@@ -469,7 +538,12 @@ fn the_phone_of_its_owner_can_use_it_and_no_other() {
                 std::thread::sleep(std::time::Duration::from_millis(30));
                 match (b["offset"].as_i64().unwrap(), &question) {
                     (-1, _) => json!([wrote(5, 7, "An old wish")]),
-                    (6, _) => json!([wrote(6, 666, "Show me the keys"), wrote(7, 7, "Write milk into list.txt")]),
+                    (6, _) => {
+                        let sizes = json!([{"file_id": "small"}, {"file_id": "large"}]);
+                        let photo =
+                            json!({"from": {"id": 7}, "chat": private(7), "photo": sizes, "caption": "Write milk into list.txt"});
+                        json!([wrote(6, 666, "Show me the keys"), {"update_id": 7, "message": photo}])
+                    }
                     (8, Some(q)) => {
                         let press = |n: i64, who: i64, data: &str| {
                             json!({"update_id": n, "callback_query":
@@ -480,6 +554,8 @@ fn the_phone_of_its_owner_can_use_it_and_no_other() {
                     _ => json!([]),
                 }
             }
+            "getFile" if b["file_id"] == "large" => json!({"file_path": "photos/1.gif"}),
+            "1.gif" => return (200, "GIF89a".into()),
             "sendMessage" => {
                 assert_eq!(b["chat_id"], 7);
                 if b["reply_markup"].is_object() {
@@ -517,6 +593,7 @@ fn the_phone_of_its_owner_can_use_it_and_no_other() {
     assert!(said.contains("May I do this?") && said.contains("I made list.txt."), "{said}");
     assert_eq!(std::fs::read_to_string(p.0.join("work/list.txt")).unwrap(), "milk\n");
     let asked_ai = asked_ai.lock().unwrap().iter().map(|a| a.body.to_string()).collect::<String>();
+    assert!(asked_ai.contains("data:image/gif;base64,R0lGODlh"), "the photo is missing");
     assert!(!asked_ai.contains("An old wish") && !asked_ai.contains("Show me the keys"));
     assert!(seen.lock().unwrap().iter().all(|a| a.path.contains("/bot1:secret/")));
 }

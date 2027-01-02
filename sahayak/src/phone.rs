@@ -190,9 +190,9 @@ impl Bridge {
         }
     }
 
-    async fn prompt(&self, text: &str) {
+    async fn prompt(&self, blocks: Value) {
         self.ready().await;
-        let what = json!({"sessionId": *self.session.borrow(), "prompt": [{"type": "text", "text": text}]});
+        let what = json!({"sessionId": *self.session.borrow(), "prompt": blocks});
         // Before it is sent, as the answer may be quick.
         self.prompts.borrow_mut().push(self.next.get() + 1);
         self.request("session/prompt", what).await;
@@ -229,10 +229,22 @@ impl Bridge {
                 Err(e) => self.tell(&e).await,
             };
         }
+        // The same photo in several sizes, the largest last.
+        if let Some(id) = m["photo"].as_array().and_then(|p| p.last()?["file_id"].as_str()) {
+            let mut blocks = written(m["caption"].as_str().unwrap_or_default());
+            return match self.fetch(id).await {
+                Ok(data) => {
+                    let picture = json!({"type": "image", "mimeType": "image/jpeg", "data": crate::text::base64(&data)});
+                    blocks.as_array_mut().into_iter().for_each(|b| b.push(picture.clone()));
+                    self.prompt(blocks).await;
+                }
+                Err(e) => self.tell(&e).await,
+            };
+        }
         let text = m["text"].as_str().unwrap_or_default().trim();
         let (cmd, rest) = text.split_once(' ').unwrap_or((text, ""));
         match cmd {
-            "" => self.tell("I can only take text and voice messages.").await,
+            "" => self.tell("I can only take text, photos and voice messages.").await,
             "/start" | "/help" => self.tell(HELP).await,
             "/stop" => self.stop().await,
             "/new" => {
@@ -250,17 +262,21 @@ impl Bridge {
                 }
                 self.tell(if known { "Done." } else { "Use /mode read, ask, auto or full." }).await;
             }
-            _ => self.prompt(text).await,
+            _ => self.prompt(written(text)).await,
         }
     }
 
-    async fn listen(&self, file: &str) -> Result<String, String> {
+    async fn fetch(&self, file: &str) -> Result<Vec<u8>, String> {
         let path =
             self.bot.ask("getFile", &json!({"file_id": file})).await?["file_path"].as_str().unwrap_or_default().to_string();
         let url = format!("{}/file/bot{}/{path}", Bot::server(), self.bot.token);
         let got =
             self.bot.client.get(url).timeout(Duration::from_secs(120)).send().await.map_err(|e| e.without_url().to_string())?;
-        let bytes = got.bytes().await.map_err(|e| e.without_url().to_string())?;
+        got.bytes().await.map(Vec::from).map_err(|e| e.without_url().to_string())
+    }
+
+    async fn listen(&self, file: &str) -> Result<String, String> {
+        let bytes = self.fetch(file).await?;
         let tmp = self.home.join(format!("heard-{}", crate::sys::new_id()));
         std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
         let said = voice::hear(&Ui::new(false, false, None), &self.home, &tmp, &self.lang).await;
@@ -283,7 +299,7 @@ impl Bridge {
         let text = format!("{}\n→ {chosen}", m["text"].as_str().unwrap_or_default());
         let _ = self.bot.ask("editMessageText", &json!({"chat_id": self.bot.owner, "message_id": id, "text": text})).await;
         match asked {
-            Some(Asked::Heard(t)) if n == 0 => self.prompt(&t).await,
+            Some(Asked::Heard(t)) if n == 0 => self.prompt(written(&t)).await,
             Some(Asked::Agent(question, options)) => {
                 let outcome = match options.get(n) {
                     Some(o) => json!({"outcome": "selected", "optionId": o["optionId"]}),
@@ -457,6 +473,11 @@ pub async fn serve(ui: &Ui, home: &Path, cwd: &Path, lang: &str, flags: Vec<Stri
         why = b.watch(ui, from) => Err(why),
         () = typing => Ok(()),
     }
+}
+
+/// A request as the protocol wants it.
+fn written(text: &str) -> Value {
+    json!([{"type": "text", "text": text}])
 }
 
 #[cfg(test)]

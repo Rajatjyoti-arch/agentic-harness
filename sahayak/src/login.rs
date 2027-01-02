@@ -295,12 +295,7 @@ pub fn secret() -> String {
 }
 
 fn base64url(data: &[u8]) -> String {
-    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let letters = |c: &[u8]| {
-        let n = c.iter().fold(0u32, |n, b| n << 8 | u32::from(*b)) << (8 * (3 - c.len()));
-        (0..=c.len()).map(|i| ABC[(n >> (18 - 6 * i)) as usize & 63] as char).collect::<String>()
-    };
-    data.chunks(3).map(letters).collect()
+    crate::text::base64(data).trim_end_matches('=').replace('+', "-").replace('/', "_")
 }
 
 /// What the browser brought back, or nothing if it isn't the answer to our question.
