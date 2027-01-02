@@ -185,6 +185,17 @@ It happens on your computer with [TinyASR](https://github.com/dkaraush/tinyasr),
 34 seconds, and 115 MB of memory that is free again afterwards. English came out right; in Hindi, names and English
 words went wrong. The microphone needs `parec` (package `libpulse`) or `arecord`, recordings need `ffmpeg`.
 
+### From your phone
+
+`sahayak phone` lets you talk to it from the Telegram app, in the folder where you start it. The first time it
+tells you how to make a bot of your own, which takes a minute, and gives you a link to open on the phone. After
+that it listens to you and to nobody else. You write or send a voice message, see the steps, and get a
+question with buttons before anything that the mode asks about. `/stop`, `/undo`, `/new` and `/mode` work there too.
+
+The computer has to be on, and `sahayak phone` running. What you and it write goes through Telegram, which can
+read it, so use it for nothing secret. What you wrote while it wasn't running is dropped. `sahayak unlink phone`
+forgets the bot. It was tested with a pretend Telegram so far.
+
 ### Link GitHub, Gmail and the rest
 
 `sahayak link` shows the services it knows. `sahayak link notion` opens the browser, you say yes there, and

@@ -332,6 +332,13 @@ TinyASR is a library without dependencies of its own and adds 1.1 MB to the prog
 into the line and not sent, as a misheard word can mean another command. A recording is read through `ffmpeg`,
 which may open nothing but that file, since a playlist could name others.
 
+### Phone (`phone.rs`)
+
+A Telegram bot that is a client of `sahayak acp`, as an editor is, so the agent knows nothing about it. It asks
+Telegram for news, so no port is open to the internet. Only the account that opened the link from the
+terminal is heard, and only in a private chat. Answers go out as plain text without previews: a picture or a
+preview in an answer would make Telegram open its address, and a web page could use that to carry something out.
+
 ### Links (`link.rs`, `login.rs`)
 
 `sahayak link` is the way to a service without editing a file. It follows the MCP specification of

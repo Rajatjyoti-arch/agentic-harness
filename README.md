@@ -19,6 +19,7 @@ puts it right.
 - **It has its own browser, several agents at once, MCP servers and skills**, and it learns what you repeat.
 - **It links to your services.** `sahayak link` knows GitHub, Gmail, Notion, Obsidian, Blender and some twenty others,
   and takes any MCP server or web API.
+- **You can speak to it**, in 75 languages and without the cloud, and reach it from your phone through Telegram.
 - **It works in your editor** through the Agent Client Protocol: `sahayak acp`.
 
 ## Install on Arch Linux

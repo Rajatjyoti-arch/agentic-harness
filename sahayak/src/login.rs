@@ -285,7 +285,7 @@ async fn token(at: &str, app: &App, fields: &[(&str, &str)]) -> Result<Value, St
 
 /// 43 letters nobody can guess. The standard library seeds its hash maps from the system's
 /// source of randomness, which saves a dependency.
-fn secret() -> String {
+pub fn secret() -> String {
     use std::hash::{BuildHasher, RandomState};
     let mut h = Sha256::new();
     for n in 0..8 {

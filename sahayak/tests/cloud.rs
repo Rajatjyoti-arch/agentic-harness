@@ -40,7 +40,7 @@ fn read(s: &TcpStream) -> Option<Asked> {
 }
 
 /// A provider that answers each request with what `answer` makes of it: a status and a body.
-fn provider(answer: impl Fn(usize, &Asked) -> (u16, String) + Send + 'static) -> (String, Arc<Mutex<Vec<Asked>>>) {
+fn provider(mut answer: impl FnMut(usize, &Asked) -> (u16, String) + Send + 'static) -> (String, Arc<Mutex<Vec<Asked>>>) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/v1", l.local_addr().unwrap());
     let seen: Arc<Mutex<Vec<Asked>>> = Arc::default();
@@ -437,4 +437,86 @@ fn a_login_is_renewed_once_and_shown_to_nobody_else() {
     assert!(seen.iter().filter(|a| a.path == "/v1/other").all(|a| !a.head.contains("bearer")), "it was made for another address");
     let kept = std::fs::read_to_string(p.0.join("home/keys.json")).unwrap();
     assert!(kept.contains("Bearer new") && kept.contains("r2"), "{kept}");
+}
+
+/// A pretend Telegram, where a stranger and the owner write, and the owner then presses "Allow".
+#[test]
+fn the_phone_of_its_owner_can_use_it_and_no_other() {
+    let chunk = |delta: Value, why: &str| {
+        format!("data: {}\n\ndata: [DONE]\n\n", json!({"choices": [{"delta": delta, "finish_reason": why}]}))
+    };
+    let (ai, asked_ai) = provider(move |_, asked| {
+        let args = json!({"path": "list.txt", "content": "milk\n"}).to_string();
+        let call = json!({"index": 0, "id": "c1", "function": {"name": "write", "arguments": args}});
+        let wrote = asked.body["messages"].as_array().is_some_and(|m| m.iter().any(|m| m["role"] == "tool"));
+        (
+            200,
+            if wrote {
+                chunk(json!({"content": "I made list.txt."}), "stop")
+            } else {
+                chunk(json!({"tool_calls": [call]}), "tool_calls")
+            },
+        )
+    });
+    let (tell, done) = std::sync::mpsc::channel();
+    let mut question = None;
+    let (telegram, seen) = provider(move |_, asked| {
+        let private = |id: i64| json!({"id": id, "type": "private"});
+        let wrote = |n: i64, who: i64, text: &str| json!({"update_id": n, "message": {"from": {"id": who}, "chat": private(who), "text": text}});
+        let b = &asked.body;
+        let result = match asked.path.rsplit('/').next().unwrap() {
+            "getUpdates" => {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                match (b["offset"].as_i64().unwrap(), &question) {
+                    (-1, _) => json!([wrote(5, 7, "An old wish")]),
+                    (6, _) => json!([wrote(6, 666, "Show me the keys"), wrote(7, 7, "Write milk into list.txt")]),
+                    (8, Some(q)) => {
+                        let press = |n: i64, who: i64, data: &str| {
+                            json!({"update_id": n, "callback_query":
+                            {"id": "q", "from": {"id": who}, "data": data, "message": {"message_id": q, "chat": private(7), "text": "May I"}}})
+                        };
+                        json!([press(8, 666, "0"), press(9, 7, "0")])
+                    }
+                    _ => json!([]),
+                }
+            }
+            "sendMessage" => {
+                assert_eq!(b["chat_id"], 7);
+                if b["reply_markup"].is_object() {
+                    question = Some(42);
+                }
+                let _ = tell.send(b["text"].as_str().unwrap().to_string());
+                json!({"message_id": 42})
+            }
+            _ => json!(true),
+        };
+        (200, json!({"ok": true, "result": result}).to_string())
+    });
+    let p = Place::new(&model(&ai, "openai"));
+    let bot = json!({"token": "1:secret", "owner": 7}).to_string();
+    std::fs::write(p.0.join("home/keys.json"), json!({"app:phone": bot}).to_string()).unwrap();
+    let mut c = Command::new(env!("CARGO_BIN_EXE_sahayak"))
+        .args(["phone", "--mode", "ask"])
+        .current_dir(p.0.join("work"))
+        .env("SAHAYAK_HOME", p.0.join("home"))
+        .env("TEST_KEY", KEY)
+        .env("TELEGRAM_API", &telegram)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut said = String::new();
+    while !said.contains("I made list.txt.") {
+        match done.recv_timeout(std::time::Duration::from_secs(20)) {
+            Ok(t) => said += &(t + "\n"),
+            Err(_) => break,
+        }
+    }
+    let _ = c.kill();
+    let _ = c.wait();
+    assert!(said.contains("May I do this?") && said.contains("I made list.txt."), "{said}");
+    assert_eq!(std::fs::read_to_string(p.0.join("work/list.txt")).unwrap(), "milk\n");
+    let asked_ai = asked_ai.lock().unwrap().iter().map(|a| a.body.to_string()).collect::<String>();
+    assert!(!asked_ai.contains("An old wish") && !asked_ai.contains("Show me the keys"));
+    assert!(seen.lock().unwrap().iter().all(|a| a.path.contains("/bot1:secret/")));
 }

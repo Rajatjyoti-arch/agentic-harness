@@ -9,7 +9,7 @@ use sahayak::policy::Mode;
 use sahayak::session::{self, Session};
 use sahayak::shelf::Source;
 use sahayak::ui::{self, Input, Ui};
-use sahayak::{browser, cloud, connect, exec, link, receipts, swarm, sys, text, voice};
+use sahayak::{browser, cloud, connect, exec, link, phone, receipts, swarm, sys, text, voice};
 use serde_json::json;
 #[cfg(unix)]
 use std::io::IsTerminal;
@@ -29,6 +29,7 @@ sahayak -c                     go on with the last conversation in this folder
 sahayak connect                link your API key: Claude, GPT, Gemini, DeepSeek, OpenRouter and others
 sahayak link                   connect GitHub, Gmail, Notion, Obsidian, any MCP server, web API or skill
 sahayak swarm \"summarise {}\" *.md   one agent for each item
+sahayak phone                  talk to it from your phone, through a Telegram bot of your own
 sahayak hear FILE              write down what is said in a recording, on this computer
 sahayak undo                   take back the last change to files, also what a command deleted
 sahayak receipts               what the last conversation ran, and whether the record is intact
@@ -205,6 +206,16 @@ async fn run(a: Args) -> Result<ExitCode, String> {
             say!("{}", voice::hear(&Ui::new(true, false, None), &home, &files::resolve(&cwd, word(1)), lang).await?);
             return Ok(ExitCode::SUCCESS);
         }
+        "phone" if a.words.len() == 1 => {
+            let lang = cfg.language().to_string();
+            let ui = Ui::new(true, true, None);
+            let served = phone::serve(&ui, &home, &cwd, &lang, flags(&a));
+            tokio::select! {
+                r = served => r?,
+                () = ended() => {}
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
         "meter" => return measure(&a, &cfg).await,
         "acp" if a.words.len() == 1 => {
             let (mode, think, offline) = (a.mode, a.think, a.offline);
@@ -328,6 +339,15 @@ async fn run(a: Args) -> Result<ExitCode, String> {
     }
     talk(agent, &shared, &llm, &ui, first).await;
     Ok(ExitCode::SUCCESS)
+}
+
+/// The options that `acp` takes too.
+fn flags(a: &Args) -> Vec<String> {
+    let with = [("--url", a.url.clone()), ("--model", a.model.clone()), ("--ctx", a.ctx.map(|n| n.to_string()))];
+    let mode = ("--mode", a.mode.map(|m| m.name().to_string()));
+    let mut out: Vec<String> = with.into_iter().chain([mode]).filter_map(|(k, v)| Some([k.to_string(), v?])).flatten().collect();
+    out.extend([("--think", a.think), ("--offline", a.offline)].into_iter().filter(|f| f.1).map(|f| f.0.to_string()));
+    out
 }
 
 /// Waits until somebody ends this program.
