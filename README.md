@@ -17,6 +17,8 @@ puts it right.
 - **You can take everything back.** `/undo` also brings back files that a command deleted.
 - **Commands run in a sandbox**, and those that only look can't change anything.
 - **It has its own browser, several agents at once, MCP servers and skills**, and it learns what you repeat.
+- **It links to your services.** `sahayak link` knows GitHub, Gmail, Notion, Obsidian, Blender and some twenty others,
+  and takes any MCP server or web API.
 - **It works in your editor** through the Agent Client Protocol: `sahayak acp`.
 
 ## Install on Arch Linux

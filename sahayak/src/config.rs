@@ -33,6 +33,9 @@ pub struct ServerSpec {
     pub url: Option<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, String>,
+    /// The url is an ordinary web API and not an MCP server.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub api: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub disabled: bool,
 }

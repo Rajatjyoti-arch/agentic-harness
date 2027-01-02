@@ -122,10 +122,18 @@ pub fn any_key() -> bool {
     PROVIDERS.iter().any(|p| key(p.key).is_some())
 }
 
-/// Saves a key where only this user can read it.
+/// One that was saved here, whatever the environment says.
+pub fn saved_key(name: &str) -> Option<String> {
+    saved().remove(name)
+}
+
+/// Saves a key where only this user can read it. An empty one is forgotten.
 pub fn save_key(var: &str, key: &str) -> Result<(), String> {
     let mut all = saved();
-    all.insert(var.to_string(), key.trim().to_string());
+    match key.trim() {
+        "" => drop(all.remove(var)),
+        key => drop(all.insert(var.to_string(), key.to_string())),
+    }
     let path = store();
     std::fs::create_dir_all(sys::home()).map_err(|e| e.to_string())?;
     let tmp = path.with_extension("tmp");

@@ -405,3 +405,36 @@ fn pages_of_one_reply_are_loaded_at_the_same_time() {
     assert_eq!(results.len(), 2);
     assert!(results[0].contains("/a came together") && results[1].contains("/b came together"), "{results:?}");
 }
+
+#[test]
+fn a_login_is_renewed_once_and_shown_to_nobody_else() {
+    let (url, seen) = provider(|_, asked| match asked.path.as_str() {
+        "/v1/token" => (200, json!({"access_token": "new", "expires_in": 3600, "refresh_token": "r2"}).to_string()),
+        "/v1/notes" if !asked.head.contains("bearer new") => (401, String::new()),
+        "/v1/notes" => {
+            (200, json!({"id": asked.body["id"], "result": {"tools": [{"name": "look"}, {"name": "add"}]}}).to_string())
+        }
+        _ => (404, String::new()),
+    });
+    let (notes, other) = (format!("{url}/notes"), format!("{url}/other"));
+    let p = Place::new(&json!({
+        "model": {"url": url, "model": "m", "api": "openai", "ctx": 32000},
+        "mcpServers": {"notes": {"url": notes}, "other": {"url": other}},
+    }));
+    // It still counts as good here, but the service has already ended it.
+    let login = |url: &str| {
+        let renew = json!({"at": url.replace("notes", "token"), "app": {"id": "me", "secret": "", "basic": false}, "token": "r1", "resource": url});
+        json!({"url": url, "header": "Authorization", "value": "Bearer old", "until": 9_999_999_999u64, "renew": renew})
+            .to_string()
+    };
+    let keys = json!({"link:notes": login(&notes), "link:other": login(&notes)});
+    std::fs::write(p.0.join("home/keys.json"), keys.to_string()).unwrap();
+    let out = p.run(&["status"], "");
+    let said = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("notes: 2 tools"), "{said}");
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.iter().filter(|a| a.path == "/v1/token").count(), 1);
+    assert!(seen.iter().filter(|a| a.path == "/v1/other").all(|a| !a.head.contains("bearer")), "it was made for another address");
+    let kept = std::fs::read_to_string(p.0.join("home/keys.json")).unwrap();
+    assert!(kept.contains("Bearer new") && kept.contains("r2"), "{kept}");
+}

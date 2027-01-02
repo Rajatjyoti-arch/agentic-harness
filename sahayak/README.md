@@ -174,22 +174,52 @@ Sahayak asks. Choose "Supervised" to be asked yourself. T3 Code's own instructio
 out, because they would fill a quarter of a small model's window. So its plan mode has no effect; use the
 mode "Look only" for that.
 
-### MCP servers
+### Link GitHub, Gmail and the rest
 
-Paste the usual block into `~/.sahayak/config.json`:
+`sahayak link` shows the services it knows. `sahayak link notion` opens the browser, you say yes there, and
+the next conversation can use it.
+
+| | how you sign in |
+|---|---|
+| `notion` `linear` `atlassian` `gitlab` `todoist` `airtable` `canva` `sentry` `vercel` `supabase` `cloudflare` `stripe` | in the browser, nothing to prepare |
+| `github` | a token that you make there, for only the repositories you choose |
+| `gmail` `calendar` `drive` | in the browser, after you have made a free app of your own at Google once. It tells you how |
+| `x` | the same with an app at X, which may cost money |
+| `huggingface` `context7` `deepwiki` | not at all |
+| `obsidian` `blender` `serena` | programs on your computer. Serena finds and renames symbols in some 40 programming languages |
+| `noca` | a skill for [NVIDIA's agent for whole desktops](https://github.com/NVIDIA/NOCA), which needs Docker and a virtual machine |
+
+Everything else goes by its address, its command or its folder:
+
+```bash
+sahayak link home https://nas.local/mcp            # any MCP server; it finds out how to sign in
+sahayak link kali -- python3 /opt/kali/server.py   # one that is a program
+sahayak link api discord https://discord.com/api/v10   # any web API, as two tools: get and send
+sahayak link skill anthropics/skills               # skills from GitHub or from a folder
+sahayak link spotify                               # an unknown name is looked up in the public MCP list
+sahayak unlink notion
+```
+
+If an API wants another word than `Bearer` before the key, type it with the key, such as `Bot abc` for Discord.
+
+What only reads runs without a question, until it has read something that strangers wrote, such as a mail or a
+web page. Sending, changing and deleting are asked about. To trust a whole service, add `"allow": ["mcp:notion"]`
+to `~/.sahayak/config.json`. A login is kept in `keys.json`, which only you can read, and goes to the one address
+it was made for. The model never sees it.
+
+The settings are the usual block, so one from another program can be pasted into the same file:
 
 ```json
 {
   "mcpServers": {
-    "kali": { "command": "python3", "args": ["/opt/kali-mcp/server.py"] },
     "home": { "url": "http://nas.local:8000/mcp", "headers": { "Authorization": "Bearer ${NAS_KEY}" } }
-  },
-  "allow": ["mcp:kali"]
+  }
 }
 ```
 
 A new server is started once to list its tools, and from then on only when one of them is needed.
-`sahayak status` lists them again. `"allow"` is for servers that you trust to run without asking.
+`sahayak status` lists them again. Signing in was tried with pretend services, and how to sign in was asked from all the
+real ones, but nobody has signed in to those with an account yet.
 
 ### Other settings
 

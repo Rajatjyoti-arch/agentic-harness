@@ -224,20 +224,31 @@ pub fn first_sentence(s: &str, max: usize) -> String {
     crate::text::one_line(line[..end].trim_end_matches('.'), max)
 }
 
-/// Finds skills in the standard SKILL.md layout.
+pub struct Skill {
+    pub name: String,
+    pub about: String,
+    pub dir: PathBuf,
+}
+
+/// Folders with a skill in the standard SKILL.md layout.
+pub fn skills_in(dirs: impl IntoIterator<Item = PathBuf>) -> Vec<Skill> {
+    let read = |dir: PathBuf| {
+        let (name, about) = front_matter(&std::fs::read_to_string(dir.join("SKILL.md")).ok()?);
+        let plain = |c: char| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '_' };
+        let name = name.unwrap_or_else(|| dir.file_name().unwrap_or_default().to_string_lossy().into_owned());
+        let about = first_sentence(&about.unwrap_or_default(), 140);
+        Some(Skill { name: name.chars().map(plain).take(58).collect(), about, dir })
+    };
+    dirs.into_iter().filter_map(read).collect()
+}
+
 pub fn skills(roots: &[PathBuf]) -> Vec<Item> {
-    let mut out = Vec::new();
-    for root in roots {
-        for e in std::fs::read_dir(root).into_iter().flatten().flatten() {
-            let file = e.path().join("SKILL.md");
-            let Ok(text) = std::fs::read_to_string(&file) else { continue };
-            let (name, about) = front_matter(&text);
-            let name = name.unwrap_or_else(|| e.file_name().to_string_lossy().into_owned());
-            let about = first_sentence(&about.unwrap_or_default(), 140);
-            let def = ToolDef::new(&format!("skill_{name}"), &about, json!({"type": "object", "properties": {}}));
-            out.push(Item::new(def, Source::Skill(file), ""));
-        }
-    }
+    let dirs = roots.iter().flat_map(|r| std::fs::read_dir(r).into_iter().flatten().flatten().map(|e| e.path()));
+    let item = |s: Skill| {
+        let def = ToolDef::new(&format!("skill_{}", s.name), &s.about, json!({"type": "object", "properties": {}}));
+        Item::new(def, Source::Skill(s.dir.join("SKILL.md")), "")
+    };
+    let mut out: Vec<Item> = skills_in(dirs).into_iter().map(item).collect();
     out.sort_by(|a, b| a.def.name.cmp(&b.def.name));
     out.dedup_by(|a, b| a.def.name == b.def.name);
     out

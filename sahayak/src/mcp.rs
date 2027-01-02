@@ -5,6 +5,7 @@
 
 use crate::cancel::Cancel;
 use crate::config::ServerSpec;
+use crate::login::Login;
 use crate::msg::ToolDef;
 use crate::shelf::{Item, Source, first_sentence, slim};
 use serde::{Deserialize, Serialize};
@@ -50,13 +51,14 @@ struct Entry {
 }
 
 struct Server {
+    name: String,
     spec: ServerSpec,
     link: Option<Link>,
 }
 
 enum Link {
     Stdio(Box<Stdio_>),
-    Http(Http),
+    Http(Box<Http>),
 }
 
 struct Stdio_ {
@@ -71,6 +73,9 @@ struct Http {
     client: reqwest::Client,
     url: String,
     headers: BTreeMap<String, String>,
+    name: String,
+    spec: ServerSpec,
+    login: Option<Login>,
     session: Option<String>,
     version: String,
     next: u64,
@@ -92,7 +97,7 @@ impl Mcp {
                     .and_then(|t| serde_json::from_str::<Saved>(&t).ok())
                     .filter(|s| s.spec == fingerprint(spec))
                     .map(|s| s.tools);
-                let server = tokio::sync::Mutex::new(Server { spec: spec.clone(), link: None });
+                let server = tokio::sync::Mutex::new(Server { name: name.clone(), spec: spec.clone(), link: None });
                 (name.clone(), Entry { tools: RefCell::new(tools), server })
             })
             .collect();
@@ -161,6 +166,15 @@ impl Mcp {
     pub async fn call(&self, server: &str, tool: &str, args: &Value, limit: Duration, cancel: &Cancel) -> Result<String, String> {
         let mut s = self.entry(server)?.server.lock().await;
         s.connect(cancel).await?;
+        if let (true, Some(Link::Http(h))) = (s.spec.api, &mut s.link) {
+            return tokio::select! {
+                biased;
+                () = cancel.wait() => Err("stopped by the user".into()),
+                r = tokio::time::timeout(limit, h.api(tool, args)) => {
+                    r.unwrap_or_else(|_| Err(format!("no answer within {} seconds", limit.as_secs())))
+                }
+            };
+        }
         let params = json!({"name": tool, "arguments": args});
         let mut got = s.request("tools/call", &params, limit, cancel).await;
         if got.as_ref().is_err_and(|e| e.starts_with(GONE)) {
@@ -179,6 +193,8 @@ impl Mcp {
 }
 
 const GONE: &str = "the server is gone";
+/// The server wants to know who is asking.
+pub const LOCKED: &str = "it wants you to sign in";
 const CRASHED: &str = "the server stopped before it answered, so this may or may not have been done";
 
 fn content_text(r: &Value) -> String {
@@ -205,17 +221,27 @@ impl Server {
             return Ok(());
         }
         self.link = Some(match (&self.spec.url, &self.spec.command) {
-            (Some(url), _) => Link::Http(Http {
-                client: crate::web::client(url).connect_timeout(Duration::from_secs(10)).build().map_err(|e| e.to_string())?,
+            (Some(url), _) => Link::Http(Box::new(Http {
+                client: crate::web::client(url)
+                    .connect_timeout(Duration::from_secs(10))
+                    .redirect(stay())
+                    .build()
+                    .map_err(|e| e.to_string())?,
                 url: url.clone(),
                 headers: self.spec.headers.iter().map(|(k, v)| (k.clone(), from_env(v))).collect(),
+                name: self.name.clone(),
+                login: Login::load(&self.name, &self.spec),
+                spec: self.spec.clone(),
                 session: None,
                 version: String::new(),
                 next: 0,
-            }),
+            })),
             (None, Some(cmd)) => Link::Stdio(Box::new(start(cmd, &self.spec)?)),
             (None, None) => return Err("this MCP server has neither a command nor a url".into()),
         });
+        if self.spec.api {
+            return Ok(());
+        }
         let hello = json!({
             "protocolVersion": PROTOCOL,
             "capabilities": {},
@@ -235,6 +261,9 @@ impl Server {
     }
 
     async fn list(&mut self, cancel: &Cancel) -> Result<Vec<Tool>, String> {
+        if self.spec.api {
+            return Ok(api_tools(&self.name, self.spec.url.as_deref().unwrap_or_default()));
+        }
         let mut out = Vec::new();
         let mut params = json!({});
         for _ in 0..50 {
@@ -402,7 +431,66 @@ impl Stdio_ {
     }
 }
 
+/// A key goes to the site it is for and not to where that site points.
+fn stay() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|a| match a.previous().first() {
+        Some(from) if from.origin() == a.url().origin() && a.previous().len() < 5 => a.follow(),
+        _ => a.stop(),
+    })
+}
+
+/// A web API has no list of tools, and a big model knows the well-known ones by heart.
+fn api_tools(name: &str, url: &str) -> Vec<Tool> {
+    let path = json!({"type": "string", "description": "what follows the address, with its query: /items?limit=5"});
+    let method = json!({"type": "string", "enum": ["POST", "PUT", "PATCH", "DELETE"]});
+    let tool = |tool: &str, about: String, props: Value, need: Value, reads: bool| Tool {
+        name: tool.into(),
+        description: about,
+        schema: json!({"type": "object", "properties": props, "required": need}),
+        annotations: json!({"readOnlyHint": reads}),
+    };
+    vec![
+        tool("get", format!("Read from the {name} API at {url}"), json!({"path": path.clone()}), json!(["path"]), true),
+        tool(
+            "send",
+            format!("Create, change or delete something with the {name} API at {url}"),
+            json!({"method": method, "path": path, "body": {"type": "object", "description": "sent as JSON"}}),
+            json!(["method", "path"]),
+            false,
+        ),
+    ]
+}
+
+/// The address of a path, if it is still inside the API.
+fn below(base: &str, path: &str) -> Option<reqwest::Url> {
+    let base = reqwest::Url::parse(&format!("{}/", base.trim_end_matches('/'))).ok()?;
+    let to = reqwest::Url::parse(&format!("{base}{}", path.trim_start_matches('/'))).ok()?;
+    (to.origin() == base.origin() && to.path().starts_with(base.path())).then_some(to)
+}
+
 impl Http {
+    async fn api(&mut self, tool: &str, args: &Value) -> Result<String, String> {
+        let to = below(&self.url, args["path"].as_str().unwrap_or_default()).ok_or("that path leads out of this API")?;
+        let method = match (tool, args["method"].as_str().unwrap_or_default()) {
+            ("get", _) => "GET",
+            (_, m @ ("POST" | "PUT" | "PATCH" | "DELETE")) => m,
+            _ => return Err("the method has to be POST, PUT, PATCH or DELETE".into()),
+        };
+        let method = reqwest::Method::from_bytes(method.as_bytes()).map_err(|e| e.to_string())?;
+        let mut r = self.client.request(method, to).header("accept", "application/json");
+        // Some APIs refuse programs that don't say what they are.
+        r = r.header("user-agent", concat!("sahayak/", env!("CARGO_PKG_VERSION")));
+        if !args["body"].is_null() {
+            r = r.header("content-type", "application/json").body(args["body"].to_string());
+        }
+        let (status, text) = self.send(r, None).await?;
+        match status {
+            200..400 if text.is_empty() => Ok(format!("done ({status})")),
+            200..400 => Ok(text),
+            _ => Err(format!("the service answered {status}: {}", crate::text::one_line(&text, 500))),
+        }
+    }
+
     async fn post(&mut self, v: &Value) -> Result<String, String> {
         let mut r = self
             .client
@@ -410,27 +498,62 @@ impl Http {
             .header("content-type", "application/json")
             .header("accept", "application/json, text/event-stream")
             .body(v.to_string());
-        for (k, val) in &self.headers {
-            r = r.header(k, val);
-        }
         if let Some(s) = &self.session {
             r = r.header("mcp-session-id", s);
         }
         if !self.version.is_empty() {
             r = r.header("mcp-protocol-version", &self.version);
         }
+        let (status, text) = self.send(r, v["id"].as_u64()).await?;
+        match status {
+            404 if self.session.take().is_some() => Err(format!("{GONE}: its session ended")),
+            400.. => Err(format!("the server refused ({status}): {}", crate::text::one_line(&text, 200))),
+            _ => Ok(text),
+        }
+    }
+
+    /// Sends a request with what this user signed in with, once more if that has to be renewed first.
+    async fn send(&mut self, mut r: reqwest::RequestBuilder, want: Option<u64>) -> Result<(u16, String), String> {
+        for (k, val) in &self.headers {
+            r = r.header(k, val);
+        }
+        if let Some(l) = self.login.as_ref().filter(|l| l.is_old()) {
+            self.login = l.renewed(&self.name, &self.spec).await.or(self.login.take());
+        }
+        let again = r.try_clone();
+        let got = self.send_once(r, want).await?;
+        if got.0 != 401 {
+            return Ok(got);
+        }
+        let new = match &self.login {
+            Some(l) => l.renewed(&self.name, &self.spec).await,
+            None => None,
+        };
+        if let (Some(new), Some(r)) = (new, again) {
+            self.login = Some(new);
+            let got = self.send_once(r, want).await?;
+            if got.0 != 401 {
+                return Ok(got);
+            }
+        }
+        // `sahayak link` looks for what the server wants in these words.
+        let about = crate::text::one_line(&got.1, 1000);
+        Err(format!("{LOCKED}. To sign in: sahayak link {}\n{about}", self.name))
+    }
+
+    async fn send_once(&mut self, r: reqwest::RequestBuilder, want: Option<u64>) -> Result<(u16, String), String> {
+        let r = self.login.iter().fold(r, |r, l| l.sign(r));
         let mut resp =
             r.send().await.map_err(|e| if e.is_connect() { format!("can't reach {}", self.url) } else { e.to_string() })?;
-        if let Some(s) = resp.headers().get("mcp-session-id").and_then(|h| h.to_str().ok()) {
-            self.session = Some(s.to_string());
-        }
+        let head = |k: &str| resp.headers().get(k).and_then(|h| h.to_str().ok()).map(str::to_string);
         let status = resp.status().as_u16();
-        if status == 404 && self.session.is_some() {
-            self.session = None;
-            return Err(format!("{GONE}: its session ended"));
+        if status == 401 {
+            return Ok((status, head("www-authenticate").unwrap_or_default()));
         }
-        let stream = resp.headers().get("content-type").and_then(|h| h.to_str().ok()).is_some_and(|t| t.contains("event-stream"));
-        let want = v["id"].as_u64();
+        let stream = head("content-type").is_some_and(|t| t.contains("event-stream"));
+        if let Some(s) = head("mcp-session-id") {
+            self.session = Some(s);
+        }
         let mut body = Vec::new();
         while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
             body.extend_from_slice(&chunk);
@@ -444,11 +567,7 @@ impl Http {
                 return Err("the answer is too large".into());
             }
         }
-        let text = String::from_utf8_lossy(&body).into_owned();
-        if status >= 400 {
-            return Err(format!("the server refused ({status}): {}", crate::text::one_line(&text, 200)));
-        }
-        Ok(text)
+        Ok((status, String::from_utf8_lossy(&body).into_owned()))
     }
 }
 
@@ -578,5 +697,13 @@ mod tests {
         let m = mcp(Path::new("/nonexistent"), ServerSpec { url: Some(url), headers, ..ServerSpec::default() });
         let got = m.call("box", "echo", &json!({"text": "नमस्ते"}), LIMIT, &Cancel::default()).await;
         assert_eq!((got.as_deref(), *sessions.lock().unwrap()), (Ok("नमस्ते"), 2));
+    }
+
+    #[test]
+    fn a_path_stays_inside_its_api() {
+        let at = |p: &str| below("https://api.x.com/v1", p).map(|u| u.to_string());
+        assert_eq!(at("/items?limit=5").as_deref(), Some("https://api.x.com/v1/items?limit=5"));
+        assert_eq!(at("https://evil.com/a").as_deref(), Some("https://api.x.com/v1/https://evil.com/a"));
+        assert_eq!((at("../admin"), at("/%2e%2e/admin")), (None, None));
     }
 }

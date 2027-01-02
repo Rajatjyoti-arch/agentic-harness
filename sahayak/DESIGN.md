@@ -326,6 +326,18 @@ only when one of its tools is called. One that can't be started is not tried aga
 only by `sahayak status`. A call that crashed the server is never repeated by itself, since it may
 have been carried out.
 
+### Links (`link.rs`, `login.rs`)
+
+`sahayak link` is the way to a service without editing a file. It follows the MCP specification of
+2026-07-28: the server says who signs people in, that service gives this program an id, and the browser
+comes back to a port on this computer (PKCE, `state`, `iss` and `resource` are all checked or sent). A login
+is stored with the address it was made for, and is sent to no other, also when the settings or a redirect
+say so. A website can't lead the sign-in to a computer at home. An expired login is renewed before a request
+or after a 401, and then the request is sent once more.
+
+A web API without an MCP server becomes two tools, `get` and `send`, so that the policy can tell reading from
+changing. A path can't leave the address that was linked.
+
 ### Commands and approval (`policy.rs`, `exec.rs`)
 
 A command line is split into its parts and classed by what it can do. When in doubt it gets the

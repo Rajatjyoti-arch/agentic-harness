@@ -9,7 +9,7 @@ use sahayak::policy::Mode;
 use sahayak::session::{self, Session};
 use sahayak::shelf::Source;
 use sahayak::ui::{self, Input, Ui};
-use sahayak::{browser, cloud, connect, exec, receipts, swarm, sys, text};
+use sahayak::{browser, cloud, connect, exec, link, receipts, swarm, sys, text};
 use serde_json::json;
 #[cfg(unix)]
 use std::io::IsTerminal;
@@ -27,6 +27,7 @@ sahayak -p \"do something\"      do it, print the answer and stop (for scripts)
 sahayak -c                     go on with the last conversation in this folder
 
 sahayak connect                link your API key: Claude, GPT, Gemini, DeepSeek, OpenRouter and others
+sahayak link                   connect GitHub, Gmail, Notion, Obsidian, any MCP server, web API or skill
 sahayak swarm \"summarise {}\" *.md   one agent for each item
 sahayak undo                   take back the last change to files, also what a command deleted
 sahayak receipts               what the last conversation ran, and whether the record is intact
@@ -58,7 +59,7 @@ something was left undone because it needed a yes.
 
 While talking: /undo  /mode ask  /model NAME  /new  /help  /quit, and Ctrl-C to stop a task.
 Start a message with \"remember\" to have something noted for all later conversations.
-Settings, MCP servers (\"mcpServers\") and more models (\"workers\") are in ~/.sahayak/config.json";
+Settings and more models (\"workers\") are in ~/.sahayak/config.json";
 
 /// Like println, but a reader that has gone away, as in `sahayak status | head -1`, is no crash.
 macro_rules! say {
@@ -188,6 +189,14 @@ async fn run(a: Args) -> Result<ExitCode, String> {
         }
         "connect" => {
             connect::connect(&Ui::new(true, true, None), &home, word(1), word(2)).await?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        "link" => {
+            link::link(&Ui::new(true, true, None), &home, &a.words[1..]).await?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        "unlink" if a.words.len() == 2 => {
+            link::unlink(&Ui::new(true, true, None), &home, word(1))?;
             return Ok(ExitCode::SUCCESS);
         }
         "meter" => return measure(&a, &cfg).await,
