@@ -10,8 +10,9 @@ Sahayak tells you.
 
 ![Sahayak fixes a failing test and adds up a column of a CSV file](docs/demo.gif)
 
-That is a real session with a small local model, `qwen3:4b-instruct`, on a processor without a graphics card. Waiting is played
-twelve times faster; the times under the answers are the real ones.
+That is a real session with a small local model, `qwen3.5:4b`, on a processor without a graphics card. Waiting is played
+twelve times faster; the times under the answers are the real ones. In the second question the model first adds
+up all rows. Sahayak notices that only Pune was asked for, and the model puts it right.
 
 ## Install on Arch Linux
 
@@ -68,10 +69,10 @@ same way. It hasn't been tried with a real paid key yet.
 Choose `local` in `sahayak connect`. With [Ollama](https://ollama.com), get one first:
 
 ```bash
-ollama pull qwen3:4b-instruct
+ollama pull qwen3.5:4b
 ```
 
-Take the `-instruct` version. Ollama's plain `qwen3:4b` always reasons at length before it answers,
+Of the older Qwen, take `qwen3:4b-instruct`. The plain `qwen3:4b` always reasons at length before it answers,
 which on a laptop means minutes of waiting. llama.cpp, LM Studio and any other server with an
 OpenAI-style API work too: `sahayak --url http://127.0.0.1:8080 --model NAME`.
 
@@ -101,6 +102,9 @@ anything. Commands that change files run in a sandbox that covers only the folde
 **Nothing found is not the end.** "No open ports" is what a small model says when its command was wrong.
 Sahayak looks which part of a command let nothing through and shows the model what was there. It has
 a port scanner of its own, and an answer that leaves out that a computer didn't respond is sent back.
+
+**It notices a sum of too much.** Asked for the orders from Pune, small models sometimes add up all cities, and
+the number looks like any other. Sahayak compares your words with what is in the table, and sends that back.
 
 **What it deletes comes back.** Small models get a pattern wrong now and then, and `rm` says nothing.
 So Sahayak keeps whatever a command deletes or replaces in the folder, tells the model what really
@@ -207,17 +211,35 @@ Skills in the usual `SKILL.md` layout are found in `.agents/skills`, `.claude/sk
 
 ## With a local model on a small laptop
 
-- 8 GB RAM: a 4B model with the normal window of 8,192 tokens. 16 GB: the same, or an 8B model if
-  you can wait.
-- Ollama keeps old conversations in memory, up to 8 GB of them. `sahayak status` tells you when that
-  happens. To limit it, run `sudo systemctl edit ollama`, add these lines and restart it:
+**Which model.** The newer Qwen needs far less memory for a long conversation. Measured with Ollama 0.40, the
+model and its window together:
 
-  ```ini
-  [Service]
-  Environment=LLAMA_ARG_CACHE_RAM=512
-  ```
+| | 8,192 tokens | 32,768 tokens | 32,768 with the setting below |
+|---|---|---|---|
+| `qwen3:4b-instruct` | 4.3 GB | 7.9 GB | 5.7 GB |
+| `qwen3.5:4b` | 4.0 GB | 4.8 GB | 4.3 GB |
+| `qwen3.5:9b` | 6.5 GB | 7.4 GB | 6.9 GB |
 
-- Close the browser window you don't need. Sahayak closes its own when memory gets short.
+With 8 GB RAM, take a 4B model. With 16 GB, the 9B one fits too, but without a graphics card it writes only
+about half as fast. `"ctx"` in the settings or `--ctx 32768` sets the window.
+
+**A graphics card.** Arch's `ollama` package uses only the processor, and doesn't say so. Install `ollama-cuda`
+for an NVIDIA card or `ollama-rocm` for one from AMD as well. `sahayak status` shows whether the card
+holds the model, a part of it, or nothing. Where there is a choice of installed models, Sahayak takes
+the biggest one that fits into a card with 4 GB or more.
+
+**Less memory.** Run `sudo systemctl edit ollama`, add these lines and restart it:
+
+```ini
+[Service]
+Environment=OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=q8_0
+Environment=LLAMA_ARG_CACHE_RAM=512
+```
+
+The first line stores the conversation in half the space. The second limits the old conversations that Ollama
+keeps, which can be up to 8 GB. `sahayak status` tells you when that happens.
+
+Close the browser window you don't need. Sahayak closes its own when memory gets short.
 
 ## Compare harnesses
 
