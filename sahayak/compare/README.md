@@ -22,6 +22,8 @@ sahayak bench --model qwen3:4b-instruct --minutes 30 --with opencode="$PWD/run.s
 | `openclaw` | [OpenClaw](https://github.com/openclaw/openclaw) | 2026.12.22 |
 | `harness2` | [Google Harness²](https://github.com/google-research/harness2) | 6868817 |
 
+For research on the web there is `gaia.py`, see [below](#gaia-on-a-computer-with-a-graphics-card).
+
 `run.sh` shows the settings of each. They follow Ollama's own instructions for these harnesses where
 there are any. All of them may do everything without asking, which Sahayak may not: it runs in
 `auto` mode, with its sandbox. OpenClaw needs Node.js 24.16 or newer.
@@ -53,6 +55,42 @@ The workflow [`compare.yml`](../../.github/workflows/compare.yml) does all of th
 computers. [`results.csv`](results.csv) has every single result of the table
 below. [`round.json`](round.json) says who gets which jobs. It starts by hand, or when that file
 changes.
+
+## GAIA, on a computer with a graphics card
+
+`gaia.py` gives questions of the [GAIA benchmark](https://huggingface.co/datasets/gaia-benchmark/GAIA)
+to Sahayak, OpenClaw and [Odysseus](https://github.com/odysseus-dev/odysseus), all with the same local
+model. GAIA is mostly research on the web, not programming. Nothing in Sahayak was made or changed with its
+questions in view, and it should stay like that, or the result says nothing.
+
+It is for Linux with a card that has 8 GB or more, and takes about 25 GB of disk. On Arch:
+
+```bash
+sudo pacman -S --needed ollama-cuda docker docker-compose git uv poppler
+sudo systemctl start docker                    # and be in the group docker, or use sudo
+cargo install --path .. --locked               # Sahayak itself, if it isn't installed yet
+./gaia.py setup                                # fetches the model, OpenClaw and Odysseus
+./gaia.py try                                  # three easy questions, to see that everything works
+```
+
+Then accept the terms on [GAIA's page](https://huggingface.co/datasets/gaia-benchmark/GAIA), sign in with
+`uvx hf auth login`, and:
+
+```bash
+./gaia.py run                                  # 10 questions
+./gaia.py run --first 165                      # all. You can stop it and start it again
+./gaia.py stop
+```
+
+Ten questions only show that it works and how long all would take: at 20 minutes at most for each answer, 10 questions
+can take 10 hours and usually take less. `table` prints the results, `.rivals/gaia/done` has what each of them did.
+Please don't publish that folder: GAIA's authors ask to keep the questions and answers off the web.
+
+- Everybody gets a window of 32k tokens, the same search server (SearXNG, on your computer), a browser and
+  a new home for every question. The right answers are locked away while they work. Odysseus is one server that keeps running, so what it remembers could carry over.
+- OpenClaw and Odysseus may do everything without asking and run in containers. Those are on your
+  computer's network, because the model is there, so they could reach other devices in it too.
+- Small models differ from run to run. A few questions more or less mean nothing.
 
 ## An early comparison
 
